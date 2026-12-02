@@ -1,0 +1,69 @@
+site_name: MetiTarski Mojo
+site_description: Native Mojo 1.2 automatic theorem prover for real-valued special functions — tutorials, guides, architecture, soundness, and API reference.
+site_url: https://spellbound-mojo.github.io/metitarski_mojo/
+repo_url: https://github.com/Spellbound-Mojo/metitarski_mojo
+docs_dir: docs/content
+site_dir: .cache/docs-site
+use_directory_urls: true
+strict: true
+theme:
+  name: null
+  custom_dir: docs/theme
+  static_templates: [404.html]
+plugins:
+  - search:
+      lang: en
+      min_search_length: 2
+hooks:
+  - docs/hooks.py
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - def_list
+  - fenced_code
+  - tables
+  - toc:
+      permalink: true
+  - codehilite:
+      guess_lang: false
+not_in_nav: |
+  /search.md
+validation:
+  nav:
+    omitted_files: warn
+    not_found: warn
+  links:
+    not_found: warn
+    anchors: warn
+    unrecognized_links: warn
+watch:
+  - src/metitarski
+  - src/metitarski_judgment
+  - scripts
+  - docs/examples
+nav:
+  - Welcome: index.md
+  - Get started:
+      - Installation: start/installation.md
+      - Soundness & verification: start/soundness.md
+  - Tutorials:
+      - Overview: tutorials/index.md
+      - "Part 1: First proofs": tutorials/part1-first-proofs.md
+      - "Part 2: Special functions & bounds": tutorials/part2-bounds-and-special-functions.md
+      - "Part 3: RCF cascade & counterexamples": tutorials/part3-rcf-and-counterexamples.md
+      - "Part 4: Proof reconstruction": tutorials/part4-proof-reconstruction.md
+  - Guides:
+      - High-level Mojo API: guides/mojo-api.md
+      - TPTP & CLI runner: guides/tptp-and-cli.md
+      - In-process RCF cascade: guides/rcf-cascade.md
+      - Benchmarks: guides/benchmarks.md
+  - Examples:
+      - Example gallery: examples/index.md
+  - API reference:
+      - High-level Mojo API: reference/mojo-api.md
+      - Prover, TPTP & Term Arena: reference/prover-api.md
+      - RCF, splitting & axioms: reference/rcf-and-axioms.md
+      - Proof verification: reference/judgment-bridge.md
+  - Architecture:
+      - Overview: architecture/overview.md

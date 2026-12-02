@@ -1,0 +1,180 @@
+"""Layer-2 `MetiTarskiEngine` facade bridging the standalone MetiTarski prover to `judgment`.
+
+Enforces the complete proof-producing pipeline:
+  1. `classify_scalar_domain` (Gate MT-G5: refuses unguarded non-real `Scalar` goals)
+  2. `preflight_refute` (Gate MT-G4: catches false conjectures in < 1 ms)
+  3. `prove_staged` (in-process M2 saturation + `SplitStack` + 4-tier RCF)
+  4. `reconstruct_recipe` (Gates MT-G6 & MT-G8: independent cone verification + `EvidenceLabel`)
+
+Imports ZERO private `_` APIs from `judgment_core`, `termbank`, or `judgment_shell`.
+"""
+
+from metitarski.term import TermArena
+from metitarski.clause import Literal
+from metitarski.prover import (
+    ProveResult, prove_staged,
+    STATUS_PROVED, STATUS_EXHAUSTED, STATUS_LIMIT, STATUS_COUNTEREXAMPLE,
+)
+from metitarski.api import Expr, Formula, Solver, build_goal_clauses
+from .domain_check import DomainContext, DomainCheckResult, classify_scalar_domain
+from .reconstruct import JudgmentRecipe, reconstruct_recipe, EVIDENCE_UNCHECKED
+
+
+comptime ENGINE_PROVED_CHECKED: UInt8 = 0
+comptime ENGINE_REFUSED_DOMAIN: UInt8 = 1
+comptime ENGINE_COUNTEREXAMPLE: UInt8 = 2
+comptime ENGINE_INCOMPLETE: UInt8 = 3
+comptime ENGINE_VERIFY_FAILED: UInt8 = 4
+
+
+struct EngineDescriptorInfo(Copyable, Movable):
+    var name: String
+    var version: String
+    var capabilities: List[String]
+
+    def __init__(out self):
+        self.name = "metitarski"
+        self.version = "0.2.0"
+        self.capabilities = ["PROVE", "DECIDE"]
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name
+        self.version = copy.version
+        self.capabilities = copy.capabilities.copy()
+
+
+struct EngineOutcome(Copyable, Movable):
+    var status: UInt8
+    var domain_check: DomainCheckResult
+    var prove_result: Optional[ProveResult]
+    var recipe: Optional[JudgmentRecipe]
+    var message: String
+
+    def __init__(
+        out self,
+        status: UInt8,
+        var domain_check: DomainCheckResult,
+        var prove_result: Optional[ProveResult],
+        var recipe: Optional[JudgmentRecipe],
+        message: String,
+    ):
+        self.status = status
+        self.domain_check = domain_check^
+        self.prove_result = prove_result^
+        self.recipe = recipe^
+        self.message = message
+
+    def __init__(out self, *, copy: Self):
+        self.status = copy.status
+        self.domain_check = copy.domain_check.copy()
+        self.prove_result = copy.prove_result.copy()
+        self.recipe = copy.recipe.copy()
+        self.message = copy.message
+
+    def is_checked(self) -> Bool:
+        return self.status == ENGINE_PROVED_CHECKED
+
+
+struct MetiTarskiEngine(Copyable, Movable):
+    """Proof-producing MetiTarski engine facade combining domain checks, staged proving, and independent proof verification."""
+
+    var stage0_given: Int
+    var stage1_given: Int
+    var rcf_tlimit_ms: Int
+
+    def __init__(
+        out self,
+        stage0_given: Int = 80,
+        stage1_given: Int = 250,
+        rcf_tlimit_ms: Int = 250,
+    ):
+        self.stage0_given = stage0_given
+        self.stage1_given = stage1_given
+        self.rcf_tlimit_ms = rcf_tlimit_ms
+
+    def descriptor(self) -> EngineDescriptorInfo:
+        return EngineDescriptorInfo()
+
+    def prove_checked(
+        self,
+        mut arena: TermArena,
+        negated_goal_clauses: List[List[Literal]],
+        domain_ctx: DomainContext,
+    ) raises -> EngineOutcome:
+        """Run full domain-guarded, independently verified MetiTarski proof pipeline."""
+        # 1. Scalar domain safety check (Gate MT-G5).
+        var dchk = classify_scalar_domain(arena, negated_goal_clauses, domain_ctx)
+        if not dchk.is_ok():
+            var msg = dchk.reason
+            return EngineOutcome(ENGINE_REFUSED_DOMAIN, dchk^, None, None, msg)
+
+        # 2. Pre-flight counterexample check + staged saturation proof search.
+        var res = prove_staged(
+            arena,
+            negated_goal_clauses,
+            self.stage0_given,
+            self.stage1_given,
+            self.rcf_tlimit_ms,
+        )
+        if res.status == STATUS_COUNTEREXAMPLE:
+            return EngineOutcome(
+                ENGINE_COUNTEREXAMPLE,
+                dchk^,
+                res^,
+                None,
+                "Pre-flight counterexample refuted universal conjecture",
+            )
+        if res.status != STATUS_PROVED:
+            return EngineOutcome(
+                ENGINE_INCOMPLETE,
+                dchk^,
+                res^,
+                None,
+                "Prover did not close refutation within budget",
+            )
+
+        # 3. Independent cone verification & recipe reconstruction (Gates MT-G6 & MT-G8).
+        var rec = reconstruct_recipe(arena, negated_goal_clauses, res.proof, res.proof_root)
+        if not rec.verified:
+            var fail_msg = rec.failure_reason
+            return EngineOutcome(ENGINE_VERIFY_FAILED, dchk^, res^, rec^, fail_msg)
+
+        return EngineOutcome(
+            ENGINE_PROVED_CHECKED,
+            dchk^,
+            res^,
+            rec^,
+            "Independently verified refutation recipe",
+        )
+
+    def prove_checked(
+        self,
+        claim: Formula,
+        domain_ctx: DomainContext,
+        assume: List[Formula] = List[Formula](),
+    ) raises -> EngineOutcome:
+        """Run the domain-guarded, independently verified pipeline on a high-level `Formula`."""
+        var clauses = build_goal_clauses(claim, assume)
+        var ctx = claim.ctx()
+        return self.prove_checked(ctx.arena(), clauses, domain_ctx)
+
+    def prove_checked(
+        self,
+        claim: Formula,
+        real_vars: List[Expr],
+        assume: List[Formula] = List[Formula](),
+    ) raises -> EngineOutcome:
+        """Run the domain-guarded, independently verified pipeline certifying `real_vars` as finite reals."""
+        var domain_ctx = DomainContext()
+        for i in range(len(real_vars)):
+            domain_ctx.declare_real(real_vars[i])
+        return self.prove_checked(claim, domain_ctx, assume)
+
+    def prove_checked(
+        self,
+        solver: Solver,
+        claim: Formula,
+        real_vars: List[Expr],
+    ) raises -> EngineOutcome:
+        """Run the domain-guarded, independently verified pipeline using all active assumptions in `solver`."""
+        return self.prove_checked(claim, real_vars=real_vars, assume=solver.assumptions())
