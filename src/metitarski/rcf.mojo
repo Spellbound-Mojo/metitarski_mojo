@@ -107,16 +107,16 @@ def _build_nlsat_tactic(
     if with_min_mag:
         p.set_uint("min_mag", 256)
     p.set_uint("seed", 0)
-    return (
-        Z3Tactic("simplify", ctx)
-        .and_then(Z3Tactic("purify-arith", ctx))
-        .and_then(Z3Tactic("propagate-values", ctx))
-        .and_then(Z3Tactic("elim-term-ite", ctx))
-        .and_then(Z3Tactic("solve-eqs", ctx))
-        .and_then(Z3Tactic("simplify", ctx))
-        .and_then(Z3Tactic("tseitin-cnf", ctx))
-        .and_then(Z3Tactic("nlsat", ctx).with_params(p))
-    )
+    var t = Z3Tactic("simplify", ctx)
+    t = t.and_then(Z3Tactic("purify-arith", ctx))
+    t = t.and_then(Z3Tactic("propagate-values", ctx))
+    t = t.and_then(Z3Tactic("elim-term-ite", ctx))
+    t = t.and_then(Z3Tactic("solve-eqs", ctx))
+    t = t.and_then(Z3Tactic("simplify", ctx))
+    t = t.and_then(Z3Tactic("tseitin-cnf", ctx))
+    var nl = Z3Tactic("nlsat", ctx).with_params(p)
+    t = t.and_then(nl)
+    return t^
 
 
 def _eval_term_rat_memo(

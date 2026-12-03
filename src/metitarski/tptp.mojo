@@ -15,7 +15,7 @@ Supports the full MetiTarski 2.4 TPTP dialect across all 885 problems and all 51
 
 from std.collections import Dict
 from .term import (
-    TermArena, TermId, SymId,
+    TermArena, TermId, SymId, VarId,
     SYM_ADD, SYM_SUB, SYM_MUL, SYM_DIV, SYM_NEG, SYM_POW,
     SYM_LE, SYM_EQ, SYM_LGEN,
     SYM_EXP, SYM_LN, SYM_LOG, SYM_SIN, SYM_COS, SYM_TAN,
@@ -32,7 +32,8 @@ from .axioms import AxiomDef
 from .formula import (
     FNode, ParsedProblem,
     FM_LIT, FM_NOT, FM_AND, FM_OR, FM_IMP, FM_IFF, FM_TRUE, FM_FALSE,
-    parse_exact_rational, formula_to_cnf, lookup_builtin_fn_sym,
+    FM_FORALL, FM_EXISTS,
+    parse_exact_rational, formula_to_cnf, skolemize_and_cnf, lookup_builtin_fn_sym,
 )
 from .smt2 import parse_smt2_conjecture, parse_smt2_file, format_smt2_clauses
 
@@ -427,6 +428,16 @@ comptime FOP_OR: UInt8 = 3
 comptime FOP_AND: UInt8 = 4
 comptime FOP_NOT: UInt8 = 5
 comptime FOP_LPAREN: UInt8 = 6
+comptime FOP_QUANT: UInt8 = 7
+
+
+@fieldwise_init
+struct _QuantFrame(Copyable, Movable):
+    var is_forall: Bool
+    var vname: String
+    var vid: VarId
+    var had_prev: Bool
+    var prev_tid: TermId
 
 
 def _fop_prec(op: UInt8) -> Int:
@@ -438,17 +449,34 @@ def _fop_prec(op: UInt8) -> Int:
         return 30
     if op == FOP_AND:
         return 40
-    if op == FOP_NOT:
+    if op == FOP_NOT or op == FOP_QUANT:
         return 50
     return 0
 
 
-def _apply_fop(mut nodes: List[FNode], op: UInt8, mut vals: List[Int]) raises:
+def _apply_fop(
+    mut nodes: List[FNode],
+    op: UInt8,
+    mut vals: List[Int],
+    mut q_stack: List[_QuantFrame],
+    mut bindings: Dict[String, TermId],
+) raises:
     var dummy = Literal(False, 0)
     if op == FOP_NOT:
         var a = vals.pop()
         nodes.append(FNode(FM_NOT, a, -1, dummy))
         vals.append(len(nodes) - 1)
+    elif op == FOP_QUANT:
+        var qf = q_stack.pop()
+        var body = vals.pop()
+        nodes.append(
+            FNode(FM_FORALL if qf.is_forall else FM_EXISTS, body, -1, dummy, qf.vid, qf.vname)
+        )
+        vals.append(len(nodes) - 1)
+        if qf.had_prev:
+            bindings[qf.vname] = qf.prev_tid
+        else:
+            _ = bindings.pop(qf.vname)
     else:
         var b = vals.pop()
         var a = vals.pop()
@@ -506,6 +534,7 @@ def _parse_formula(
     """Iterative parser for a TPTP FOF/CNF formula (quantifiers, intervals, connectives, comparisons, lgen)."""
     var vals = List[Int]()
     var ops = List[UInt8]()
+    var q_stack = List[_QuantFrame]()
     var expect_operand = True
     var depth = 0
     var dummy = Literal(False, 0)
@@ -513,11 +542,11 @@ def _parse_formula(
     while pos < len(toks):
         var k = toks[pos].kind
         if expect_operand:
-            # Quantifiers: under negated conjecture, `!` -> Skolem constant, `?` -> free universal var;
-            # under positive axiom, `!` -> free universal var, `?` -> Skolem constant!
+            # Quantifiers: build explicit `FM_FORALL` / `FM_EXISTS` nodes with scoped
+            # placeholder variables so polarity-aware NNF + Skolemization handles
+            # negation, implication LHS, `<=>`, and alternating quantifiers faithfully.
             if k == TOK_BANG or k == TOK_QUEST:
                 var is_univ = (k == TOK_BANG)
-                var bind_skolem = is_univ if is_conjecture else (not is_univ)
                 pos += 1
                 if toks[pos].kind != TOK_LBRACK:
                     raise Error("TPTP parser: expected '[' after quantifier")
@@ -525,10 +554,12 @@ def _parse_formula(
                 while pos < len(toks) and toks[pos].kind != TOK_RBRACK:
                     if toks[pos].kind == TOK_IDENT:
                         var vname = toks[pos].text
-                        if bind_skolem:
-                            bindings[vname] = arena.fresh_skolem(vname)
-                        else:
-                            bindings[vname] = arena.mk_var_named(String("Q_", vname))
+                        var had_prev = vname in bindings
+                        var prev_tid = bindings[vname] if had_prev else TermId(0)
+                        var vid = arena.fresh_var()
+                        bindings[vname] = arena.mk_var(vid)
+                        ops.append(FOP_QUANT)
+                        q_stack.append(_QuantFrame(is_univ, vname, vid, had_prev, prev_tid))
                         pos += 1
                         if pos < len(toks) and toks[pos].kind == TOK_COMMA:
                             pos += 1
@@ -652,7 +683,7 @@ def _parse_formula(
                     var top = ops[len(ops) - 1]
                     var tp = _fop_prec(top)
                     if tp > prec or (tp == prec and not right_assoc):
-                        _apply_fop(nodes, ops.pop(), vals)
+                        _apply_fop(nodes, ops.pop(), vals, q_stack, bindings)
                     else:
                         break
                 ops.append(op)
@@ -660,7 +691,7 @@ def _parse_formula(
                 expect_operand = True
             elif k == TOK_RPAREN and depth > 0:
                 while len(ops) > 0 and ops[len(ops) - 1] != FOP_LPAREN:
-                    _apply_fop(nodes, ops.pop(), vals)
+                    _apply_fop(nodes, ops.pop(), vals, q_stack, bindings)
                 if len(ops) == 0:
                     break
                 _ = ops.pop()
@@ -674,7 +705,7 @@ def _parse_formula(
         var top = ops.pop()
         if top == FOP_LPAREN:
             raise Error("TPTP formula parser: unbalanced '('")
-        _apply_fop(nodes, top, vals)
+        _apply_fop(nodes, top, vals, q_stack, bindings)
     if len(vals) != 1:
         raise Error("TPTP formula parser: invalid formula")
     return vals[0]
@@ -845,7 +876,7 @@ def _parse_tptp_stream(
                     _parse_tptp_stream(
                         arena, ax_src, tptp_root, loaded_files, included_paths,
                         goal_clauses, axioms, prob_name, found_conj, has_explicit_axioms,
-                        False, reject_free_fof_vars, expand_lgen, True,
+                        load_includes, reject_free_fof_vars, expand_lgen, True,
                     )
             continue
 
@@ -887,14 +918,14 @@ def _parse_tptp_stream(
             if is_conj or is_neg_conj:
                 prob_name = name
                 found_conj = True
-                var cnf = formula_to_cnf(nodes, root, is_conj)
+                var cnf = skolemize_and_cnf(arena, nodes, root, is_conj)
                 for i in range(len(cnf)):
                     goal_clauses.append(cnf[i].copy())
             else:
                 has_explicit_axioms = True
-                var cnf = formula_to_cnf(nodes, root, False)
+                var cnf = skolemize_and_cnf(arena, nodes, root, False)
                 for i in range(len(cnf)):
-                    var is_ground_hyp = load_includes
+                    var is_ground_hyp = load_includes and (not is_included_file)
                     if is_ground_hyp:
                         for li in range(len(cnf[i])):
                             if not arena.is_ground(cnf[i][li].atom):

@@ -544,6 +544,15 @@ def reconstruct_recipe(
                             break
                 if not matched:
                     return _fail_recipe(String("Step ", Int(st.id), ": ", st.note, " does not match parent split discharge"))
+            elif st.note == "right_collapse":
+                if len(st.parents) != 2:
+                    return _fail_recipe(String("Step ", Int(st.id), ": right_collapse requires 2 parents"))
+                if len(st.conclusion) != 0:
+                    return _fail_recipe(String("Step ", Int(st.id), ": right_collapse conclusion must be empty clause []"))
+                var p0 = verified_lits[st.parents[0]].copy()
+                var p1 = verified_lits[st.parents[1]].copy()
+                if len(p0) != 0 or len(p1) != 0:
+                    return _fail_recipe(String("Step ", Int(st.id), ": right_collapse parents must both be empty clauses []"))
             else:
                 return _fail_recipe(String("Step ", Int(st.id), ": unknown INF_CASE_SPLIT note '", st.note, "'"))
             ops.append(RecipeOp(OP_CASE_SPLIT, st.id, st.parents.copy(), st.conclusion.copy(), DEP_CORE, st.note))

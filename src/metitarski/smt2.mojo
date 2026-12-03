@@ -7,7 +7,7 @@ Implements `parse_smt2_conjecture`, `parse_smt2_file`, and `format_smt2_clauses`
 from std.collections import Dict
 from apn_mojo import Integer
 from .term import (
-    TermArena, TermId, SymId,
+    TermArena, TermId, SymId, VarId,
     KIND_VAR, KIND_RAT,
     SYM_ADD, SYM_SUB, SYM_MUL, SYM_DIV, SYM_NEG, SYM_POW,
     SYM_LE, SYM_EQ, SYM_PI,
@@ -17,7 +17,8 @@ from .axioms import AxiomDef
 from .formula import (
     FNode, ParsedProblem,
     FM_LIT, FM_NOT, FM_AND, FM_OR, FM_IMP, FM_IFF, FM_TRUE, FM_FALSE,
-    parse_exact_rational, formula_to_cnf, lookup_builtin_fn_sym,
+    FM_FORALL, FM_EXISTS,
+    parse_exact_rational, formula_to_cnf, skolemize_and_cnf, lookup_builtin_fn_sym,
 )
 
 
@@ -184,6 +185,14 @@ def _smt2_parse_term(
             return vals.pop()
 
 
+@fieldwise_init
+struct _SmtQuantVar(Copyable, Movable):
+    var vname: String
+    var vid: VarId
+    var had_prev: Bool
+    var prev_tid: TermId
+
+
 def _smt2_parse_formula(
     mut arena: TermArena,
     toks: List[String],
@@ -191,10 +200,11 @@ def _smt2_parse_formula(
     mut bindings: Dict[String, TermId],
     mut nodes: List[FNode],
 ) raises -> Int:
-    """Strictly iterative SMT-LIB2 formula parser."""
+    """Strictly iterative SMT-LIB2 formula parser with polarity-aware quantifiers."""
     var dummy = Literal(False, 0)
     var frame_heads = List[String]()
     var frame_starts = List[Int]()
+    var frame_qvars = List[List[_SmtQuantVar]]()
     var vals = List[Int]()
 
     while True:
@@ -207,6 +217,7 @@ def _smt2_parse_formula(
             pos += 1
             var head = frame_heads.pop()
             var start = frame_starts.pop()
+            var qvars = frame_qvars.pop()
             var n_sub = len(vals) - start
             var items = List[Int](capacity=n_sub)
             for i in range(n_sub):
@@ -239,7 +250,19 @@ def _smt2_parse_formula(
             elif head == "forall" or head == "exists":
                 if len(items) != 1:
                     raise Error("SMT-LIB2 parser: quantifier requires 1 body")
-                nid = items[0]
+                var qkind = FM_FORALL if head == "forall" else FM_EXISTS
+                var acc = items[0]
+                var qi = len(qvars) - 1
+                while qi >= 0:
+                    var qv = qvars[qi].copy()
+                    nodes.append(FNode(qkind, acc, -1, dummy, qv.vid, qv.vname))
+                    acc = len(nodes) - 1
+                    if qv.had_prev:
+                        bindings[qv.vname] = qv.prev_tid
+                    else:
+                        _ = bindings.pop(qv.vname)
+                    qi -= 1
+                nid = acc
             else:
                 raise Error(String("SMT-LIB2 parser: unsupported operator '", head, "'"))
             vals.append(nid)
@@ -268,11 +291,13 @@ def _smt2_parse_formula(
         if head == "not" or head == "and" or head == "or" or head == "=>" or head == "iff":
             frame_heads.append(head)
             frame_starts.append(len(vals))
+            frame_qvars.append(List[_SmtQuantVar]())
             continue
         if head == "forall" or head == "exists":
             if pos >= len(toks) or toks[pos] != "(":
                 raise Error("SMT-LIB2 parser: expected '(' binder list")
             pos += 1
+            var qvars = List[_SmtQuantVar]()
             while pos < len(toks) and toks[pos] != ")":
                 if toks[pos] != "(":
                     raise Error("SMT-LIB2 parser: expected '(' in binder")
@@ -283,13 +308,15 @@ def _smt2_parse_formula(
                 if pos >= len(toks) or toks[pos] != ")":
                     raise Error("SMT-LIB2 parser: expected ')' in binder")
                 pos += 1
-                if head == "exists":
-                    bindings[vname] = arena.fresh_skolem(vname)
-                else:
-                    bindings[vname] = arena.mk_var_named(String("Q_", vname))
+                var had_prev = vname in bindings
+                var prev_tid = bindings[vname] if had_prev else TermId(0)
+                var vid = arena.fresh_var()
+                bindings[vname] = arena.mk_var(vid)
+                qvars.append(_SmtQuantVar(vname, vid, had_prev, prev_tid))
             pos += 1  # consume `)` of binder list
             frame_heads.append(head)
             frame_starts.append(len(vals))
+            frame_qvars.append(qvars^)
             continue
 
         # Atomic comparison: <=, <, >=, >, =
@@ -352,7 +379,7 @@ def parse_smt2_conjecture(
             if pos >= len(toks) or toks[pos] != ")":
                 raise Error("SMT-LIB2 parser: expected ')' closing assert")
             pos += 1
-            var cnf = formula_to_cnf(nodes, root, False)
+            var cnf = skolemize_and_cnf(arena, nodes, root, False)
             for i in range(len(cnf)):
                 goal_clauses.append(cnf[i].copy())
         else:

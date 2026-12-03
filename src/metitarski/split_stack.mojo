@@ -12,7 +12,7 @@ Supports:
 """
 
 from std.collections import Dict
-from .clause import Literal, ProofId, NO_PROOF, merge_labels
+from .clause import Literal, ProofId, NO_PROOF, MTProof, INF_CASE_SPLIT, merge_labels
 
 
 def labels_contains(labels: List[Int32], lvl: Int32) -> Bool:
@@ -176,6 +176,7 @@ struct BacktrackResult(Copyable, Movable):
     var is_sos: Bool
     var deleted_levels: List[Int32]
     var restored_parents: List[RestoredClause]
+    var merged_empty_pid: ProofId
 
     def __init__(
         out self,
@@ -189,6 +190,7 @@ struct BacktrackResult(Copyable, Movable):
         var deleted_levels: List[Int32],
         var restored_parents: List[RestoredClause],
         var learn_labels: List[Int32] = List[Int32](),
+        merged_empty_pid: ProofId = NO_PROOF,
     ):
         self.globally_proved = globally_proved
         self.new_right_lits = new_right_lits^
@@ -200,6 +202,7 @@ struct BacktrackResult(Copyable, Movable):
         self.is_sos = is_sos
         self.deleted_levels = deleted_levels^
         self.restored_parents = restored_parents^
+        self.merged_empty_pid = merged_empty_pid
 
     def __init__(out self, *, copy: Self):
         self.globally_proved = copy.globally_proved
@@ -212,6 +215,7 @@ struct BacktrackResult(Copyable, Movable):
         self.is_sos = copy.is_sos
         self.deleted_levels = copy.deleted_levels.copy()
         self.restored_parents = copy.restored_parents.copy()
+        self.merged_empty_pid = copy.merged_empty_pid
 
 
 struct UnforcedBacktrackResult(Copyable, Movable):
@@ -384,12 +388,34 @@ struct SplitStack(Movable):
         empty_labels: List[Int32],
         empty_proof_id: ProofId = NO_PROOF,
     ) -> BacktrackResult:
-        """Process a derived empty clause with `empty_labels` via `backJump`, `rightCollapse`,
-        `enterRight`, and `branchCondense` (`SplitStack.sml:859-1104`).
+        """Process a derived empty clause without recording `right_collapse` nodes in an `MTProof`."""
+        var dummy_proof = MTProof()
+        return self._handle_empty_clause_impl(empty_labels, empty_proof_id, dummy_proof, record_merges=False)
+
+    def handle_empty_clause(
+        mut self,
+        empty_labels: List[Int32],
+        empty_proof_id: ProofId,
+        mut proof: MTProof,
+    ) -> BacktrackResult:
+        """Process a derived empty clause via `backJump`, `rightCollapse` (recording explicit
+        two-parent `INF_CASE_SPLIT` `"right_collapse"` merge nodes in `proof` so `extract_cone`
+        captures both left and right branch refutations), `enterRight`, and `branchCondense`
+        (`SplitStack.sml:859-1104`).
         """
+        return self._handle_empty_clause_impl(empty_labels, empty_proof_id, proof, record_merges=True)
+
+    def _handle_empty_clause_impl(
+        mut self,
+        empty_labels: List[Int32],
+        empty_proof_id: ProofId,
+        mut proof: MTProof,
+        record_merges: Bool,
+    ) -> BacktrackResult:
         var popped_levels = List[Int32]()
         var restored = List[RestoredClause]()
         var cur_labels = empty_labels.copy()
+        var cur_pid = empty_proof_id
 
         while True:
             # Find highest active frame level appearing in `cur_labels`.
@@ -416,6 +442,7 @@ struct SplitStack(Movable):
                     popped_levels^,
                     List[RestoredClause](),
                     List[Int32](),
+                    cur_pid,
                 )
 
             # `backJump` (`SplitStack.sml:859-879`): delete all frames above `target_level`, restoring parents.
@@ -446,6 +473,7 @@ struct SplitStack(Movable):
                     popped_levels^,
                     List[RestoredClause](),
                     List[Int32](),
+                    cur_pid,
                 )
 
             var top = self.frames.pop()
@@ -455,7 +483,12 @@ struct SplitStack(Movable):
 
             if top.is_right:
                 # `rightCollapse` (`SplitStack.sml:951-963`): both left & right branches closed!
+                # Record an explicit 2-parent merge node so the proof cone contains BOTH branches.
                 self.total_right_collapses += 1
+                if record_merges and top.leaf_marker_proof_id != NO_PROOF and cur_pid != NO_PROOF:
+                    var mp: List[ProofId] = [top.leaf_marker_proof_id, cur_pid]
+                    var emp = List[Literal]()
+                    cur_pid = proof.record(INF_CASE_SPLIT, emp, mp^, "right_collapse")
                 restored.append(
                     RestoredClause(
                         top.parent_lits.copy(),
@@ -481,7 +514,7 @@ struct SplitStack(Movable):
             var keep_ref = merge_labels(cur_labels, top.parent_labels)
             self._branch_condense(keep_ref, popped_levels, restored)
 
-            # Push right frame storing left-branch leaf marker.
+            # Push right frame storing left-branch leaf marker (`cur_pid` includes any collapsed sub-splits).
             self.frames.append(
                 SplitFrame(
                     right_level,
@@ -493,7 +526,7 @@ struct SplitStack(Movable):
                     top.parent_distance,
                     top.parent_is_sos,
                     is_right=True,
-                    leaf_marker_proof_id=empty_proof_id,
+                    leaf_marker_proof_id=cur_pid,
                     leaf_marker_labels=cur_labels.copy(),
                 )
             )
@@ -518,12 +551,16 @@ struct SplitStack(Movable):
                 popped_levels^,
                 valid_restored^,
                 learn_labels^,
+                cur_pid,
             )
 
     def unforced_backtrack(mut self) -> UnforcedBacktrackResult:
         """MetiTarski `SplitStack.sml:1110-1134` `unforcedBacktrack`:
         when `waiting` empties while inside an active split branch, pop the top split frame,
         restore its parent and any deleted clauses unlocked by popping it, and keep searching.
+
+        Note: Always pops exactly one frame (even on a right frame, since `enterRight` already
+        removed its paired left frame — avoiding Original `SplitStack.sml:1121`'s extra pop).
         """
         var popped_levels = List[Int32]()
         var restored = List[RestoredClause]()

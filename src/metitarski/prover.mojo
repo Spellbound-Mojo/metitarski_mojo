@@ -12,13 +12,13 @@ from .clause import (
     INF_SUBST, INF_RESOLVE, INF_REFL, INF_EQUALITY,
     sort_and_dedup_lits, merge_labels, rename_clause_apart, clause_subsumes,
 )
-from .kbo import kbo_compare, KBO_GREATER, KBO_LESS, KBO_EQUAL, select_maximal_literals
+from .kbo import kbo_compare, KBO_GREATER, KBO_LESS, KBO_EQUAL, KBO_INCOMPARABLE, select_maximal_literals
 from .arith import (
     simplify_clause_arith, product_split_clause, equals_split_clause,
     square_split_clause, quotient_zero_split_clause,
 )
 from .rcf import RCFEngine, RCFStats, RCF_UNSAT, sturm_deduce_sf_bounds
-from .waiting import WaitingQueue, clause_priority_weight
+from .waiting import WaitingQueue, clause_priority_weight, DEFAULT_MAX_WEIGHT
 from .net import LiteralNet
 from .rewrite import RewriteSet, UnitStore, is_def_expansion, rewrite_neq_convs_one_step
 from .split_stack import SplitStack, RestoredClause, labels_subset, labels_contains
@@ -52,6 +52,9 @@ struct ProverConfig(Copyable, Movable):
     var quick_alg_simp: Bool
     var use_quotient_zero_split: Bool
     var use_sturm_deduce: Bool
+    var max_weight: Float64
+    var faithful_nonground_arith: Bool
+    var skip_piecewise_eq_split: Bool
 
     def __init__(
         out self,
@@ -74,6 +77,9 @@ struct ProverConfig(Copyable, Movable):
         quick_alg_simp: Bool = True,
         use_quotient_zero_split: Bool = True,
         use_sturm_deduce: Bool = True,
+        max_weight: Float64 = DEFAULT_MAX_WEIGHT,
+        faithful_nonground_arith: Bool = False,
+        skip_piecewise_eq_split: Bool = True,
     ):
         self.max_given = max_given
         self.max_clauses = max_clauses
@@ -94,6 +100,42 @@ struct ProverConfig(Copyable, Movable):
         self.quick_alg_simp = quick_alg_simp
         self.use_quotient_zero_split = use_quotient_zero_split
         self.use_sturm_deduce = use_sturm_deduce
+        self.max_weight = max_weight
+        self.faithful_nonground_arith = faithful_nonground_arith
+        self.skip_piecewise_eq_split = skip_piecewise_eq_split
+
+    @staticmethod
+    def faithful(
+        max_given: Int = 500,
+        max_clauses: Int = 4000,
+        time_limit_ms: Int = 0,
+        rcf_tlimit_ms: Int = 250,
+    ) -> ProverConfig:
+        """Preset matching Original MetiTarski 2.4 semantics (disables Mojo-only extensions
+        `quick_alg_simp`, `use_quotient_zero_split`, `use_sturm_deduce`, `use_preflight_refute`,
+        enables `faithful_nonground_arith`, and uses `DEFAULT_MAX_WEIGHT = 2000.0`).
+        """
+        return ProverConfig(
+            max_given=max_given,
+            max_clauses=max_clauses,
+            max_alg_clause_syms=120,
+            rcf_tlimit_ms=rcf_tlimit_ms,
+            time_limit_ms=time_limit_ms,
+            max_split_depth=100,
+            use_splitting=True,
+            use_algebraic_subsumption=True,
+            use_preflight_refute=False,
+            optimize_proof=True,
+            use_sos=False,
+            max_run_outside_sos=150,
+            rerun_high_max_alg=True,
+            quick_alg_simp=False,
+            use_quotient_zero_split=False,
+            use_sturm_deduce=False,
+            max_weight=DEFAULT_MAX_WEIGHT,
+            faithful_nonground_arith=True,
+            skip_piecewise_eq_split=False,
+        )
 
 
 struct ProveResult(Copyable, Movable):
@@ -165,9 +207,13 @@ def _clause_utility(arena: TermArena, lits: List[Literal]) -> Int:
     return n
 
 
-def _split_lits_by_max(arena: TermArena, lits: List[Literal]) -> Tuple[List[Literal], List[Literal]]:
+def _split_lits_by_max(
+    arena: TermArena,
+    lits: List[Literal],
+    ground_only: Bool = True,
+) -> Tuple[List[Literal], List[Literal]]:
     """Partition `lits` into `(largest_lits, non_largest_lits)` via `select_maximal_literals`."""
-    var sel = select_maximal_literals(arena, lits)
+    var sel = select_maximal_literals(arena, lits, ground_only)
     var max_lits = List[Literal](capacity=len(sel))
     var non_max = List[Literal](capacity=len(lits))
     for i in range(len(lits)):
@@ -178,8 +224,8 @@ def _split_lits_by_max(arena: TermArena, lits: List[Literal]) -> Tuple[List[Lite
     return (max_lits^, non_max^)
 
 
-def _has_positive_max_eq(arena: TermArena, cl: Clause) -> Bool:
-    var sel = select_maximal_literals(arena, cl.lits)
+def _has_positive_max_eq(arena: TermArena, cl: Clause, ground_only: Bool = True) -> Bool:
+    var sel = select_maximal_literals(arena, cl.lits, ground_only)
     for i in range(len(sel)):
         ref lit = cl.lits[sel[i]]
         if not lit.negated and arena.is_app(lit.atom) and arena.nodes[Int(lit.atom)].sym == SYM_EQ:
@@ -270,7 +316,7 @@ struct Prover(Movable):
         self.eq_active = List[Int]()
         self.rewrites = RewriteSet()
         self.units = UnitStore()
-        var mw = 0.0 if config.max_alg_clause_syms >= 500 else 5000.0
+        var mw = 0.0 if config.max_alg_clause_syms >= 500 else config.max_weight
         self.waiting = WaitingQueue(max_weight=mw)
         self.alg_clauses = List[List[Literal]]()
         self.alg_proof_ids = List[ProofId]()
@@ -315,12 +361,15 @@ struct Prover(Movable):
                 out = merge_labels(out, self.alg_labels[i])
         return out^
 
+    def _arith_ground_only(self) -> Bool:
+        return self.config.faithful_nonground_arith and self.ground_only
+
     def _rebuild_active_indices(mut self, arena: TermArena):
         self.lit_net.clear()
         self.eq_active.clear()
         for i in range(len(self.active)):
-            self.lit_net.insert_clause(arena, i, self.active[i])
-            if _has_positive_max_eq(arena, self.active[i]):
+            self.lit_net.insert_clause(arena, i, self.active[i], self.ground_only)
+            if _has_positive_max_eq(arena, self.active[i], self.ground_only):
                 self.eq_active.append(i)
 
     def _purge_deleted_clauses(mut self, arena: TermArena) raises:
@@ -332,8 +381,8 @@ struct Prover(Movable):
             if not self.splits.is_deleted(self.active[i].labels):
                 var idx = len(new_active)
                 var cl = self.active[i].copy()
-                self.lit_net.insert_clause(arena, idx, cl)
-                if _has_positive_max_eq(arena, cl):
+                self.lit_net.insert_clause(arena, idx, cl, self.ground_only)
+                if _has_positive_max_eq(arena, cl, self.ground_only):
                     self.eq_active.append(idx)
                 new_active.append(cl^)
         self.active = new_active^
@@ -377,7 +426,7 @@ struct Prover(Movable):
         """Eager ordered/unordered unit rewriting (`Rewrite.sml`): returns `False` if simplified to tautology."""
         if len(self.rewrites.rules) == 0 or len(lits) == 0:
             return True
-        for _ in range(24):
+        for _ in range(64):
             var step = self.rewrites.rewrite_one_step(arena, lits, labels, skip_pid, poly_def_only=poly_def_only)
             if not step:
                 break
@@ -388,7 +437,7 @@ struct Prover(Movable):
                     return False
                 lits = cleaned[0].copy()
             else:
-                var simp = simplify_clause_arith(arena, st[0])
+                var simp = simplify_clause_arith(arena, st[0], ground_only=self._arith_ground_only())
                 if not simp:
                     return False
                 lits = simp.take()
@@ -409,11 +458,11 @@ struct Prover(Movable):
         """
         if len(lits) < 2:
             return True
-        for _ in range(8):
+        for _ in range(32):
             var step = rewrite_neq_convs_one_step(arena, lits)
             if not step:
                 break
-            var simp = simplify_clause_arith(arena, step.take())
+            var simp = simplify_clause_arith(arena, step.take(), ground_only=self._arith_ground_only())
             if not simp:
                 return False
             lits = simp.take()
@@ -491,7 +540,7 @@ struct Prover(Movable):
         if not self.rewrites.add_unit_eq(arena, lit, pid, labels):
             return None
         _ = self.rewrites.reduce_rules(arena, self.proof)
-        if self._back_demod_depth >= 4 or len(self.active) == 0:
+        if self._back_demod_depth >= 16 or len(self.active) == 0:
             return None
         self._back_demod_depth += 1
 
@@ -573,7 +622,7 @@ struct Prover(Movable):
                 return (None, None)
             lits = cleaned[0].copy()
         else:
-            var simp_opt = simplify_clause_arith(arena, raw_lits)
+            var simp_opt = simplify_clause_arith(arena, raw_lits, ground_only=self._arith_ground_only())
             if not simp_opt:
                 return (None, None)
             lits = simp_opt.take()
@@ -766,7 +815,7 @@ struct Prover(Movable):
                     return ((ref_pid, used_lbls^), None)
             else:
                 self.skipped_by_alg_or_weight = True
-        elif not self.ground_only and rule != INF_AXIOM and cl.is_sos and not cl.is_ground(arena):
+        elif not self.ground_only and rule != INF_AXIOM and (not self.config.use_sos or cl.is_sos) and not cl.is_ground(arena):
             # Existential conjecture (`? [X] : F` or `! [Y] : ? [X] : F`, matching `Resolution.sml:135`
             # `Poly.ground_only := List.all (all_clause_lits Literal.isGround) conj_cls`):
             # single + multi-clause quantified `NRA`!
@@ -778,7 +827,7 @@ struct Prover(Movable):
                     var empty = List[Literal]()
                     var ref_pid = self.proof.record(INF_DECISION, empty, used_pids^, "rcf_univ_contradiction")
                     return ((ref_pid, used_lbls^), None)
-                if len(self.univ_alg_clauses) < 12 and cl.symbol_count(arena) <= self.eff_max_alg_syms:
+                if len(self.univ_alg_clauses) < 32 and cl.symbol_count(arena) <= self.eff_max_alg_syms:
                     self.univ_alg_clauses.append(cl.lits.copy())
                     self.univ_alg_pids.append(pid)
                     self.univ_alg_labels.append(cl.labels.copy())
@@ -831,7 +880,7 @@ struct Prover(Movable):
 
         var work: List[Tuple[List[Literal], List[Int32], ProofId]] = [(base[0].copy(), base[1].copy(), base[2])]
         var generated = 0
-        var max_factors = 16
+        var max_factors = 64
         var local_seen = Dict[String, Bool]()
 
         while len(work) > 0 and generated < max_factors:
@@ -843,7 +892,7 @@ struct Prover(Movable):
             var cl_pid = cur[2]
             if len(cl_lits) < 2 or self.splits.is_deleted(cl_lbls):
                 continue
-            var sel = select_maximal_literals(arena, cl_lits)
+            var sel = select_maximal_literals(arena, cl_lits, self.ground_only)
             for si in range(len(sel)):
                 if generated >= max_factors:
                     break
@@ -867,7 +916,7 @@ struct Prover(Movable):
                     for k in range(len(cl_lits)):
                         if k != j:
                             out.append(Literal(cl_lits[k].negated, arena.apply_subst(cl_lits[k].atom, subst)))
-                    var simp = simplify_clause_arith(arena, out)
+                    var simp = simplify_clause_arith(arena, out, ground_only=self._arith_ground_only())
                     if not simp:
                         continue
                     var flits = simp.take()
@@ -894,15 +943,15 @@ struct Prover(Movable):
         var labels: List[Int32],
         var parents: List[ProofId],
     ) raises -> Optional[Tuple[ProofId, List[Int32]]]:
-        """MetiTarski `Active.sml:982-1025` `addNegatedLeftSplit`:
-        index the learned negation `~left_lit` ONLY into `units` (which also covers unit subsumption),
-        `rewrites` (if level-0 unit eq), and `alg_clauses` (if algebraic) — NOT into `lit_net`,
-        `eq_active`, or `waiting`.
+        """MetiTarski `SplitStack.sml:1011` (`enterRight`):
+        register the learned negation `~left_lit` in `units`, `rewrites` (if level-0 unit eq),
+        and `alg_clauses` (if algebraic), AND enqueue non-algebraic negations into `waiting`
+        (`val waiting = Waiting.add waiting ((~1.0), negated)`) so right branches can resolve them.
         """
         if self.splits.is_deleted(labels):
             return None
         var raw_lits: List[Literal] = [neg_left]
-        var simp_opt = simplify_clause_arith(arena, raw_lits)
+        var simp_opt = simplify_clause_arith(arena, raw_lits, ground_only=self._arith_ground_only())
         if not simp_opt:
             return None
         var lits = simp_opt.take()
@@ -948,8 +997,8 @@ struct Prover(Movable):
                 if ref_res:
                     return ref_res^
         else:
-            # Non-algebraic learned left-split negations (e.g. `1 <= exp(s)`) must be
-            # available for special-function bound resolution so right branches can close.
+            # Faithful to `SplitStack.sml:1011`: enqueue non-algebraic `~left_lit` into `waiting`
+            # with initial distance so right branches can resolve against special-function bounds.
             var cid = self.next_clause_id
             self.next_clause_id += 1
             var cl = Clause(cid, lits^, labels^, True, 1.0, pid, "split_learn")
@@ -1007,15 +1056,16 @@ struct Prover(Movable):
             var cur = pending.take()
             var cur_pid = cur[0]
             var cur_lbls = cur[1].copy()
-            var bt = self.splits.handle_empty_clause(cur_lbls, cur_pid)
+            var bt = self.splits.handle_empty_clause(cur_lbls, cur_pid, self.proof)
+            var merged_pid = bt.merged_empty_pid if bt.merged_empty_pid != NO_PROOF else cur_pid
             if bt.globally_proved:
-                return cur_pid
+                return merged_pid
             self._purge_deleted_clauses(arena)
             var r_emp = self._restore_clauses_list(arena, bt.restored_parents)
             if r_emp:
                 pending = r_emp.take()
                 continue
-            var parents: List[ProofId] = [bt.parent_proof_id, cur_pid]
+            var parents: List[ProofId] = [bt.parent_proof_id, merged_pid]
             if case .Some(neg_left) = bt.learned_neg_left:
                 var e1 = self._admit_negated_left_split(
                     arena, neg_left, bt.learn_labels.copy(), parents.copy()
@@ -1042,8 +1092,8 @@ struct Prover(Movable):
         """Binary resolution on unsigned KBO-maximal literals of `given` and `partner`."""
         var g_lits = given.lits.copy()
         var p_lits = rename_clause_apart(arena, partner)
-        var g_sel = select_maximal_literals(arena, g_lits)
-        var p_sel = select_maximal_literals(arena, p_lits)
+        var g_sel = select_maximal_literals(arena, g_lits, self.ground_only)
+        var p_sel = select_maximal_literals(arena, p_lits, self.ground_only)
         var sos = given.is_sos or partner.is_sos
         var lbls = merge_labels(given.labels, partner.labels)
         if self.splits.is_deleted(lbls):
@@ -1063,19 +1113,19 @@ struct Prover(Movable):
                 if not arena.unify(lg.atom, lp.atom, subst):
                     continue
                 # MetiTarski `Clause.sml:379,384`: post-substitution maximality via `select_maximal_literals`
-                # (uses `atomToTerms` unpacking `=` and ignoring ground algebraic siblings).
+                # (uses `atomToTerms` unpacking `=` and ignoring algebraic siblings).
                 var sub_g_lits = List[Literal](capacity=len(g_lits))
                 for k in range(len(g_lits)):
                     sub_g_lits.append(Literal(g_lits[k].negated, arena.apply_subst(g_lits[k].atom, subst)))
                 if len(sub_g_lits) > 1:
-                    var g_post_max = select_maximal_literals(arena, sub_g_lits)
+                    var g_post_max = select_maximal_literals(arena, sub_g_lits, self.ground_only)
                     if not _idx_in_list(idx_g, g_post_max):
                         continue
                 var sub_p_lits = List[Literal](capacity=len(p_lits))
                 for k in range(len(p_lits)):
                     sub_p_lits.append(Literal(p_lits[k].negated, arena.apply_subst(p_lits[k].atom, subst)))
                 if len(sub_p_lits) > 1:
-                    var p_post_max = select_maximal_literals(arena, sub_p_lits)
+                    var p_post_max = select_maximal_literals(arena, sub_p_lits, self.ground_only)
                     if not _idx_in_list(idx_p, p_post_max):
                         continue
                 var resolvent = List[Literal](capacity=len(sub_g_lits) + len(sub_p_lits) - 2)
@@ -1103,9 +1153,9 @@ struct Prover(Movable):
         if self.splits.is_deleted(lbls):
             return
         var e_lits = rename_clause_apart(arena, eq_cl)
-        var e_sel = select_maximal_literals(arena, e_lits)
+        var e_sel = select_maximal_literals(arena, e_lits, self.ground_only)
         var t_lits = target_cl.lits.copy()
-        var t_sel = select_maximal_literals(arena, t_lits)
+        var t_sel = select_maximal_literals(arena, t_lits, self.ground_only)
         var sos = eq_cl.is_sos or target_cl.is_sos
 
         for ei in range(len(e_sel)):
@@ -1115,33 +1165,33 @@ struct Prover(Movable):
                 continue
             var lhs = arena.arg(le.atom, 0)
             var rhs = arena.arg(le.atom, 1)
+            # Pure KBO orientation first (`Clause.sml:431-446`); fall back to definitional
+            # orientation only when KBO returns `KBO_INCOMPARABLE`.
             var dirs = List[Tuple[TermId, TermId]]()
-            if is_def_expansion(arena, lhs, rhs):
+            var cmp = kbo_compare(arena, lhs, rhs)
+            if cmp == KBO_GREATER:
+                dirs.append((lhs, rhs))
+            elif cmp == KBO_LESS:
+                dirs.append((rhs, lhs))
+            elif is_def_expansion(arena, lhs, rhs):
                 dirs.append((lhs, rhs))
             elif is_def_expansion(arena, rhs, lhs):
                 dirs.append((rhs, lhs))
             else:
-                var cmp = kbo_compare(arena, lhs, rhs)
-                if cmp == KBO_GREATER:
-                    dirs.append((lhs, rhs))
-                elif cmp == KBO_LESS:
-                    dirs.append((rhs, lhs))
-                else:
-                    dirs.append((lhs, rhs))
-                    dirs.append((rhs, lhs))
+                dirs.append((lhs, rhs))
+                dirs.append((rhs, lhs))
 
             for d_idx in range(len(dirs)):
                 var from_t = dirs[d_idx][0]
                 var to_t = dirs[d_idx][1]
-                if arena.is_var(from_t):
-                    continue
+                var from_is_var = arena.is_var(from_t)
                 for ti in range(len(t_sel)):
                     var idx_t = t_sel[ti]
                     var sub_paths = arena.collect_nonvar_paths(t_lits[idx_t].atom)
                     for si in range(len(sub_paths)):
                         ref path = sub_paths[si][0]
                         var sub = sub_paths[si][1]
-                        if arena.nodes[Int(sub)].sym != arena.nodes[Int(from_t)].sym:
+                        if not from_is_var and arena.nodes[Int(sub)].sym != arena.nodes[Int(from_t)].sym:
                             continue
                         var subst = Subst()
                         if not arena.unify(from_t, sub, subst):
@@ -1159,7 +1209,7 @@ struct Prover(Movable):
                         for k in range(len(e_lits)):
                             sub_e_lits.append(Literal(e_lits[k].negated, arena.apply_subst(e_lits[k].atom, subst)))
                         if len(sub_e_lits) > 1:
-                            var e_post_max = select_maximal_literals(arena, sub_e_lits)
+                            var e_post_max = select_maximal_literals(arena, sub_e_lits, self.ground_only)
                             if not _idx_in_list(idx_e, e_post_max):
                                 continue
 
@@ -1167,7 +1217,7 @@ struct Prover(Movable):
                         for k in range(len(t_lits)):
                             sub_t_lits.append(Literal(t_lits[k].negated, arena.apply_subst(t_lits[k].atom, subst)))
                         if len(sub_t_lits) > 1:
-                            var t_post_max = select_maximal_literals(arena, sub_t_lits)
+                            var t_post_max = select_maximal_literals(arena, sub_t_lits, self.ground_only)
                             if not _idx_in_list(idx_t, t_post_max):
                                 continue
 
@@ -1190,8 +1240,10 @@ struct Prover(Movable):
         given: Clause,
         mut out_derived: List[_DerivedClause],
     ) raises:
-        """Reflexivity resolution: eliminate `~(t = u)` when `t` and `u` unify (`Clause.sml`)."""
-        var sel = select_maximal_literals(arena, given.lits)
+        """Reflexivity resolution: eliminate `~(t = u)` when `t` and `u` unify and the literal
+        remains maximal after applying the MGU (`Clause.sml:348-358`).
+        """
+        var sel = select_maximal_literals(arena, given.lits, self.ground_only)
         for si in range(len(sel)):
             var idx = sel[si]
             ref lit = given.lits[idx]
@@ -1202,10 +1254,17 @@ struct Prover(Movable):
             var subst = Subst()
             if not arena.unify(lhs, rhs, subst):
                 continue
-            var out = List[Literal](capacity=len(given.lits) - 1)
+            var sub_lits = List[Literal](capacity=len(given.lits))
             for k in range(len(given.lits)):
+                sub_lits.append(Literal(given.lits[k].negated, arena.apply_subst(given.lits[k].atom, subst)))
+            if len(sub_lits) > 1:
+                var post_max = select_maximal_literals(arena, sub_lits, self.ground_only)
+                if not _idx_in_list(idx, post_max):
+                    continue
+            var out = List[Literal](capacity=len(sub_lits) - 1)
+            for k in range(len(sub_lits)):
                 if k != idx:
-                    out.append(Literal(given.lits[k].negated, arena.apply_subst(given.lits[k].atom, subst)))
+                    out.append(sub_lits[k])
             var parents: List[ProofId] = [given.proof_id]
             out_derived.append(_DerivedClause(out^, given.labels.copy(), given.is_sos, INF_REFL, parents^, "refl_resolve"))
 
@@ -1315,7 +1374,7 @@ struct Prover(Movable):
         """
         self.clauses_generated += 1
         var raw_lits: List[Literal] = [left_lit]
-        var simp_opt = simplify_clause_arith(arena, raw_lits)
+        var simp_opt = simplify_clause_arith(arena, raw_lits, ground_only=self._arith_ground_only())
         if not simp_opt:
             return (UInt8(1), None, None)
         var lits = simp_opt.take()
@@ -1344,6 +1403,30 @@ struct Prover(Movable):
                         return (UInt8(0), None, (pid, left_labels^))
                 else:
                     ui += 1
+            if self.splits.depth() > 0:
+                var cui = 0
+                while cui < len(lits):
+                    var cchk = self.units.check_literal_cross_level(arena, lits[cui], left_labels, self.splits)
+                    if cchk[0] == 1:
+                        self.splits.save_deleted_clause(
+                            cchk[2],
+                            RestoredClause(lits.copy(), left_labels.copy(), pid, distance, is_sos),
+                        )
+                        return (UInt8(1), None, None)
+                    if cchk[0] == 2:
+                        var new_lbls = merge_labels(left_labels, cchk[2])
+                        self.splits.save_deleted_clause(
+                            new_lbls,
+                            RestoredClause(lits.copy(), left_labels.copy(), pid, distance, is_sos),
+                        )
+                        _ = lits.pop(cui)
+                        left_labels = new_lbls^
+                        var rp: List[ProofId] = [cchk[1], pid]
+                        pid = self.proof.record(INF_RESOLVE, lits, rp^, "unit_del")
+                        if len(lits) == 0:
+                            return (UInt8(0), None, (pid, left_labels^))
+                    else:
+                        cui += 1
 
         if len(self.alg_clauses) > 0:
             var del_a = self.rcf.algebraic_literal_deletion(
@@ -1362,6 +1445,32 @@ struct Prover(Movable):
         var cid = self.next_clause_id
         self.next_clause_id += 1
         var cl = Clause(cid, lits^, left_labels^, is_sos, distance, pid, "split_left")
+
+        # Forward syntactic subsumption against `active` (with cross-level restoration),
+        # matching `_admit_single_clause` (`Active.sml`).
+        var cl_len = len(cl.lits)
+        var cross_sub_lbls = List[Int32]()
+        var found_cross_sub = False
+        for i in range(len(self.active)):
+            ref act = self.active[i]
+            if len(act.lits) > cl_len:
+                continue
+            if self.splits.is_deleted(act.labels):
+                continue
+            if labels_subset(act.labels, cl.labels):
+                if clause_subsumes(arena, act, cl):
+                    return (UInt8(1), None, None)
+            elif self.splits.depth() > 0 and not found_cross_sub:
+                if clause_subsumes(arena, act, cl):
+                    found_cross_sub = True
+                    cross_sub_lbls = act.labels.copy()
+        if found_cross_sub:
+            self.splits.save_deleted_clause(
+                cross_sub_lbls,
+                RestoredClause(cl.lits.copy(), cl.labels.copy(), pid, distance, is_sos),
+            )
+            return (UInt8(1), None, None)
+
         self.seen_labels[cl.canonical_key()] = cl.labels.copy()
 
         if len(cl.lits) == 1:
@@ -1538,8 +1647,9 @@ struct Prover(Movable):
                         outside_sos_count = 0
                         return (True, None)
 
-        # (b) `unforcedBacktrack` on exhausted split branch (`SplitStack.sml:1110-1134`)!
-        if self.splits.depth() > 0:
+        # (b) `unforcedBacktrack` on exhausted split branch (`SplitStack.sml:1110-1134`, `Resolution.sml:252-298`):
+        # only when `waiting` actually emptied (NOT when `outside_limit_hit` fired!).
+        if not outside_limit_hit and self.splits.depth() > 0:
             var ubt = self.splits.unforced_backtrack()
             if ubt.did_backtrack:
                 if ubt.popped_parent_proof_id != NO_PROOF:
@@ -1555,10 +1665,10 @@ struct Prover(Movable):
                 return (True, None)
 
         # (c) In-place `maxalg = 1001` retry preserving level-0 clauses (`Resolution.sml:270-298`)!
+        # Preserves `self.waiting.max_weight` (matching `Resolution.sml:278`).
         if (self.config.rerun_high_max_alg and self.eff_max_alg_syms < 1000
                 and self.skipped_by_alg_or_weight and not self._timed_out()):
             self.eff_max_alg_syms = 1001
-            self.waiting.max_weight = 0.0
             outside_sos_count = 0
 
             var lvl0_clauses = List[Clause]()
@@ -1777,12 +1887,12 @@ struct Prover(Movable):
         """Collect all deductions of `given` (`Active.deduce`): splits, reflexivity, Sturm bounds,
         indexed binary resolution, and paramodulation. Returns `False` if timed out.
         """
-        var max_part = _split_lits_by_max(arena, given.lits)
+        var max_part = _split_lits_by_max(arena, given.lits, self.ground_only)
         ref max_lits = max_part[0]
         ref non_max_lits = max_part[1]
 
         # 1. Product sign-splitting restricted to `largestLiterals` (`Active.sml:103`).
-        var p_splits = product_split_clause(arena, max_lits)
+        var p_splits = product_split_clause(arena, max_lits, ground_only=self.ground_only)
         for si in range(len(p_splits)):
             var br = p_splits[si].copy()
             for ni in range(len(non_max_lits)):
@@ -1813,7 +1923,11 @@ struct Prover(Movable):
                 else:
                     eq_rest.append(ml)
             if len(eq_cands) > 0:
-                var eq_splits = equals_split_clause(arena, eq_cands)
+                var eq_splits = equals_split_clause(
+                    arena, eq_cands,
+                    skip_piecewise=self.config.skip_piecewise_eq_split,
+                    ground_only=self.ground_only,
+                )
                 for si in range(len(eq_splits)):
                     var br = eq_splits[si].copy()
                     for ni in range(len(eq_rest)):
@@ -1827,7 +1941,7 @@ struct Prover(Movable):
                     )
 
             # 4. Square/product-zero splitting restricted to `largestLiterals` (`Active.sml:236`).
-            var sq_splits = square_split_clause(arena, max_lits)
+            var sq_splits = square_split_clause(arena, max_lits, ground_only=self.ground_only)
             for si in range(len(sq_splits)):
                 var br = sq_splits[si].copy()
                 for ni in range(len(non_max_lits)):
@@ -1856,7 +1970,7 @@ struct Prover(Movable):
                 or given.origin_name.startswith("leq_")
             )
         )
-        var cand_indices = self.lit_net.query_complementary(arena, given)
+        var cand_indices = self.lit_net.query_complementary(arena, given, self.ground_only)
         for ci in range(len(cand_indices)):
             if self._timed_out():
                 return False
@@ -2041,8 +2155,8 @@ struct Prover(Movable):
             # Move `given` into `active` and index in `lit_net` / `eq_active`.
             var act_idx = len(self.active)
             self.active.append(given.copy())
-            self.lit_net.insert_clause(arena, act_idx, given)
-            var given_has_eq = _has_positive_max_eq(arena, given)
+            self.lit_net.insert_clause(arena, act_idx, given, self.ground_only)
+            var given_has_eq = _has_positive_max_eq(arena, given, self.ground_only)
             if given_has_eq:
                 self.eq_active.append(act_idx)
 

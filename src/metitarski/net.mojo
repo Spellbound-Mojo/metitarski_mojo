@@ -22,8 +22,14 @@ struct LiteralNet(Movable):
     def clear(mut self):
         self.buckets.clear()
 
-    def insert_clause(mut self, arena: TermArena, active_idx: Int, cl: Clause):
-        var sel = select_maximal_literals(arena, cl.lits)
+    def insert_clause(
+        mut self,
+        arena: TermArena,
+        active_idx: Int,
+        cl: Clause,
+        ground_only: Bool = True,
+    ):
+        var sel = select_maximal_literals(arena, cl.lits, ground_only)
         var added_keys = Dict[String, Bool]()
         for i in range(len(sel)):
             ref lit = cl.lits[sel[i]]
@@ -59,9 +65,14 @@ struct LiteralNet(Movable):
         except:
             pass
 
-    def query_complementary(self, arena: TermArena, cl: Clause) -> List[Int]:
+    def query_complementary(
+        self,
+        arena: TermArena,
+        cl: Clause,
+        ground_only: Bool = True,
+    ) -> List[Int]:
         """Return candidate active clause indices whose maximal literals may unify complementarily with `cl`."""
-        var sel = select_maximal_literals(arena, cl.lits)
+        var sel = select_maximal_literals(arena, cl.lits, ground_only)
         var seen = Dict[Int, Bool]()
         var out = List[Int]()
 

@@ -814,7 +814,7 @@ def _spoly_to_horner_iter(
 def spoly_to_term(mut arena: TermArena, p: SPoly) raises -> TermId:
     """Reify canonical `SPoly` in MetiTarski 2.4 Horner form (`Poly.sml:60-159`):
     dominant atoms (quotients > unary special functions > KBO-largest atoms) sit outermost as
-    `c + x * q` without `SYM_POW` bloat (falling back to flat form if degree > 12 or > 16 atoms).
+    `c + x * q` without `SYM_POW` bloat (falling back to flat form if degree > 16 or > 16 atoms).
     """
     if len(p.terms) == 0:
         return arena.mk_int(0)
@@ -833,7 +833,7 @@ def spoly_to_term(mut arena: TermArena, p: SPoly) raises -> TermId:
             if a not in seen:
                 seen[a] = True
                 atoms.append(a)
-    if max_deg > 12 or len(atoms) > 16:
+    if max_deg > 16 or len(atoms) > 16:
         return _spoly_to_term_flat(arena, p)
 
     # Sort atoms descending by `Poly.sml` `priority` (dominant atom outermost).

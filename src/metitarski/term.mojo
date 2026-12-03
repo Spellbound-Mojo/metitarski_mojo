@@ -168,12 +168,15 @@ struct TermArena(Movable):
     def is_skolem_sym(self, sym: SymId) -> Bool:
         return sym in self.skolem_syms
 
-    def fresh_skolem(mut self, hint: String = "x") -> TermId:
-        """Create a fresh ground 0-ary Skolem constant."""
+    def fresh_skolem_fn(mut self, hint: String = "x") -> SymId:
+        """Register a fresh Skolem symbol (constant or function) `sko_<hint>_<id>`."""
         var name = String("sko_", hint, "_", self.next_skolem)
         self.next_skolem += 1
-        var sid = self.intern_sym(name, is_skolem=True)
-        return self.mk_const(sid)
+        return self.intern_sym(name, is_skolem=True)
+
+    def fresh_skolem(mut self, hint: String = "x") -> TermId:
+        """Create a fresh ground 0-ary Skolem constant."""
+        return self.mk_const(self.fresh_skolem_fn(hint))
 
     def intern_var(mut self, name: String) -> VarId:
         """Look up or register a named variable."""

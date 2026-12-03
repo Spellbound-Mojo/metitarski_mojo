@@ -15,7 +15,7 @@ Covers:
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
 from metitarski import (
     TermArena, Literal, Clause, ProofId, MTProof, NO_PROOF,
-    INF_ASSUME, INF_EQUALITY, INF_SUBST, INF_DECISION,
+    INF_ASSUME, INF_EQUALITY, INF_SUBST, INF_DECISION, INF_CASE_SPLIT,
     SYM_ADD, SYM_SUB, SYM_MUL, SYM_POW, SYM_LE, SYM_EQ, SYM_SIN, SYM_EXP, SYM_PI,
     RCFEngine, RCF_SAT, RCF_UNSAT,
     RewriteSet, UnitStore,
@@ -25,6 +25,8 @@ from metitarski import (
 )
 from metitarski.split_stack import RestoredClause, labels_contains
 from metitarski.rewrite import rewrite_neq_convs_one_step
+from metitarski.waiting import DEFAULT_MAX_WEIGHT
+from metitarski.prover import _DerivedClause
 from metitarski_judgment import reconstruct_recipe
 
 
@@ -404,6 +406,112 @@ def test_inplace_maxalg_1001_retry() raises:
     var rec = reconstruct_recipe(a, goals, res.proof, res.proof_root)
     assert_true(rec.verified)
     print("  [PASS] In-place maxalg=1001 retry + proof reconstruction verified")
+
+
+def test_round2_right_collapse_proof_and_reconstruct() raises:
+    """Round-2 #6: Explicit 2-parent `right_collapse` proof node connects both left & right
+    refutations into the extracted proof cone and passes `reconstruct_recipe`.
+    """
+    var a = TermArena()
+    var x = a.fresh_skolem("x")
+    var l1 = Literal(False, a.mk_binary(SYM_LE, a.mk_unary(SYM_EXP, x), a.mk_int(0)))
+    var r1 = Literal(False, a.mk_binary(SYM_LE, a.mk_unary(SYM_EXP, a.mk_binary(SYM_ADD, x, a.mk_int(1))), a.mk_int(0)))
+
+    var proof = MTProof()
+    var p_root = proof.record(INF_ASSUME, [l1, r1], List[ProofId](), "goal_0")
+    var p_left_emp = proof.record(INF_DECISION, List[Literal](), [p_root], "left_emp")
+    var p_right_emp = proof.record(INF_DECISION, List[Literal](), [p_root], "right_emp")
+
+    var ss = SplitStack(max_depth=10)
+    var s1 = ss.push_split(l1, [r1], [l1, r1], List[Int32](), p_root, 1.0, True)
+    var bt1 = ss.handle_empty_clause(s1[1], p_left_emp, proof)
+    assert_false(bt1.globally_proved)
+    assert_equal(bt1.merged_empty_pid, p_left_emp)
+
+    var bt2 = ss.handle_empty_clause(bt1.new_labels, p_right_emp, proof)
+    assert_true(bt2.globally_proved)
+    assert_true(bt2.merged_empty_pid != p_right_emp)
+    ref merge_step = proof.steps[Int(bt2.merged_empty_pid)]
+    assert_equal(merge_step.rule, INF_CASE_SPLIT)
+    assert_equal(merge_step.note, "right_collapse")
+    assert_equal(len(merge_step.conclusion), 0)
+    assert_equal(len(merge_step.parents), 2)
+    assert_equal(merge_step.parents[0], p_left_emp)
+    assert_equal(merge_step.parents[1], p_right_emp)
+
+    # End-to-end prover split proof reconstruction with `right_collapse`:
+    var a2 = TermArena()
+    var parsed = parse_tptp_conjecture(
+        a2,
+        "fof(split_rc, conjecture, ! [X] : ((X <= -1 | 1 <= X) => exp(abs(X)) >= 2)).",
+    )
+    var pr = Prover(ProverConfig(max_given=200, use_preflight_refute=False))
+    var res = pr.prove(a2, parsed[1])
+    assert_true(res.is_proved())
+    var rec = reconstruct_recipe(a2, parsed[1], res.proof, res.proof_root)
+    assert_true(rec.verified)
+    print("  [PASS] Round-2 #6: Explicit right_collapse proof node & reconstruct_recipe verified")
+
+
+def test_round2_prover_faithful_preset_weight_and_refl() raises:
+    """Round-2 #4, #7, #9, #13: `ProverConfig.max_weight`, `ProverConfig.faithful()`,
+    post-substitution maximality in `_collect_reflexivity_resolve`, and `outside_limit_hit` recovery.
+    """
+    # 1. Default max_weight = 2000.0 wired into WaitingQueue + `ProverConfig.faithful()` preset:
+    var cfg_def = ProverConfig()
+    assert_equal(cfg_def.max_weight, DEFAULT_MAX_WEIGHT)
+    var pr_def = Prover(cfg_def)
+    assert_equal(pr_def.waiting.max_weight, DEFAULT_MAX_WEIGHT)
+
+    var cfg_f = ProverConfig.faithful(max_given=200)
+    assert_false(cfg_f.quick_alg_simp)
+    assert_false(cfg_f.use_quotient_zero_split)
+    assert_false(cfg_f.use_sturm_deduce)
+    assert_false(cfg_f.use_preflight_refute)
+    assert_true(cfg_f.faithful_nonground_arith)
+    assert_false(cfg_f.skip_piecewise_eq_split)
+    assert_equal(cfg_f.max_weight, DEFAULT_MAX_WEIGHT)
+
+    var a = TermArena()
+    var p = parse_tptp_conjecture(a, "fof(exp_f, conjecture, ! [X] : (exp(X) >= 1 + X)).")
+    var pr_f = Prover(cfg_f)
+    var res_f = pr_f.prove(a, p[1])
+    assert_true(res_f.is_proved())
+    var rec_f = reconstruct_recipe(a, p[1], res_f.proof, res_f.proof_root)
+    assert_true(rec_f.verified)
+
+    # 2. Post-substitution maximality in `_collect_reflexivity_resolve`:
+    #    Clause: `~(X = sin(Y)) | sin(X) <= 0`. Pre-subst, `X` and `sin(Y)` are KBO-incomparable
+    #    with `sin(X) <= 0` so both literals are maximal; after unifying `X -> sin(Y)`,
+    #    `sin(sin(Y)) <= 0` strictly KBO-dominates `~(sin(Y) = sin(Y))`, so refl_resolve MUST NOT fire!
+    var a2 = TermArena()
+    var vX = a2.mk_var_named("X")
+    var vY = a2.mk_var_named("Y")
+    var sin_y = a2.mk_unary(SYM_SIN, vY)
+    var sin_x = a2.mk_unary(SYM_SIN, vX)
+    var neq_lit = Literal(True, a2.mk_binary(SYM_EQ, vX, sin_y))
+    var sin_lit = Literal(False, a2.mk_binary(SYM_LE, sin_x, a2.mk_int(0)))
+    var pr2 = Prover(ProverConfig(use_preflight_refute=False))
+    var cl2 = Clause(0, [neq_lit, sin_lit], List[Int32](), True, 1.0, ProofId(0), "refl_test")
+    var refl_out = List[_DerivedClause]()
+    pr2._collect_reflexivity_resolve(a2, cl2, refl_out)
+    assert_equal(len(refl_out), 0)
+
+    # 3. Verify `outside_limit_hit` skips `unforced_backtrack` and preserves `waiting.max_weight`:
+    var pr3 = Prover(ProverConfig(max_given=10, use_preflight_refute=False))
+    var x = a2.fresh_skolem("x")
+    var s_l1 = Literal(False, a2.mk_binary(SYM_LE, a2.mk_unary(SYM_SIN, x), a2.mk_int(0)))
+    var s_r1 = Literal(False, a2.mk_binary(SYM_LE, a2.mk_unary(SYM_EXP, x), a2.mk_int(1)))
+    _ = pr3.splits.push_split(s_l1, [s_r1], [s_l1, s_r1], List[Int32](), ProofId(0), 1.0, True)
+    var last_unk = 0
+    var out_sos = 200
+    var rec_hit = pr3._try_waiting_empty_recovery(a2, True, last_unk, out_sos)
+    # `outside_limit_hit=True` skips `unforced_backtrack`, proceeds to `maxalg=1001` retry (resetting stack),
+    # and MUST preserve `waiting.max_weight == DEFAULT_MAX_WEIGHT` (NOT zeroing it)!
+    assert_equal(pr3.splits.total_unforced_backtracks, 0)
+    assert_equal(pr3.waiting.max_weight, DEFAULT_MAX_WEIGHT)
+    _ = rec_hit^
+    print("  [PASS] Round-2 #4, #7, #9, #13: Faithful preset, max_weight, outside_limit_hit recovery verified")
 
 
 def main() raises:

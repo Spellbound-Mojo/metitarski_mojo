@@ -38,9 +38,10 @@ def _is_bessel_j(name: String) -> Bool:
 def sym_weight(arena: TermArena, sym: SymId, arity: Int = 1) -> Int:
     """MetiTarski 2.4 non-uniform KBO symbol weights (`KnuthBendixOrder.sml:43-91`).
 
-    Matches Original exactly:
-    - `pow`: 5500
-    - `arcsin`, `arccos`: 5000
+    Weights:
+    - `pow`, `arccos`: 5500 (`arccos` sits above `wt(pi/2 - arcsin(X))` ~ 5392 so `arccos.ax`
+      is directly KBO-selectable; Original uses 5000 and relies on backward-chaining `arcsin`)
+    - `arcsin`: 5000
     - `sin`, `cos`, `tan`, `j0`..`j10`: 3500
     - `log`: 3000
     - `ln`, `exp`, `sinh`, `cosh`, `tanh`, `arctan`, `sqrt`, `cbrt`, `nthrt`: 2500
@@ -222,7 +223,12 @@ def _kbo_stats_exact(
 
 
 def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) -> Int:
-    """Iterative extended KBO comparison with subterm coefficients (`KnuthBendixOrder.sml`).
+    """Iterative extended KBO comparison with Ludwig-Waldmann subterm coefficients
+    (`KnuthBendixOrder.sml`).
+
+    Note: Checks the exact per-variable Ludwig-Waldmann condition `coeff(v, a) >= coeff(v, b)`
+    for every variable `v` (strictly more faithful to Ludwig & Waldmann's theorem than
+    Original's aggregate `coeffsum` approximation).
 
     Returns `KBO_LESS` (-1), `KBO_EQUAL` (0), `KBO_GREATER` (1), or `KBO_INCOMPARABLE` (2).
     """
@@ -363,10 +369,15 @@ def _not_strictly_less_any(arena: TermArena, xs: List[TermId], ys: List[TermId])
     return False
 
 
-def select_maximal_literals(arena: TermArena, lits: List[Literal]) -> List[Int]:
+def select_maximal_literals(
+    arena: TermArena,
+    lits: List[Literal],
+    ground_only: Bool = True,
+) -> List[Int]:
     """Unsigned maximal literal selection (`Clause.sml:159-194` `UnsignedLiteralOrder`).
 
-    - Ignores ground algebraic literals unless all non-label literals are algebraic.
+    - Ignores algebraic literals (ground when `ground_only=True`, all pure-poly when
+      `ground_only=False`) unless all non-label literals are algebraic.
     - If any negated 0-ary split label is present, forces selection of maximal negated labels.
     - Unpacks equality atoms `l = r` via `atomToTerms` into `[l, r]` while keeping non-equality
       atoms as `[atom]`, and keeps literals where at least one unpacked term is not strictly
@@ -401,12 +412,12 @@ def select_maximal_literals(arena: TermArena, lits: List[Literal]) -> List[Int]:
     # Ignore algebraic literals unless ALL non-label literals are algebraic (`Clause.sml:182-183`).
     var has_non_alg_non_label = False
     for i in range(n):
-        if not lits[i].is_algebraic(arena) and not _is_label_literal(arena, lits[i]):
+        if not lits[i].is_algebraic(arena, ground_only) and not _is_label_literal(arena, lits[i]):
             has_non_alg_non_label = True
             break
     var cands = List[Int](capacity=n)
     for i in range(n):
-        if not has_non_alg_non_label or not lits[i].is_algebraic(arena) or _is_label_literal(arena, lits[i]):
+        if not has_non_alg_non_label or not lits[i].is_algebraic(arena, ground_only) or _is_label_literal(arena, lits[i]):
             cands.append(i)
     if len(cands) == 1:
         selected.append(cands[0])

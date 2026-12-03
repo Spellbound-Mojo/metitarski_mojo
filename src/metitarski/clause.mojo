@@ -94,9 +94,14 @@ struct Literal(Copyable, Movable, ImplicitlyCopyable, Equatable):
     def is_ground(self, arena: TermArena) -> Bool:
         return arena.is_ground(self.atom)
 
-    def is_algebraic(self, arena: TermArena) -> Bool:
-        """True if the literal is a ground polynomial inequality/equality (no special fns, no division, no lgen)."""
-        if not arena.is_ground(self.atom):
+    def is_algebraic(self, arena: TermArena, ground_only: Bool = True) -> Bool:
+        """True if the literal is a polynomial inequality/equality (no special fns, no division, no lgen).
+
+        When `ground_only=True` (default, matching MetiTarski's ground problem mode), requires the
+        literal to be ground; when `ground_only=False` (quantified/existential mode), non-ground
+        pure-polynomial literals are also algebraic (`Clause.sml` / `RCF.sml`).
+        """
+        if ground_only and not arena.is_ground(self.atom):
             return False
         var sym = arena.nodes[Int(self.atom)].sym
         if sym != SYM_LE and sym != SYM_EQ:
@@ -179,11 +184,11 @@ struct Clause(Copyable, Movable):
                 return False
         return True
 
-    def is_algebraic(self, arena: TermArena) -> Bool:
+    def is_algebraic(self, arena: TermArena, ground_only: Bool = True) -> Bool:
         if len(self.lits) == 0:
             return False
         for i in range(len(self.lits)):
-            if not self.lits[i].is_algebraic(arena):
+            if not self.lits[i].is_algebraic(arena, ground_only):
                 return False
         return True
 
@@ -267,7 +272,7 @@ def clause_subsumes(arena: TermArena, subsumer: Clause, target: Clause) -> Bool:
     # Explicit backtracking stack: (sub_idx, target_start_idx, subst_snapshot)
     var stack: List[Tuple[Int, Int, Subst]] = [(0, 0, Subst())]
     var steps = 0
-    while len(stack) > 0 and steps < 2048:
+    while len(stack) > 0 and steps < 4096:
         steps += 1
         var top = stack.pop()
         var si = top[0]

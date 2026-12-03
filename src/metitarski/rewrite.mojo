@@ -428,7 +428,7 @@ struct RewriteSet(Movable):
             return changed_pids^
 
         var steps = 0
-        var max_steps = 64
+        var max_steps = 256
         var made_progress = True
         while made_progress and steps < max_steps:
             made_progress = False

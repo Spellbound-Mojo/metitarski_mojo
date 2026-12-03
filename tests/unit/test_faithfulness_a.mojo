@@ -23,11 +23,12 @@ from metitarski import (
     Context, Real, sqrt, exp, prove,
 )
 from metitarski.kbo import sym_weight, sym_subterm_coeff, sym_precedence
-from metitarski.arith import lower_rfrac, spoly_to_term, LIT_KEEP
+from metitarski.arith import lower_rfrac, spoly_to_term, LIT_KEEP, LIT_TRUE, LIT_FALSE
+from metitarski.formula import FNode, FM_LIT, FM_AND, FM_OR, skolemize_and_cnf
 from metitarski.waiting import WaitingQueue, clause_priority_weight, DEFAULT_MAX_WEIGHT
 from metitarski.tptp import (
     format_tstp_proof, parse_smt2_conjecture, format_smt2_clauses,
-    _check_missing_includes,
+    parse_tptp_file, _check_missing_includes,
 )
 
 
@@ -192,10 +193,144 @@ def test_item8_tptp_tstp_smt2() raises:
     print("  [PASS] Item 8: FOF free-var rejection, missing-include warnings, interval mode, TSTP, SMT-LIB2")
 
 
+def test_round2_skolem_definitional_cnf_and_transitive_includes() raises:
+    # 1. Polarity-aware quantifier Skolemization under implication LHS:
+    #    `(! [X] : 0 <= X) => 0 <= 1` negated is `(! [X] : 0 <= X) & ~(0 <= 1)`:
+    #    `X` on LHS of `=>` MUST stay a universal variable (non-ground), NOT a Skolem constant!
+    var a1 = TermArena()
+    var p_imp = parse_tptp_conjecture(
+        a1,
+        "fof(pol_imp, conjecture, (! [X] : (0 <= X)) => (0 <= 1)).",
+    )
+    var found_nonground_x = False
+    for ci in range(len(p_imp[1])):
+        for li in range(len(p_imp[1][ci])):
+            if not a1.is_ground(p_imp[1][ci][li].atom):
+                found_nonground_x = True
+    assert_true(found_nonground_x)
+
+    # 2. Alternating quantifiers `? [X] : ! [Y] : (X <= Y)` (negated: `! [X] : ? [Y] : ~(X <= Y)`):
+    #    `Y` MUST become a unary Skolem function `sko_Y_...(V)` applied to universal `X`!
+    var a2 = TermArena()
+    var p_alt = parse_tptp_conjecture(
+        a2,
+        "fof(alt_q, conjecture, ? [X] : ! [Y] : (X <= Y)).",
+    )
+    assert_equal(len(p_alt[1]), 1)
+    assert_equal(len(p_alt[1][0]), 1)
+    var alt_atom = p_alt[1][0][0].atom
+    var alt_lhs = a2.arg(alt_atom, 0)
+    var alt_rhs = a2.arg(alt_atom, 1)
+    assert_true(a2.is_var(alt_lhs))
+    assert_true(a2.is_app(alt_rhs))
+    assert_equal(Int(a2.nodes[Int(alt_rhs)].arity), 1)
+    assert_true(a2.is_skolem_sym(a2.nodes[Int(alt_rhs)].sym))
+    assert_equal(a2.arg(alt_rhs, 0), alt_lhs)
+
+    # 3. Plaisted-Greenbaum Tseitin definitional CNF fallback prevents 2^8 = 256 clause blowup:
+    var a3 = TermArena()
+    var dummy = Literal(False, 0)
+    var nodes = List[FNode]()
+    var disj_root = -1
+    for i in range(8):
+        var s1 = a3.fresh_skolem(String("a", i))
+        var s2 = a3.fresh_skolem(String("b", i))
+        var l1 = Literal(False, a3.mk_binary(SYM_LE, s1, a3.mk_int(0)))
+        var l2 = Literal(False, a3.mk_binary(SYM_LE, s2, a3.mk_int(0)))
+        nodes.append(FNode(FM_LIT, -1, -1, l1))
+        var n1 = len(nodes) - 1
+        nodes.append(FNode(FM_LIT, -1, -1, l2))
+        var n2 = len(nodes) - 1
+        nodes.append(FNode(FM_AND, n1, n2, dummy))
+        var conj = len(nodes) - 1
+        if disj_root < 0:
+            disj_root = conj
+        else:
+            nodes.append(FNode(FM_OR, disj_root, conj, dummy))
+            disj_root = len(nodes) - 1
+    var cnf = skolemize_and_cnf(a3, nodes, disj_root, False, max_clauses=512, tseitin_threshold=16)
+    assert_true(len(cnf) < 48)
+    var saw_def_pred = False
+    for ci in range(len(cnf)):
+        for li in range(len(cnf[ci])):
+            if "def_cnf_" in a3.format_term(cnf[ci][li].atom):
+                saw_def_pred = True
+    assert_true(saw_def_pred)
+
+    # 4. Transitive `.ax` includes + ground axioms inside `.ax` stay in `axioms` (not `goal_clauses`):
+    with open("/tmp/mt_trans_b.ax", "w") as fb:
+        fb.write("cnf(b_ground, axiom, 0 <= 1).\ncnf(b_univ, axiom, X <= X).\n")
+    with open("/tmp/mt_trans_a.ax", "w") as fa:
+        fa.write("include('mt_trans_b.ax').\ncnf(a_univ, axiom, 0 <= X | X <= 0).\n")
+    with open("/tmp/mt_trans_prob.tptp", "w") as fp:
+        fp.write("include('mt_trans_a.ax').\nfof(p, conjecture, ! [X] : (0 <= X^2)).\n")
+    var a4 = TermArena()
+    var prob = parse_tptp_file(a4, "/tmp/mt_trans_prob.tptp", tptp_root="/tmp")
+    assert_equal(len(prob.goal_clauses), 1)
+    assert_equal(len(prob.axioms), 3)
+    var saw_b_ground = False
+    for ai in range(len(prob.axioms)):
+        if prob.axioms[ai].name == "b_ground":
+            saw_b_ground = True
+    assert_true(saw_b_ground)
+    print("  [PASS] Round-2 #1 & #10: Polarity Skolem functions, Tseitin CNF, transitive .ax includes")
+
+
+def test_round2_arith_ground_policy_and_type_preds() raises:
+    var a = TermArena()
+    var x = a.fresh_skolem("x")
+    var vX = a.mk_var_named("X")
+    var vY = a.mk_var_named("Y")
+
+    # 1. `$real`, `$rat`, `$int` predicates (`Poly.sml:542-544`)
+    var real_s = a.intern_sym("$real")
+    var rat_s = a.intern_sym("$rat")
+    var int_s = a.intern_sym("$int")
+    assert_equal(simplify_literal_arith(a, Literal(False, a.mk_unary(real_s, x)))[0], LIT_TRUE)
+    assert_equal(simplify_literal_arith(a, Literal(True, a.mk_unary(real_s, x)))[0], LIT_FALSE)
+    assert_equal(simplify_literal_arith(a, Literal(False, a.mk_unary(rat_s, a.mk_frac(3, 2))))[0], LIT_TRUE)
+    assert_equal(simplify_literal_arith(a, Literal(False, a.mk_unary(int_s, a.mk_int(4))))[0], LIT_TRUE)
+    assert_equal(simplify_literal_arith(a, Literal(False, a.mk_unary(int_s, a.mk_frac(3, 2))))[0], LIT_FALSE)
+    assert_equal(simplify_literal_arith(a, Literal(True, a.mk_unary(int_s, a.mk_frac(3, 2))))[0], LIT_TRUE)
+
+    # 2. `_simp_rel_zero` handles `t * r <= 0` and `t * r = 0` (`Poly.sml:463,487,512`)
+    var prod_neg = a.mk_binary(SYM_MUL, a.mk_unary(SYM_SIN, x), a.mk_int(-2))
+    var s_neg = simplify_literal_arith(a, Literal(False, a.mk_binary(SYM_LE, prod_neg, a.mk_int(0))))
+    assert_equal(s_neg[0], LIT_KEEP)
+    assert_equal(a.arg(s_neg[1].atom, 0), a.mk_int(0))
+    assert_equal(a.arg(s_neg[1].atom, 1), a.mk_unary(SYM_SIN, x))
+
+    # 3. Ground-only policy on non-ground comparisons (`Poly.sml:555-557`):
+    #    simplifies each side independently without rearranging `X + 2 <= Y` to `X - Y + 2 <= 0`.
+    var ng_lhs = a.mk_binary(SYM_ADD, vX, a.mk_binary(SYM_ADD, a.mk_int(1), a.mk_int(1)))
+    var ng_rhs = a.mk_binary(SYM_ADD, vY, a.mk_int(0))
+    var ng_lit = Literal(False, a.mk_binary(SYM_LE, ng_lhs, ng_rhs))
+    var ng_res = simplify_literal_arith(a, ng_lit, ground_only=True)
+    assert_equal(ng_res[0], LIT_KEEP)
+    assert_equal(a.arg(ng_res[1].atom, 1), vY)
+
+    # 4. `equals_split_clause(..., skip_piecewise=False)` splits `abs(x) = 1`
+    var abs_eq = Literal(False, a.mk_binary(SYM_EQ, a.mk_unary(SYM_ABS, x), a.mk_int(1)))
+    assert_equal(len(equals_split_clause(a, [abs_eq], skip_piecewise=True)), 0)
+    assert_equal(len(equals_split_clause(a, [abs_eq], skip_piecewise=False)), 2)
+
+    # 5. `Literal.is_algebraic(a, ground_only=False)` & `select_maximal_literals(..., ground_only=False)`
+    var ng_alg = Literal(False, a.mk_binary(SYM_LE, vX, a.mk_int(0)))
+    assert_false(ng_alg.is_algebraic(a, ground_only=True))
+    assert_true(ng_alg.is_algebraic(a, ground_only=False))
+    var ng_sf = Literal(False, a.mk_binary(SYM_LE, a.mk_unary(SYM_SIN, x), a.mk_int(0)))
+    var sel_ng = select_maximal_literals(a, [ng_alg, ng_sf], ground_only=False)
+    assert_equal(len(sel_ng), 1)
+    assert_equal(sel_ng[0], 1)
+    print("  [PASS] Round-2 #2, #3, #8, #11: Type preds, non-ground arith policy, skip_piecewise, ground_only")
+
+
 def main() raises:
     print("=== MetiTarski Track A Faithfulness Tests ===")
     test_item2_kbo_and_atom_to_terms()
     test_item3_and_item9_arith()
     test_item6_waiting()
     test_item8_tptp_tstp_smt2()
+    test_round2_skolem_definitional_cnf_and_transitive_includes()
+    test_round2_arith_ground_policy_and_type_preds()
     print("=== ALL TRACK A FAITHFULNESS TESTS PASSED ===")
