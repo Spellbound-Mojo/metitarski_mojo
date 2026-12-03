@@ -296,7 +296,11 @@ struct TermArena(Movable):
                 has_div = True
             if (child.flags & FLAG_HAS_ABS) != 0:
                 has_abs = True
-            total_size += child.size
+            var size_cap: UInt32 = 1_000_000_000
+            if child.size >= size_cap - total_size:
+                total_size = size_cap
+            else:
+                total_size += child.size
         var flags: UInt8 = 0
         if ground:
             flags |= FLAG_GROUND
@@ -390,7 +394,7 @@ struct TermArena(Movable):
             seen[cur] = True
             ref node = self.nodes[Int(cur)]
             if node.kind == KIND_APP:
-                if is_special_sym(node.sym) or node.sym == SYM_PI:
+                if is_special_sym(node.sym, Int(node.arity)) or node.sym == SYM_PI:
                     out[node.sym] = True
                 var start = Int(node.data)
                 for i in range(Int(node.arity)):
@@ -487,6 +491,56 @@ struct TermArena(Movable):
                         memo[cur] = self.mk_app(sym, new_args)
                     else:
                         memo[cur] = cur
+            else:
+                memo[cur] = cur
+        return memo.get(tid).or_else(tid)
+
+    def apply_match_subst(mut self, tid: TermId, subst: Subst) -> TermId:
+        """Iterative single-pass simultaneous substitution for `match_term` results.
+
+        Unlike `apply_subst` (which chases triangular unifier chains), this replaces each
+        `KIND_VAR` in `tid` directly by `subst[v]` without re-substituting into the RHS,
+        preventing variable capture and swap cycles when rule and target share variable IDs.
+        """
+        if subst.is_empty() or self.is_ground(tid):
+            return tid
+        var memo = Dict[TermId, TermId]()
+        var work: List[Tuple[TermId, Bool]] = [(tid, False)]
+        while len(work) > 0:
+            var item = work.pop()
+            var cur = item[0]
+            var visited = item[1]
+            if cur in memo:
+                continue
+            if self.is_ground(cur):
+                memo[cur] = cur
+                continue
+            var kind = self.nodes[Int(cur)].kind
+            if kind == KIND_VAR:
+                var vid = self.nodes[Int(cur)].data
+                var bound = subst.get(vid)
+                if case .Some(rhs) = bound:
+                    memo[cur] = rhs
+                else:
+                    memo[cur] = cur
+            elif kind == KIND_APP:
+                var arity = Int(self.nodes[Int(cur)].arity)
+                var start = Int(self.nodes[Int(cur)].data)
+                var sym = self.nodes[Int(cur)].sym
+                if not visited:
+                    work.append((cur, True))
+                    for i in range(arity - 1, -1, -1):
+                        work.append((self.arg_pool[start + i], False))
+                else:
+                    var new_args = List[TermId](capacity=arity)
+                    var changed = False
+                    for i in range(arity):
+                        var old_c = self.arg_pool[start + i]
+                        var new_c = memo.get(old_c).or_else(old_c)
+                        if new_c != old_c:
+                            changed = True
+                        new_args.append(new_c)
+                    memo[cur] = self.mk_app(sym, new_args) if changed else cur
             else:
                 memo[cur] = cur
         return memo.get(tid).or_else(tid)

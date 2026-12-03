@@ -552,7 +552,7 @@ def decide_univariate_rcf(
             if not rf_opt:
                 return (CAD_UNKNOWN, None)
             var rf = rf_opt.take()
-            if not rf.den.is_const():
+            if len(rf.guards) > 0 or not rf.den.is_const():
                 return (CAD_UNKNOWN, None)
             var dv = rf.den.const_val()
             if dv.sign() == 0:
@@ -812,21 +812,74 @@ def _f64_lit_provably_false(flit: _F64Lit, iv: Tuple[Float64, Float64]) -> Bool:
             return iv[0] == 0.0 and iv[1] == 0.0
 
 
+def _f64_to_exact_rat(x: Float64) raises -> Optional[Rational]:
+    """Convert any finite IEEE-754 binary64 `Float64` to its exact `Rational` value (zero rounding)."""
+    if isnan(x) or isinf(x):
+        return None
+    if x == 0.0:
+        return Rational(0)
+    var neg = x < 0.0
+    var v = -x if neg else x
+    var exp2 = 0
+    var two52 = Float64(Int64(1) << 52)
+    var two53 = Float64(Int64(1) << 53)
+    while v >= two53:
+        v *= 0.5
+        exp2 += 1
+    while v < two52:
+        v *= 2.0
+        exp2 -= 1
+    var mant = Integer(Int64(v))
+    if neg:
+        mant = -mant
+    if exp2 >= 0:
+        var p = Integer(1)
+        var b = Integer(2)
+        var e = exp2
+        while e > 0:
+            if (e & 1) != 0:
+                p = p * b
+            e >>= 1
+            if e > 0:
+                b = b * b
+        return Rational(mant * p, Integer(1))
+    var p = Integer(1)
+    var b = Integer(2)
+    var e = -exp2
+    while e > 0:
+        if (e & 1) != 0:
+            p = p * b
+        e >>= 1
+        if e > 0:
+            b = b * b
+    return Rational(mant, p)
+
+
 def _compact_rat_in_iv(lo: Float64, hi: Float64) raises -> Optional[Rational]:
-    """Pick the simplest dyadic rational near midpoint strictly inside `[lo, hi]`."""
-    var mf = 0.5 * (lo + hi)
+    """Pick a simple dyadic rational (or exact midpoint rational) guaranteed inside `[lo, hi]`."""
+    if isnan(lo) or isnan(hi) or isinf(lo) or isinf(hi) or lo > hi:
+        return None
+    var mf = lo + 0.5 * (hi - lo)
     if isnan(mf) or isinf(mf):
         return None
-    var dens: List[Int] = [1, 4, 16, 64, 256, 4096, 1048576]
+    var lo_r_opt = _f64_to_exact_rat(lo)
+    var hi_r_opt = _f64_to_exact_rat(hi)
+    if not lo_r_opt or not hi_r_opt:
+        return None
+    var lo_r = lo_r_opt.take()
+    var hi_r = hi_r_opt.take()
+    var dens: List[Int64] = [1, 4, 16, 64, 256, 4096, 1048576, 16777216, 268435456]
+    var abs_mf = -mf if mf < 0.0 else mf
     for di in range(len(dens)):
         var d = dens[di]
         var df = Float64(d)
-        var s = Int(mf * df + (0.5 if mf >= 0.0 else -0.5))
-        var v = Float64(s) / df
-        if v >= lo and v <= hi:
-            return Rational(Integer(s), Integer(d))
-    var scaled = Int(mf * 1048576.0)
-    return Rational(Integer(scaled), Integer(1048576))
+        if abs_mf * df >= 1.0e15:
+            break
+        var s = Int64(mf * df + (0.5 if mf >= 0.0 else -0.5))
+        var cand = Rational(Integer(s), Integer(d))
+        if cand >= lo_r and cand <= hi_r:
+            return cand
+    return _f64_to_exact_rat(mf)
 
 
 def _try_exact_mid_sat(
@@ -908,7 +961,7 @@ def bap_multivar_icp(
             if not rf_opt:
                 return (CAD_UNKNOWN, None)
             var rf = rf_opt.take()
-            if not rf.den.is_const() or rf.den.const_val().sign() == 0:
+            if len(rf.guards) > 0 or not rf.den.is_const() or rf.den.const_val().sign() == 0:
                 return (CAD_UNKNOWN, None)
             var dv = rf.den.const_val()
             var poly = rf.num.copy()

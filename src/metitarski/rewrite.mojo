@@ -12,7 +12,7 @@ from .term import (
     TermArena, TermId, SymId, VarId, Subst,
     KIND_APP, SYM_EQ, SYM_ABS, is_special_sym,
 )
-from .clause import Literal, ProofId, MTProof, INF_EQUALITY
+from .clause import Literal, ProofId, NO_PROOF, MTProof, INF_EQUALITY
 from .kbo import kbo_compare, KBO_GREATER, KBO_LESS
 from .split_stack import SplitStack, labels_subset
 
@@ -318,7 +318,7 @@ struct RewriteSet(Movable):
                 var subst = Subst()
                 if not arena.match_term(rule.lhs, sub, subst):
                     continue
-                var repl = arena.apply_subst(rule.rhs, subst)
+                var repl = arena.apply_match_subst(rule.rhs, subst)
                 if repl == sub:
                     continue
                 # Dynamic KBO termination check for unordered rules (`Rewrite.sml:255-257`).
@@ -363,7 +363,7 @@ struct RewriteSet(Movable):
                     var subst = Subst()
                     if not arena.match_term(rule.lhs, sub, subst):
                         continue
-                    var repl = arena.apply_subst(rule.rhs, subst)
+                    var repl = arena.apply_match_subst(rule.rhs, subst)
                     if repl == sub:
                         continue
                     # Dynamic KBO termination check for unordered rules (`Rewrite.sml:255-257`).
@@ -426,7 +426,7 @@ struct RewriteSet(Movable):
                     var subst = Subst()
                     if not arena.match_term(rule.lhs, sub, subst):
                         continue
-                    var repl = arena.apply_subst(rule.rhs, subst)
+                    var repl = arena.apply_match_subst(rule.rhs, subst)
                     if repl == sub:
                         continue
                     if not rule.ordered and kbo_compare(arena, sub, repl) != KBO_GREATER:
@@ -434,19 +434,21 @@ struct RewriteSet(Movable):
                     return True
         return False
 
-    def reduce_rules(
+    def reduce_rules_with_labels(
         mut self,
         mut arena: TermArena,
         mut proof: MTProof,
-    ) raises -> List[ProofId]:
+    ) raises -> List[Tuple[ProofId, List[Int32]]]:
         """Inter-reduce existing rules in `self` (`Rewrite.sml:493-640`), recording valid `INF_EQUALITY`
-        steps in `proof`. Returns the list of newly reduced rule `ProofId`s.
+        steps in `proof`. Returns `(new_pid, labels)` for EVERY newly reduced non-trivial equation
+        (including equations that could not be re-oriented as rewrite rules, e.g. `1 = 0`).
         """
-        var changed_pids = List[ProofId]()
+        var changed = List[Tuple[ProofId, List[Int32]]]()
         if not self.needs_reduce or len(self.rules) <= 1:
             self.needs_reduce = False
-            return changed_pids^
+            return changed^
 
+        var superseded = Dict[ProofId, Bool]()
         var steps = 0
         var max_steps = 256
         var made_progress = True
@@ -484,6 +486,7 @@ struct RewriteSet(Movable):
                 if did_rw:
                     steps += 1
                     made_progress = True
+                    superseded[cur_pid] = True
                     # Remove all existing entries for `cur_pid`.
                     var kept = List[RewriteRule](capacity=len(self.rules))
                     for k in range(len(self.rules)):
@@ -496,14 +499,30 @@ struct RewriteSet(Movable):
                         var new_lits: List[Literal] = [Literal(False, arena.mk_binary(SYM_EQ, new_l, new_r))]
                         var rp: List[ProofId] = [rw_pid, cur_pid]
                         var new_pid = proof.record(INF_EQUALITY, new_lits, rp^, "rw_reduce")
-                        if self._add_oriented_pair(arena, new_l, new_r, new_pid, cur_lbls):
-                            changed_pids.append(new_pid)
+                        _ = self._add_oriented_pair(arena, new_l, new_r, new_pid, cur_lbls)
+                        changed.append((new_pid, cur_lbls^))
                     # Restart scan safely after rebuilding `self.rules`.
                     break
                 eq_idx += 1
 
         self.needs_reduce = False
-        return changed_pids^
+        var final_changed = List[Tuple[ProofId, List[Int32]]](capacity=len(changed))
+        for i in range(len(changed)):
+            if changed[i][0] not in superseded:
+                final_changed.append((changed[i][0], changed[i][1].copy()))
+        return final_changed^
+
+    def reduce_rules(
+        mut self,
+        mut arena: TermArena,
+        mut proof: MTProof,
+    ) raises -> List[ProofId]:
+        """Inter-reduce existing rules in `self`, returning newly reduced rule `ProofId`s."""
+        var pairs = self.reduce_rules_with_labels(arena, proof)
+        var out = List[ProofId](capacity=len(pairs))
+        for i in range(len(pairs)):
+            out.append(pairs[i][0])
+        return out^
 
 
 struct UnitEntry(Copyable, Movable):
@@ -590,6 +609,7 @@ struct UnitStore(Movable):
         arena: TermArena,
         lit: Literal,
         cl_labels: List[Int32],
+        skip_pid: ProofId = NO_PROOF,
     ) raises -> Tuple[UInt8, ProofId]:
         """Check `lit` against active units (ground & non-ground) with `labels_subset`.
 
@@ -601,6 +621,8 @@ struct UnitStore(Movable):
             ref b = self.by_key[pos_key]
             for i in range(len(b)):
                 ref u = self.entries[b[i]]
+                if u.pid == skip_pid:
+                    continue
                 if labels_subset(u.labels, cl_labels) and self._entry_matches(arena, u, lit.atom):
                     return (UInt8(1), u.pid)
         # 2. Check opposite-sign units (unit literal deletion).
@@ -609,6 +631,8 @@ struct UnitStore(Movable):
             ref b = self.by_key[neg_key]
             for i in range(len(b)):
                 ref u = self.entries[b[i]]
+                if u.pid == skip_pid:
+                    continue
                 if labels_subset(u.labels, cl_labels) and self._entry_matches(arena, u, lit.atom):
                     return (UInt8(2), u.pid)
         return (UInt8(0), ProofId(0))
@@ -619,6 +643,7 @@ struct UnitStore(Movable):
         lit: Literal,
         cl_labels: List[Int32],
         splits: SplitStack,
+        skip_pid: ProofId = NO_PROOF,
     ) raises -> Tuple[UInt8, ProofId, List[Int32]]:
         """Check `lit` against deeper split-level active units (`not labels_subset(u.labels, cl_labels)`).
 
@@ -630,6 +655,8 @@ struct UnitStore(Movable):
             ref b = self.by_key[pos_key]
             for i in range(len(b)):
                 ref u = self.entries[b[i]]
+                if u.pid == skip_pid:
+                    continue
                 if (not labels_subset(u.labels, cl_labels) and not splits.is_deleted(u.labels)
                         and self._entry_matches(arena, u, lit.atom)):
                     return (UInt8(1), u.pid, u.labels.copy())
@@ -638,6 +665,8 @@ struct UnitStore(Movable):
             ref b = self.by_key[neg_key]
             for i in range(len(b)):
                 ref u = self.entries[b[i]]
+                if u.pid == skip_pid:
+                    continue
                 if (not labels_subset(u.labels, cl_labels) and not splits.is_deleted(u.labels)
                         and self._entry_matches(arena, u, lit.atom)):
                     return (UInt8(2), u.pid, u.labels.copy())

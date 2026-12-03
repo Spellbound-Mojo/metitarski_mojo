@@ -466,10 +466,13 @@ struct MTProof(Copyable, Movable):
         return pid
 
     def extract_cone(self, root: ProofId) -> List[ProofStep]:
-        """Extract only the reachable proof steps in topological order (parents before children)."""
+        """Extract only the reachable proof steps in topological order (parents before children),
+        using 3-color cycle detection so cyclic proof DAGs never infinite-loop.
+        """
         if root == NO_PROOF or Int(root) >= len(self.steps):
             return List[ProofStep]()
-        var visited = Dict[ProofId, Bool]()
+        # 0 = unvisited, 1 = gray (visiting on stack), 2 = black (emitted)
+        var state = Dict[ProofId, UInt8]()
         var order = List[ProofId]()
         var stack: List[Tuple[ProofId, Bool]] = [(root, False)]
         while len(stack) > 0:
@@ -479,16 +482,17 @@ struct MTProof(Copyable, Movable):
             if pid == NO_PROOF or Int(pid) >= len(self.steps):
                 continue
             if done:
-                if pid not in visited:
-                    visited[pid] = True
+                if state.get(pid).or_else(UInt8(0)) != 2:
+                    state[pid] = 2
                     order.append(pid)
                 continue
-            if pid in visited:
+            if state.get(pid).or_else(UInt8(0)) != 0:
                 continue
+            state[pid] = 1
             stack.append((pid, True))
             ref ps = self.steps[Int(pid)].parents
             for i in range(len(ps) - 1, -1, -1):
-                if ps[i] not in visited:
+                if state.get(ps[i]).or_else(UInt8(0)) == 0:
                     stack.append((ps[i], False))
         var out = List[ProofStep](capacity=len(order))
         for i in range(len(order)):

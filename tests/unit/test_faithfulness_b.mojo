@@ -13,20 +13,24 @@ Covers:
 """
 
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
-from apn_mojo import Rational
+from apn_mojo import Integer, Rational
 from polynomials import QQ, Budget, NoContext, DensePoly, isolate_real_roots
 from metitarski import (
     TermArena, Literal, Clause, ProofId, MTProof, NO_PROOF,
     INF_ASSUME, INF_EQUALITY, INF_SUBST, INF_DECISION, INF_CASE_SPLIT, INF_RESOLVE, INF_SPLIT,
-    SYM_ADD, SYM_SUB, SYM_MUL, SYM_POW, SYM_LE, SYM_EQ, SYM_SIN, SYM_EXP, SYM_ABS, SYM_PI,
-    RCFEngine, RCF_SAT, RCF_UNSAT,
+    SYM_ADD, SYM_SUB, SYM_MUL, SYM_DIV, SYM_POW, SYM_LE, SYM_EQ, SYM_SIN, SYM_EXP, SYM_ABS, SYM_PI,
+    RCFEngine, RCF_SAT, RCF_UNSAT, RCF_UNKNOWN,
     RewriteSet, UnitStore,
     SplitStack, simplify_clause_arith,
     Prover, ProverConfig, AxiomDef, parse_tptp_conjecture,
-    STATUS_PROVED, STATUS_EXHAUSTED,
+    STATUS_PROVED, STATUS_EXHAUSTED, STATUS_COUNTEREXAMPLE,
 )
 from metitarski.smt2 import parse_smt2_conjecture
-from metitarski.univar_cad import check_univar_poly_unsat_on_box, decide_univariate_rcf, CAD_SAT, CAD_UNSAT
+from metitarski.univar_cad import (
+    check_univar_poly_unsat_on_box, decide_univariate_rcf, _compact_rat_in_iv,
+    CAD_SAT, CAD_UNSAT,
+)
+from metitarski.refute import preflight_refute
 from metitarski.clause import clause_subsumes
 from metitarski.arith import simplify_literal_arith, is_arith_tautology
 from metitarski.poly import term_compare, kbo_or_term_gt
@@ -372,13 +376,16 @@ def test_posthoc_minimization_and_faithful_pi_bounds() raises:
     var rec = reconstruct_recipe(a1, goals, r_opt.proof, r_opt.proof_root)
     assert_true(rec.verified)
 
-    # 2. Faithful `pi` bounds: explicit `pi` inequalities are NOT overridden by hardcoded `(3.1415926, 3.1415927)`!
+    # 2. Sound `pi` bounds: built-in `(3.1415926, 3.1415927)` is ALWAYS intersected with user `pi` bounds!
     var a2 = TermArena()
     var pi_t = a2.mk_const(SYM_PI)
     var rcf = RCFEngine()
-    var lo_explicit = Literal(False, a2.mk_binary(SYM_LE, a2.mk_frac(313, 100), pi_t))  # 3.13 <= pi
-    var hi_explicit = Literal(False, a2.mk_binary(SYM_LE, pi_t, a2.mk_frac(314, 100)))  # pi <= 3.14
-    assert_equal(rcf.check_sat(a2, [[lo_explicit], [hi_explicit]]), RCF_SAT)
+    var lo_bad = Literal(False, a2.mk_binary(SYM_LE, a2.mk_frac(313, 100), pi_t))  # 3.13 <= pi
+    var hi_bad = Literal(False, a2.mk_binary(SYM_LE, pi_t, a2.mk_frac(314, 100)))  # pi <= 3.14 (contradicts pi!)
+    assert_equal(rcf.check_sat(a2, [[lo_bad], [hi_bad]]), RCF_UNSAT)
+    var lo_ok = Literal(False, a2.mk_binary(SYM_LE, a2.mk_frac(314, 100), pi_t))   # 3.14 <= pi
+    var hi_ok = Literal(False, a2.mk_binary(SYM_LE, pi_t, a2.mk_frac(315, 100)))   # pi <= 3.15
+    assert_equal(rcf.check_sat(a2, [[lo_ok], [hi_ok]]), RCF_SAT)
 
     # Without any explicit `pi` inequality, fallback `(3.1415926, 3.1415927)` IS injected:
     var sx = a2.fresh_skolem("x")
@@ -972,6 +979,183 @@ def test_round7_cad_soundness_smt2_and_reconstruct() raises:
     var rec = reconstruct_recipe(ar, goals, pr_r, p3)
     assert_true(rec.verified)
     print("  [PASS] Round-7 #1-#4: 1D CAD open-sector soundness, SMT-LIB2 parser, and MT-G6 verifier verified")
+
+
+def test_round8_term_rewrite_clause_prover_rcf_and_refute() raises:
+    """Verify Round-8 soundness & bug fixes across term, clause, rewrite, prover, rcf, univar_cad, and refute."""
+    from std.collections import Dict
+    from metitarski.term import SymId
+
+    # 1. `apply_match_subst`: single-pass simultaneous substitution avoids capture & swap cycles!
+    var a1 = TermArena()
+    var f_sym = a1.intern_sym("f_cap")
+    var vX = a1.mk_var_named("X")
+    var vY = a1.mk_var_named("Y")
+    var one = a1.mk_int(1)
+    var rw1 = RewriteSet()
+    var lhs1 = a1.mk_binary(f_sym, vX, vY)
+    # Rule: f_cap(X, Y) = X  applied to  f_cap(Y, 1)  MUST yield Y (NOT 1!).
+    assert_true(rw1.add_unit_eq(a1, Literal(False, a1.mk_binary(SYM_EQ, lhs1, vX)), ProofId(1), List[Int32]()))
+    var tgt1 = a1.mk_binary(f_sym, vY, one)
+    var res1 = rw1.rewrite_one_step(a1, [Literal(False, a1.mk_binary(SYM_LE, tgt1, one))], List[Int32](), NO_PROOF)
+    assert_true(Bool(res1))
+    assert_equal(res1.value()[0][0].atom, a1.mk_binary(SYM_LE, vY, one))
+
+    # Swap rule: g_swap(X, Y) = X - Y applied to g_swap(Y, X) MUST yield Y - X (NOT X - X!).
+    var g_sym = a1.intern_sym("g_swap")
+    var rw2 = RewriteSet()
+    var g_xy = a1.mk_binary(g_sym, vX, vY)
+    var xmy = a1.mk_binary(SYM_SUB, vX, vY)
+    assert_true(rw2.add_unit_eq(a1, Literal(False, a1.mk_binary(SYM_EQ, g_xy, xmy)), ProofId(2), List[Int32]()))
+    var g_yx = a1.mk_binary(g_sym, vY, vX)
+    var res2 = rw2.rewrite_one_step(a1, [Literal(False, a1.mk_binary(SYM_LE, g_yx, one))], List[Int32](), NO_PROOF)
+    assert_true(Bool(res2))
+    assert_equal(res2.value()[0][0].atom, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_SUB, vY, vX), one))
+
+    # 2. `UnitStore.check_literal` `skip_pid` avoids self-match hiding opposite-sign unit!
+    var us = UnitStore()
+    var p_sym = a1.intern_sym("p_u")
+    var sa = a1.fresh_skolem("a")
+    var pa = Literal(False, a1.mk_unary(p_sym, sa))
+    us.add(a1, pa, ProofId(10), List[Int32]())
+    us.add(a1, pa.negate(), ProofId(11), List[Int32]())
+    var chk_skip = us.check_literal(a1, pa, List[Int32](), skip_pid=ProofId(10))
+    assert_equal(Int(chk_skip[0]), 2)
+    assert_equal(Int(chk_skip[1]), 11)
+
+    # 3. `TermNode.size` saturation cap & `collect_special_syms` arity check!
+    var dag = a1.mk_int(1)
+    for _ in range(34):
+        dag = a1.mk_binary(SYM_ADD, dag, dag)
+    assert_equal(Int(a1.nodes[Int(dag)].size), 1_000_000_000)
+    var spec_map = Dict[SymId, Bool]()
+    var exp_const = a1.mk_const(SYM_EXP)  # 0-ary `exp` is NOT special!
+    a1.collect_special_syms(exp_const, spec_map)
+    assert_false(SYM_EXP in spec_map)
+    a1.collect_special_syms(a1.mk_unary(SYM_EXP, sa), spec_map)
+    assert_true(SYM_EXP in spec_map)
+
+    # 4. `MTProof.extract_cone` cycle detection terminates cleanly on cyclic DAGs!
+    var cyc = MTProof()
+    var cp0 = cyc.record(INF_ASSUME, List[Literal](), [ProofId(1)], "c0")
+    var cp1 = cyc.record(INF_ASSUME, List[Literal](), [cp0], "c1")
+    var cone_cyc = cyc.extract_cone(cp1)
+    assert_equal(len(cone_cyc), 2)
+
+    # 5. Inter-reduction ground contradiction `a = 1 & a = 0` -> `1 = 0` proved & reconstructed!
+    var a5 = TermArena()
+    var s5 = a5.fresh_skolem("a")
+    var g5: List[List[Literal]] = [
+        [Literal(False, a5.mk_binary(SYM_EQ, s5, a5.mk_int(1)))],
+        [Literal(False, a5.mk_binary(SYM_EQ, s5, a5.mk_int(0)))],
+    ]
+    var pr5 = Prover(ProverConfig(max_given=30, use_preflight_refute=False))
+    var r5 = pr5.prove(a5, g5, use_auto_axioms=False)
+    assert_true(r5.is_proved())
+    assert_true(reconstruct_recipe(a5, g5, r5.proof, r5.proof_root).verified)
+
+    # 11. `preflight_refute` MUST be skipped whenever `extra_axioms` is non-empty!
+    var a11 = TermArena()
+    var x11 = a11.fresh_skolem("x")
+    var g11: List[List[Literal]] = [[Literal(True, a11.mk_binary(SYM_LE, x11, a11.mk_int(0)))]]
+    var ax11: List[AxiomDef] = [AxiomDef("x_nonpos", [Literal(False, a11.mk_binary(SYM_LE, x11, a11.mk_int(0)))])]
+    var pr11 = Prover(ProverConfig(max_given=30, use_preflight_refute=True))
+    var r11 = pr11.prove(a11, g11, use_auto_axioms=False, extra_axioms=ax11)
+    assert_true(r11.is_proved())
+
+    # 13. `check_univ_clause_false` with `SYM_PI` MUST NOT treat `c_pi` existentially!
+    var a13 = TermArena()
+    var vx13 = a13.mk_var_named("X")
+    var pi13 = a13.mk_const(SYM_PI)
+    var rcf13 = RCFEngine()
+    # Negation of `exists X. (0 <= X & pi <= 3.14159261)` is `~(0 <= X) | ~(pi <= 3.14159261)`:
+    # mathematically TRUE for real pi (3.14159265...), so `check_univ_clause_false` MUST return False!
+    var ucl_bad: List[Literal] = [
+        Literal(True, a13.mk_binary(SYM_LE, a13.mk_int(0), vx13)),
+        Literal(True, a13.mk_binary(SYM_LE, pi13, a13.mk_frac(314159261, 100000000))),
+    ]
+    assert_false(rcf13.check_univ_clause_false(a13, ucl_bad, List[List[Literal]]()))
+    # Negation of `exists X. (0 <= X & pi <= 3.2)` IS false (pi < 3.2), so MUST return True!
+    var ucl_ok: List[Literal] = [
+        Literal(True, a13.mk_binary(SYM_LE, a13.mk_int(0), vx13)),
+        Literal(True, a13.mk_binary(SYM_LE, pi13, a13.mk_frac(32, 10))),
+    ]
+    assert_true(rcf13.check_univ_clause_false(a13, ucl_ok, List[List[Literal]]()))
+
+    # 14 & 16. Zero-var `None` returns `RCF_UNKNOWN` (not UNSAT!), `Int` overflow safe,
+    #          and clause `[1/0 <= 0, 0 <= 1]` evaluates to `RCF_SAT`!
+    var a14 = TermArena()
+    var rcf14 = RCFEngine()
+    var big_pow = a14.mk_binary(SYM_POW, a14.mk_int(2), a14.mk_int(4097))
+    assert_equal(rcf14.check_sat(a14, [[Literal(False, a14.mk_binary(SYM_LE, big_pow, a14.mk_int(0)))]]), RCF_UNKNOWN)
+    var huge_exp = a14.mk_rat(Rational(Integer("1000000000000000000000000000000"), Integer(1)))
+    var huge_pow = a14.mk_binary(SYM_POW, a14.mk_int(2), huge_exp)
+    assert_equal(rcf14.check_sat(a14, [[Literal(False, a14.mk_binary(SYM_LE, huge_pow, a14.mk_int(0)))]]), RCF_UNKNOWN)
+    var div0 = a14.mk_binary(SYM_DIV, a14.mk_int(1), a14.mk_int(0))
+    var cl_div0_sat: List[Literal] = [
+        Literal(False, a14.mk_binary(SYM_LE, div0, a14.mk_int(0))),
+        Literal(False, a14.mk_binary(SYM_LE, a14.mk_int(0), a14.mk_int(1))),
+    ]
+    assert_equal(rcf14.check_sat(a14, [cl_div0_sat^]), RCF_SAT)
+    # `check_univ_clauses_false` safely rejects non-`<=`/`=` predicate atoms:
+    var bad_p = a14.intern_sym("pred_bad")
+    assert_false(
+        rcf14.check_univ_clauses_false(
+            a14,
+            [[Literal(False, a14.mk_unary(bad_p, a14.mk_var_named("X")))],
+             [Literal(False, a14.mk_unary(bad_p, a14.mk_var_named("Y")))]],
+            List[List[Literal]](),
+        )
+    )
+
+    # 17. `_compact_rat_in_iv` stays strictly inside tight `pi` box & avoids Int64 overflow for `|mf| >= 2^43`;
+    #     and rational poly root touching irrational isolating interval in `decide_univariate_rcf`!
+    var pi_mid = _compact_rat_in_iv(3.14159261, 3.14159269)
+    assert_true(Bool(pi_mid))
+    assert_true(pi_mid.value() >= Rational(314159261, 100000000))
+    assert_true(pi_mid.value() <= Rational(314159269, 100000000))
+    var big_mid = _compact_rat_in_iv(1.0e14, 1.0e14 + 1.0)
+    assert_true(Bool(big_mid))
+    assert_true(big_mid.value() >= Rational(Integer("100000000000000"), Integer(1)))
+    assert_true(big_mid.value() <= Rational(Integer("100000000000001"), Integer(1)))
+
+    var budget = Budget(1_000_000)
+    var qq_sq2: List[QQ] = [QQ(Rational(-2)), QQ(Rational(0)), QQ(Rational(1))]
+    var iso2 = isolate_real_roots(DensePoly[QQ].from_coefficients(Int64(0), NoContext(), qq_sq2^, budget), budget)
+    var ilo2 = iso2.intervals[1].low.value
+    var ihi2 = iso2.intervals[1].high.value
+    var a17 = TermArena()
+    var x17_s = a17.intern_sym("x", is_skolem=True)
+    var x17 = a17.mk_const(x17_s)
+    var x2m2 = a17.mk_binary(SYM_SUB, a17.mk_binary(SYM_MUL, x17, x17), a17.mk_int(2))
+    var xm_ihi = a17.mk_binary(SYM_SUB, x17, a17.mk_rat(ihi2))
+    # Rational polynomial root `x - ihi2 = 0` touching irrational `sqrt(2)` isolating interval!
+    var c17: List[List[Literal]] = [
+        [Literal(True, a17.mk_binary(SYM_LE, x2m2, a17.mk_int(0)))],   # x^2 - 2 > 0
+        [Literal(True, a17.mk_binary(SYM_LE, a17.mk_int(0), xm_ihi))], # x - ihi2 < 0
+    ]
+    assert_equal(decide_univariate_rcf(a17, c17, x17_s, True, ilo2, True, False, Rational(0), False)[0], CAD_SAT)
+
+    # 18. `refute.mojo` outward-rounded interval arithmetic blocks cancellation, `pi` phase amplification,
+    #     and non-integer exponent snapping while still refuting genuine false conjectures!
+    var a18 = TermArena()
+    var x18 = a18.fresh_skolem("x")
+    var big16 = a18.mk_rat(Rational(Integer("10000000000000000"), Integer(1)))
+    # Negated conjecture `(x + 1e16) - 1e16 > x` (true conjecture is `(x+1e16)-1e16 <= x`): MUST return None!
+    var cancel_t = a18.mk_binary(SYM_SUB, a18.mk_binary(SYM_ADD, x18, big16), big16)
+    assert_false(Bool(preflight_refute(a18, [[Literal(True, a18.mk_binary(SYM_LE, cancel_t, x18))]])))
+    # Phase amplification: `sin(1e10 * pi) > 0` (mathematically 0!): MUST return None!
+    var big10 = a18.mk_rat(Rational(Integer("10000000000"), Integer(1)))
+    var sin_10pi = a18.mk_unary(SYM_SIN, a18.mk_binary(SYM_MUL, big10, a18.mk_const(SYM_PI)))
+    assert_false(Bool(preflight_refute(a18, [[Literal(True, a18.mk_binary(SYM_LE, sin_10pi, a18.mk_int(0)))]])))
+    # Non-integer exponent near 1: `(-2)^(1 + 1e-13) < 0` MUST NOT snap exponent to 1!
+    var near1 = a18.mk_rat(Rational(Integer("10000000000001"), Integer("10000000000000")))
+    var pow_neg = a18.mk_binary(SYM_POW, a18.mk_int(-2), near1)
+    assert_false(Bool(preflight_refute(a18, [[Literal(True, a18.mk_binary(SYM_LE, a18.mk_int(0), pow_neg))]])))
+    # Genuine false conjecture `exp(x) <= 0` (negated: `exp(x) > 0`) IS still refuted!
+    assert_true(Bool(preflight_refute(a18, [[Literal(True, a18.mk_binary(SYM_LE, a18.mk_unary(SYM_EXP, x18), a18.mk_int(0)))]])))
+
+    print("  [PASS] Round-8 #1-#18: match_subst, UnitStore skip_pid, cycle cone, prover, RCF/pi, CAD, interval refute verified")
 
 
 def main() raises:

@@ -172,9 +172,13 @@ def _eval_term_rat_memo(
         elif sym == SYM_POW and arity == 2:
             var base = memo[arena.arg_pool[start]]
             var exp_r = memo[arena.arg_pool[start + 1]]
-            if exp_r.denominator() != Integer(1):
+            if exp_r.denominator() != Integer(1) or exp_r.sign() < 0 or exp_r.numerator() > Integer(4096):
                 return None
-            var ei = Int(exp_r.numerator())
+            var ei: Int
+            try:
+                ei = Int(exp_r.numerator())
+            except:
+                return None
             if ei < 0 or ei > 4096:
                 return None
             var acc = Rational(1)
@@ -240,11 +244,40 @@ def _model_satisfies_clauses(
                 if val:
                     clause_sat = True
                     break
-            else:
-                return False
         if not clause_sat:
             return False
     return True
+
+
+def _eval_zero_var_clauses(
+    arena: TermArena,
+    clauses: List[List[Literal]],
+    model: Dict[SymId, Rational],
+) raises -> UInt8:
+    """Three-valued exact evaluation of zero-variable clauses (`RCF_SAT`, `RCF_UNSAT`, `RCF_UNKNOWN`).
+
+    Never classifies unevaluable terms (`2^4097`, `KIND_VAR`, special functions, division by 0)
+    as `RCF_UNSAT`; returns `RCF_UNSAT` ONLY when some clause has every literal evaluate to `False`.
+    """
+    var memo = Dict[TermId, Rational]()
+    var any_unknown = False
+    for i in range(len(clauses) - 1, -1, -1):
+        ref cl = clauses[i]
+        var clause_sat = False
+        var clause_has_none = False
+        for j in range(len(cl)):
+            var ev = _eval_lit_rat_memo(arena, cl[j], model, memo)
+            if case .Some(val) = ev:
+                if val:
+                    clause_sat = True
+                    break
+            else:
+                clause_has_none = True
+        if not clause_sat:
+            if not clause_has_none:
+                return RCF_UNSAT
+            any_unknown = True
+    return RCF_UNKNOWN if any_unknown else RCF_SAT
 
 
 def _clause_key(cl: List[Literal]) -> String:
@@ -399,7 +432,7 @@ def _eliminate_linear_eqs(
             if not rf_opt:
                 continue
             var rf = rf_opt.take()
-            if not rf.den.is_const() or rf.den.const_val().sign() == 0:
+            if len(rf.guards) > 0 or not rf.den.is_const() or rf.den.const_val().sign() == 0:
                 continue
             var p = rf.num.copy()
             if p.is_const():
@@ -614,7 +647,7 @@ def _icp_and_sturm_check_unsat(
         if not rf_opt:
             continue
         var rf = rf_opt.take()
-        if not rf.den.is_const():
+        if len(rf.guards) > 0 or not rf.den.is_const():
             continue
         var dv = rf.den.const_val()
         if dv.sign() == 0:
@@ -988,12 +1021,15 @@ def _probe_icp_box_sat(
     var sym_list = List[SymId](capacity=len(syms))
     var sym_pts = List[List[Rational]](capacity=len(syms))
     var pi_b14 = _pi_bounds_14()
-    var pi_rat = (pi_b14[0] + pi_b14[1]) / Rational(2)
     for sid in syms:
         sym_list.append(sid)
-        var has_explicit_pi_box = (sid == SYM_PI) and (sid in sym_boxes) and sym_boxes[sid].has_lo and sym_boxes[sid].has_hi
-        if sid == SYM_PI and not has_explicit_pi_box:
-            var p_one: List[Rational] = [pi_rat]
+        if sid == SYM_PI:
+            var bx_pi = sym_boxes[sid].copy() if sid in sym_boxes else _Interval()
+            bx_pi.tighten_lo(pi_b14[0], True)
+            bx_pi.tighten_hi(pi_b14[1], True)
+            if bx_pi.is_empty():
+                return None
+            var p_one: List[Rational] = [(bx_pi.lo + bx_pi.hi) / Rational(2)]
             sym_pts.append(p_one^)
         else:
             var bx = sym_boxes[sid].copy() if sid in sym_boxes else _Interval()
@@ -1038,7 +1074,7 @@ def sturm_deduce_sf_bounds(
         if not rf_opt:
             continue
         var rf = rf_opt.take()
-        if not rf.den.is_const():
+        if len(rf.guards) > 0 or not rf.den.is_const():
             continue
         var dv = rf.den.const_val()
         if dv.sign() == 0:
@@ -1415,17 +1451,18 @@ struct RCFEngine(Movable):
             return self._finish_unsat(ckey, clauses)
         if pcad[0] == CAD_SAT:
             if case .Some(qv) = pcad[1]:
-                var m = Dict[SymId, Rational]()
-                m[x_sym] = qv
-                if SYM_PI in sym_boxes and sym_boxes[SYM_PI].has_lo and sym_boxes[SYM_PI].has_hi:
-                    m[SYM_PI] = (sym_boxes[SYM_PI].lo + sym_boxes[SYM_PI].hi) / Rational(2)
-                else:
-                    m[SYM_PI] = (pi_lo + pi_hi) / Rational(2)
-                if _model_satisfies_clauses(arena, work_clauses, m):
-                    if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, m):
-                        self._record_model(m^)
-                    self._record_cache(ckey, RCF_SAT)
-                    return RCF_SAT
+                var bx_pi = sym_boxes[SYM_PI].copy() if SYM_PI in sym_boxes else _Interval()
+                bx_pi.tighten_lo(pi_lo, True)
+                bx_pi.tighten_hi(pi_hi, True)
+                if not bx_pi.is_empty():
+                    var m = Dict[SymId, Rational]()
+                    m[x_sym] = qv
+                    m[SYM_PI] = (bx_pi.lo + bx_pi.hi) / Rational(2)
+                    if _model_satisfies_clauses(arena, work_clauses, m):
+                        if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, m):
+                            self._record_model(m^)
+                        self._record_cache(ckey, RCF_SAT)
+                        return RCF_SAT
         return RCF_UNKNOWN
 
     def _try_univ_relax_sat(
@@ -1482,6 +1519,9 @@ struct RCFEngine(Movable):
                 var bx_pi = sym_boxes[sid].copy() if sid in sym_boxes else _Interval()
                 bx_pi.tighten_lo(pi_lo, True)
                 bx_pi.tighten_hi(pi_hi, True)
+                if bx_pi.is_empty():
+                    self.stats.icp_unsats += 1
+                    return self._finish_unsat(ckey, clauses)
                 init_lo.append(bx_pi.lo)
                 init_hi.append(bx_pi.hi)
             else:
@@ -1511,6 +1551,8 @@ struct RCFEngine(Movable):
         if bap_res[0] == CAD_SAT:
             if bap_res[1]:
                 var bm = bap_res[1].value().copy()
+                if SYM_PI in bm and (bm[SYM_PI] <= pi_lo or bm[SYM_PI] >= pi_hi):
+                    return RCF_UNKNOWN
                 if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, bm):
                     self.stats.model_hits += 1
                     self._record_model(bm^)
@@ -1530,6 +1572,7 @@ struct RCFEngine(Movable):
         quick: Bool,
         eff_tlim: Int,
         ckey: String,
+        cache_unknown: Bool = True,
     ) raises -> UInt8:
         """Tier 2/3: In-process `z3_mojo` QF_NRA solver with MetiTarski 2.4 `nlsat` tactics."""
         self.stats.smt_calls += 1
@@ -1591,7 +1634,8 @@ struct RCFEngine(Movable):
             return RCF_SAT
         if not quick:
             self.stats.smt_unknowns += 1
-            self._record_cache(ckey, RCF_UNKNOWN)
+            if cache_unknown:
+                self._record_cache(ckey, RCF_UNKNOWN)
         return RCF_UNKNOWN
 
     def check_sat(
@@ -1618,8 +1662,14 @@ struct RCFEngine(Movable):
             return RCF_UNSAT
 
         # Tier 0.5: Exact rational Model-History ring buffer (most recent first).
+        var pi_b7_hist = _pi_bounds_7()
         for m_idx in range(len(self.model_history) - 1, -1, -1):
-            if _model_satisfies_clauses(arena, clauses, self.model_history[m_idx]):
+            ref hm = self.model_history[m_idx]
+            if SYM_PI in hm:
+                var pv = hm[SYM_PI]
+                if pv <= pi_b7_hist[0] or pv >= pi_b7_hist[1]:
+                    continue
+            if _model_satisfies_clauses(arena, clauses, hm):
                 self.stats.model_hits += 1
                 self._record_cache(ckey, RCF_SAT)
                 return RCF_SAT
@@ -1671,17 +1721,20 @@ struct RCFEngine(Movable):
             for j in range(len(cl)):
                 arena.collect_ground_syms(cl[j].atom, syms)
 
-        # Zero-variable pure constant clauses: evaluate directly!
+        # Zero-variable pure constant clauses: evaluate with 3-valued logic (never turn None -> UNSAT!).
         if len(syms) == 0:
             var empty_m = Dict[SymId, Rational]()
-            if _model_satisfies_clauses(arena, work_clauses, empty_m):
+            var zv = _eval_zero_var_clauses(arena, work_clauses, empty_m)
+            if zv == RCF_SAT:
                 if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, empty_m):
                     if len(empty_m) > 0:
                         self._record_model(empty_m^)
                 self._record_cache(ckey, RCF_SAT)
                 return RCF_SAT
-            self.stats.icp_unsats += 1
-            return self._finish_unsat(ckey, clauses)
+            if zv == RCF_UNSAT:
+                self.stats.icp_unsats += 1
+                return self._finish_unsat(ckey, clauses)
+            return RCF_UNKNOWN
 
         var sym_list = List[SymId](capacity=len(syms))
         var sym_tids = List[TermId](capacity=len(syms))
@@ -1697,9 +1750,16 @@ struct RCFEngine(Movable):
         var pi_b7 = _pi_bounds_7()
         var pi_lo = pi_b7[0]
         var pi_hi = pi_b7[1]
-        var inject_pi_fallback = not (
-            (SYM_PI in sym_boxes) and sym_boxes[SYM_PI].has_lo and sym_boxes[SYM_PI].has_hi
-        )
+        # Always intersect built-in `pi` enclosure with any user `pi` bounds (never disable built-in bounds!).
+        var inject_pi_fallback = True
+        if SYM_PI in syms:
+            var bx_pi = sym_boxes[SYM_PI].copy() if SYM_PI in sym_boxes else _Interval()
+            bx_pi.tighten_lo(pi_lo, True)
+            bx_pi.tighten_hi(pi_hi, True)
+            if bx_pi.is_empty():
+                self.stats.icp_unsats += 1
+                return self._finish_unsat(ckey, clauses)
+            sym_boxes[SYM_PI] = bx_pi^
 
         # Tier 1.5: Complete exact multi-polynomial univariate CAD (1 variable, deg <= 20).
         if len(sym_list) == 1:
@@ -1766,9 +1826,11 @@ struct RCFEngine(Movable):
                     return self._finish_unsat(ckey, clauses)
 
         # Tier 2/3: In-process `z3_mojo` QF_NRA solver.
+        # Do NOT permanently cache `RCF_UNKNOWN` from reduced-budget probes (`tlimit_override_ms > 0`).
         return self._solve_z3_ground(
             arena, clauses, work_clauses, elim_defs,
             syms, sym_list, inject_pi_fallback, quick, eff_tlim, ckey,
+            cache_unknown=(not quick and tlimit_override_ms <= 0),
         )
 
     def minimize_unsat_premises(
@@ -1889,7 +1951,7 @@ struct RCFEngine(Movable):
         var sym_list = List[SymId](capacity=len(syms))
         for sid in syms:
             sym_list.append(sid)
-        var inject_pi = (SYM_PI in syms) and not _has_explicit_pi_interval(arena, clauses)
+        var inject_pi = (SYM_PI in syms)
         var const_map = self._mk_z3_const_map(ctx, solver, sym_list, inject_pi, tight_pi=False)
         var var_map = Dict[VarId, Z3Ast]()
         for vid in vars:
@@ -2083,9 +2145,13 @@ struct RCFEngine(Movable):
                 if not arena.is_rat(exp_id):
                     return None
                 var er = arena.rat_value(exp_id)
-                if er.denominator() != Integer(1):
+                if er.denominator() != Integer(1) or er.sign() < 0 or er.numerator() > Integer(4096):
                     return None
-                var ei = Int(er.numerator())
+                var ei: Int
+                try:
+                    ei = Int(er.numerator())
+                except:
+                    return None
                 if ei < 0 or ei > 4096:
                     return None
                 if ei == 0:
@@ -2174,20 +2240,17 @@ struct RCFEngine(Movable):
         self.stats.smt_calls += 1
         var ctx = self._get_z3_ctx()
 
-        if not has_skolem:
-            # Pure-variable clause `forall X. (L1 | ... | Lk)` is FALSE iff `~L1 & ... & ~Lk` is SAT!
-            var n_vars = len(vars) + (1 if SYM_PI in syms else 0)
-            var tac = self._get_z3_tactic(n_vars == 1)
+        if not has_skolem and SYM_PI not in syms:
+            # Pure-variable clause `forall X. (L1 | ... | Lk)` without `pi` is FALSE iff
+            # `~L1 & ... & ~Lk` is SAT! (When `SYM_PI in syms`, `pi` is fixed, NOT existential,
+            # so we must route to the universal-UNSAT path below!)
+            var tac = self._get_z3_tactic(len(vars) == 1)
             var u_tlim = self.tlimit_ms if self.tlimit_ms > 0 else 250
             var solver = tac.try_for(u_tlim).to_solver()
             solver.set_timeout_ms(u_tlim)
             if self.rlimit > 0:
                 solver.set_rlimit(self.rlimit)
             var const_map = Dict[SymId, Z3Ast]()
-            if SYM_PI in syms:
-                var ct = ctx.mk_real_const("c_pi")
-                const_map[SYM_PI] = ct
-                _assert_pi_bounds_z3(ctx, solver, ct, tight=False)
             var var_map = Dict[VarId, Z3Ast]()
             for vid in vars:
                 var_map[vid] = ctx.mk_real_const(String("v_", Int(vid)))
@@ -2215,7 +2278,8 @@ struct RCFEngine(Movable):
             self.stats.smt_unknowns += 1
             return False
 
-        # Mixed Skolem + variable clause: assert `alg_clauses` AND `(forall ((X Real) ...) C(X, s))` in Z3 `NRA`.
+        # Mixed Skolem / `pi` + variable clause: assert `alg_clauses`, `c_pi in (pi_lo, pi_hi)`,
+        # AND `(forall ((X Real) ...) C(X, s, c_pi))` in Z3 `NRA`.
         for i in range(len(alg_clauses)):
             ref cl = alg_clauses[i]
             for j in range(len(cl)):
@@ -2231,7 +2295,7 @@ struct RCFEngine(Movable):
         var sym_list = List[SymId](capacity=len(syms))
         for sid in syms:
             sym_list.append(sid)
-        var inject_pi_u = not _has_explicit_pi_interval(arena, alg_clauses)
+        var inject_pi_u = (SYM_PI in syms)
         var const_map = self._mk_z3_const_map(ctx, solver, sym_list, inject_pi_u, tight_pi=True)
 
         var var_map = Dict[VarId, Z3Ast]()
@@ -2349,7 +2413,7 @@ struct RCFEngine(Movable):
         var sym_list = List[SymId](capacity=len(syms))
         for sid in syms:
             sym_list.append(sid)
-        var inject_pi_u = not _has_explicit_pi_interval(arena, alg_clauses)
+        var inject_pi_u = (SYM_PI in syms)
         var const_map = self._mk_z3_const_map(ctx, solver, sym_list, inject_pi_u, tight_pi=True)
 
         var assert_rc = self._assert_ground_clauses_z3(arena, ctx, solver, alg_clauses, const_map)
@@ -2360,8 +2424,15 @@ struct RCFEngine(Movable):
 
         for ci in range(len(univ_clauses)):
             ref ucl = univ_clauses[ci]
+            if len(ucl) == 0:
+                return True
             var vars = Dict[VarId, Bool]()
             for j in range(len(ucl)):
+                if not arena.is_app(ucl[j].atom) or Int(arena.nodes[Int(ucl[j].atom)].arity) != 2:
+                    return False
+                var psym_chk = arena.nodes[Int(ucl[j].atom)].sym
+                if psym_chk != SYM_LE and psym_chk != SYM_EQ:
+                    return False
                 arena.collect_vars(ucl[j].atom, vars)
             var var_map = Dict[VarId, Z3Ast]()
             var bvars = List[Z3Ast]()
