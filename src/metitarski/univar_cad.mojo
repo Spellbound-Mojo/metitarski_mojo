@@ -124,17 +124,17 @@ def _check_univar_poly_unsat_impl(
     hi_strict: Bool,
     max_steps: UInt64,
 ) raises -> Bool:
+    if has_lo and has_hi:
+        if lo_val > hi_val or (lo_val == hi_val and (lo_strict or hi_strict)):
+            return True
+
     var budget = Budget(max_steps)
     var f = _make_dense_qq(coeffs, budget)
     if f.degree() < 1:
         var s0 = f.coefficients[0].value.sign() if len(f.coefficients) > 0 else 0
         return not _eval_lit_sign(s0, sym, negated)
 
-    if has_lo and has_hi:
-        if lo_val > hi_val or (lo_val == hi_val and (lo_strict or hi_strict)):
-            return True
-
-    # Fast O(d) sample-point SAT filter BEFORE `sign_on_interval` / `isolate_real_roots`:
+    # Fast O(d) sample-point SAT filter BEFORE `sign_on_interval` / exact CAD:
     # if any valid point in the box satisfies the constraint, it is immediately NOT UNSAT!
     if has_lo and not lo_strict:
         var sl = evaluate_dense(f, QQ(lo_val), budget).value.sign()
@@ -168,87 +168,18 @@ def _check_univar_poly_unsat_impl(
         if case .Some(sv) = strict_s:
             return not _eval_lit_sign(sv, sym, negated)
 
-    # General path: isolate all distinct real roots via Descartes (`isolate_real_roots`)!
-    var iso = isolate_real_roots(f, budget)
-
-    # Collect sorted root intervals `[lo_i, hi_i]` (for exact rational roots `lo_i == hi_i`).
-    var r_lo = List[Rational](capacity=len(iso.exact_roots) + len(iso.intervals))
-    var r_hi = List[Rational](capacity=len(iso.exact_roots) + len(iso.intervals))
-    for i in range(len(iso.exact_roots)):
-        var rv = iso.exact_roots[i].value
-        if _in_box(rv, has_lo, lo_val, lo_strict, has_hi, hi_val, hi_strict):
-            if _eval_lit_sign(0, sym, negated):
-                return False
-        r_lo.append(rv)
-        r_hi.append(rv)
-    for i in range(len(iso.intervals)):
-        var ilo = iso.intervals[i].low.value
-        var ihi = iso.intervals[i].high.value
-        var inside = True
-        if has_lo and ihi <= lo_val:
-            inside = False
-        elif has_hi and ilo >= hi_val:
-            inside = False
-        elif has_lo and ilo < lo_val and lo_val < ihi:
-            var ra = real_root(f, iso.intervals[i].low, iso.intervals[i].high, budget)
-            var cmp_l = algebraic_compare(ra, real_rational(QQ(lo_val), budget), budget).relation
-            if cmp_l <= 0:
-                inside = False
-        if inside and has_hi and ilo < hi_val and hi_val < ihi:
-            var ra = real_root(f, iso.intervals[i].low, iso.intervals[i].high, budget)
-            var cmp_h = algebraic_compare(ra, real_rational(QQ(hi_val), budget), budget).relation
-            if cmp_h >= 0:
-                inside = False
-        if inside and _eval_lit_sign(0, sym, negated):
-            return False
-        r_lo.append(ilo)
-        r_hi.append(ihi)
-
-    # Sort root intervals ascending by `r_lo`.
-    for i in range(1, len(r_lo)):
-        var kl = r_lo[i]
-        var kh = r_hi[i]
-        var j = i - 1
-        while j >= 0 and r_lo[j] > kl:
-            r_lo[j + 1] = r_lo[j]
-            r_hi[j + 1] = r_hi[j]
-            j -= 1
-        r_lo[j + 1] = kl
-        r_hi[j + 1] = kh
-
-    # Also simplify `check_univar_poly_unsat_on_box` sector sampling by clamping each sector to `[lo, hi]`!
-    var samples = List[Rational](capacity=len(r_lo) + 4)
-    if len(r_lo) == 0:
-        var pt = _pick_box_point(has_lo, lo_val, lo_strict, has_hi, hi_val, hi_strict)
-        if case .Some(qv) = pt:
-            samples.append(qv)
-    else:
-        if has_lo and has_hi:
-            samples.append((lo_val + hi_val) / Rational(2))
-        var l_hi = hi_val if (has_hi and hi_val < r_lo[0]) else r_lo[0]
-        if has_lo:
-            if lo_val < l_hi:
-                samples.append((lo_val + l_hi) / Rational(2))
-        else:
-            samples.append(l_hi - Rational(1))
-        for i in range(len(r_lo) - 1):
-            var s_lo = lo_val if (has_lo and lo_val > r_hi[i]) else r_hi[i]
-            var s_hi = hi_val if (has_hi and hi_val < r_lo[i + 1]) else r_lo[i + 1]
-            if s_lo < s_hi:
-                samples.append((s_lo + s_hi) / Rational(2))
-        var last_hi = r_hi[len(r_hi) - 1]
-        var r_lo_b = lo_val if (has_lo and lo_val > last_hi) else last_hi
-        if has_hi:
-            if r_lo_b < hi_val:
-                samples.append((r_lo_b + hi_val) / Rational(2))
-        else:
-            samples.append(r_lo_b + Rational(1))
-
-    for i in range(len(samples)):
-        var sv = evaluate_dense(f, QQ(samples[i]), budget).value.sign()
-        if _eval_lit_sign(sv, sym, negated):
-            return False
-    return True
+    # Exact fallback: delegate to `_decide_univar_poly_mojo_impl`, which inserts box endpoints
+    # alongside isolated roots and strictly separates adjacent intervals before sector sampling!
+    var clauses_u: List[List[_UnivarLit]] = [[_UnivarLit(0, sym, negated)]]
+    var dense_polys: List[DensePoly[QQ]] = [f^]
+    var raw_coeffs: List[List[Rational]] = [coeffs.copy()]
+    var res = _decide_univar_poly_mojo_impl(
+        clauses_u, dense_polys, raw_coeffs,
+        has_lo, lo_val, lo_strict,
+        has_hi, hi_val, hi_strict,
+        budget,
+    )
+    return res[0] == CAD_UNSAT
 
 
 def check_univar_poly_unsat_on_box(
@@ -372,6 +303,59 @@ def _eval_coeffs_interval_f64(coeffs: List[Rational], lo: Rational, hi: Rational
     return 0
 
 
+def _strict_midpoint_between(
+    left: RealAlgebraic,
+    right: RealAlgebraic,
+    mut budget: Budget,
+) raises -> Optional[Rational]:
+    """Find a rational strictly in `(left, right)` given `left < right`.
+
+    `poly_mojo`'s `algebraic_compare` guarantees only `cmp.left.high <= cmp.right.low`, not
+    strict `<`. When `cmp.left.high == cmp.right.low` (touching isolating-interval boundary),
+    bisect toward the shared boundary using exact `algebraic_compare` until a rational falls
+    strictly inside `(left, right)`. Returns `None` only if the safety cap is exceeded.
+    """
+    var a_hi = left.high.value
+    var b_lo = right.low.value
+    if a_hi < b_lo:
+        return (a_hi + b_lo) / Rational(2)
+
+    var cmp = algebraic_compare(left, right, budget)
+    var cur_l = cmp.left.copy()
+    var cur_r = cmp.right.copy()
+    if cur_l.high.value < cur_r.low.value:
+        return (cur_l.high.value + cur_r.low.value) / Rational(2)
+
+    var bd = cur_l.high.value
+    if not cur_l.rational:
+        var lo = cur_l.low.value
+        for _ in range(256):
+            if lo >= bd:
+                break
+            var m = (lo + bd) / Rational(2)
+            var cm = algebraic_compare(cur_l, real_rational(QQ(m), budget), budget)
+            if cm.relation < 0:
+                return m
+            if cm.relation == 0:
+                return (m + bd) / Rational(2)
+            lo = m
+            cur_l = cm.left.copy()
+    elif not cur_r.rational:
+        var hi = cur_r.high.value
+        for _ in range(256):
+            if bd >= hi:
+                break
+            var m = (bd + hi) / Rational(2)
+            var cm = algebraic_compare(real_rational(QQ(m), budget), cur_r, budget)
+            if cm.relation < 0:
+                return m
+            if cm.relation == 0:
+                return (bd + m) / Rational(2)
+            hi = m
+            cur_r = cm.right.copy()
+    return None
+
+
 def _decide_univar_poly_mojo_impl(
     clauses_u: List[List[_UnivarLit]],
     dense_polys: List[DensePoly[QQ]],
@@ -449,14 +433,10 @@ def _decide_univar_poly_mojo_impl(
                 if _in_box(rv, has_lo, lo_val, lo_strict, has_hi, hi_val, hi_strict):
                     rat_samples.append(rv)
             if i + 1 < len(uniq_roots):
-                var a_hi = uniq_roots[i].high.value
-                var b_lo = uniq_roots[i + 1].low.value
-                var mid: Rational
-                if a_hi < b_lo:
-                    mid = (a_hi + b_lo) / Rational(2)
-                else:
-                    var cmp = algebraic_compare(uniq_roots[i], uniq_roots[i + 1], budget)
-                    mid = (cmp.left.high.value + cmp.right.low.value) / Rational(2)
+                var mid_opt = _strict_midpoint_between(uniq_roots[i], uniq_roots[i + 1], budget)
+                if not mid_opt:
+                    return (CAD_UNKNOWN, None)
+                var mid = mid_opt.take()
                 if _in_box(mid, has_lo, lo_val, lo_strict, has_hi, hi_val, hi_strict):
                     rat_samples.append(mid)
 

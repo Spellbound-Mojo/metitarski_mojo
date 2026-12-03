@@ -150,6 +150,25 @@ def _lit_in_list(lit: Literal, lits: List[Literal]) -> Bool:
     return False
 
 
+def _matches_expected_arith(
+    mut arena: TermArena,
+    lits: List[Literal],
+    expected_key: String,
+) raises -> Bool:
+    """True iff `lits` matches `expected_key` directly or after `simplify_clause_arith`
+    (with either `ground_only=False` or `ground_only=True`, matching `prover.mojo:679`).
+    """
+    if _lits_key(lits) == expected_key:
+        return True
+    var simp = simplify_clause_arith(arena, lits)
+    if simp and _lits_key(simp.value()) == expected_key:
+        return True
+    var simp_g = simplify_clause_arith(arena, lits, ground_only=True)
+    if simp_g and _lits_key(simp_g.value()) == expected_key:
+        return True
+    return False
+
+
 def _verify_resolve_step(
     mut arena: TermArena,
     p0: List[Literal],
@@ -187,10 +206,7 @@ def _verify_resolve_step(
                 for k in range(len(p1_ren)):
                     if k != j:
                         res.append(Literal(p1_ren[k].negated, arena.apply_subst(p1_ren[k].atom, subst)))
-                if _lits_key(res) == expected_key:
-                    return True
-                var simp = simplify_clause_arith(arena, res)
-                if simp and _lits_key(simp.value()) == expected_key:
+                if _matches_expected_arith(arena, res, expected_key):
                     return True
     return False
 
@@ -244,10 +260,7 @@ def _verify_paramod_step(
                         for k in range(len(e_ren)):
                             if k != ei:
                                 out.append(Literal(e_ren[k].negated, arena.apply_subst(e_ren[k].atom, subst)))
-                        if _lits_key(out) == expected_key:
-                            return True
-                        var simp = simplify_clause_arith(arena, out)
-                        if simp and _lits_key(simp.value()) == expected_key:
+                        if _matches_expected_arith(arena, out, expected_key):
                             return True
     return False
 
@@ -511,7 +524,7 @@ def reconstruct_recipe(
                 var single: List[Literal] = [p0[li]]
                 var branches: List[List[Literal]]
                 if st.note == "equals_split":
-                    branches = equals_split_clause(arena, single)
+                    branches = equals_split_clause(arena, single, skip_piecewise=False)
                 elif st.note == "square_split":
                     branches = square_split_clause(arena, single)
                 elif st.note == "quotient_split":
@@ -523,8 +536,7 @@ def reconstruct_recipe(
                     for k in range(len(p0)):
                         if k != li:
                             full_br.append(p0[k])
-                    var simp = simplify_clause_arith(arena, full_br)
-                    if simp and _lits_key(simp.value()) == exp_key:
+                    if _matches_expected_arith(arena, full_br, exp_key):
                         matched = True
                         break
                 if matched:
@@ -542,8 +554,7 @@ def reconstruct_recipe(
                 var matched = False
                 for li in range(len(p0)):
                     var unit: List[Literal] = [p0[li]]
-                    var simp = simplify_clause_arith(arena, unit)
-                    if simp and _lits_key(simp.value()) == exp_key:
+                    if _matches_expected_arith(arena, unit, exp_key):
                         matched = True
                         break
                 if not matched:
@@ -559,8 +570,7 @@ def reconstruct_recipe(
                 if st.note == "split_learn":
                     for li in range(len(p0)):
                         var neg_u: List[Literal] = [p0[li].negate()]
-                        var simp = simplify_clause_arith(arena, neg_u)
-                        if simp and _lits_key(simp.value()) == exp_key:
+                        if _matches_expected_arith(arena, neg_u, exp_key):
                             matched = True
                             break
                 else:
@@ -569,8 +579,7 @@ def reconstruct_recipe(
                         for k in range(len(p0)):
                             if k != li:
                                 rest.append(p0[k])
-                        var simp = simplify_clause_arith(arena, rest)
-                        if simp and _lits_key(simp.value()) == exp_key:
+                        if _matches_expected_arith(arena, rest, exp_key):
                             matched = True
                             break
                 if not matched:
@@ -597,8 +606,7 @@ def reconstruct_recipe(
                 var bounds = sturm_deduce_sf_bounds(arena, p0)
                 var matched = False
                 for bi in range(len(bounds)):
-                    var simp = simplify_clause_arith(arena, bounds[bi])
-                    if simp and _lits_key(simp.value()) == exp_key:
+                    if _matches_expected_arith(arena, bounds[bi], exp_key):
                         matched = True
                         break
                 if not matched:

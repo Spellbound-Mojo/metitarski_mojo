@@ -13,9 +13,11 @@ Covers:
 """
 
 from std.testing import assert_true, assert_false, assert_equal, TestSuite
+from apn_mojo import Rational
+from polynomials import QQ, Budget, NoContext, DensePoly, isolate_real_roots
 from metitarski import (
     TermArena, Literal, Clause, ProofId, MTProof, NO_PROOF,
-    INF_ASSUME, INF_EQUALITY, INF_SUBST, INF_DECISION, INF_CASE_SPLIT,
+    INF_ASSUME, INF_EQUALITY, INF_SUBST, INF_DECISION, INF_CASE_SPLIT, INF_RESOLVE, INF_SPLIT,
     SYM_ADD, SYM_SUB, SYM_MUL, SYM_POW, SYM_LE, SYM_EQ, SYM_SIN, SYM_EXP, SYM_ABS, SYM_PI,
     RCFEngine, RCF_SAT, RCF_UNSAT,
     RewriteSet, UnitStore,
@@ -23,6 +25,8 @@ from metitarski import (
     Prover, ProverConfig, AxiomDef, parse_tptp_conjecture,
     STATUS_PROVED, STATUS_EXHAUSTED,
 )
+from metitarski.smt2 import parse_smt2_conjecture
+from metitarski.univar_cad import check_univar_poly_unsat_on_box, decide_univariate_rcf, CAD_SAT, CAD_UNSAT
 from metitarski.clause import clause_subsumes
 from metitarski.arith import simplify_literal_arith, is_arith_tautology
 from metitarski.poly import term_compare, kbo_or_term_gt
@@ -847,6 +851,127 @@ def test_round6_horner_dominance_tptp_and_pow_pos() raises:
     assert_true(kbo_or_term_gt(a5, sin_x, cos_y))
     assert_false(kbo_or_term_gt(a5, cos_y, sin_x))
     print("  [PASS] Round-6 #1-#5: Horner dominance, CNF vars, TPTP preds/quant/quotes, pow>0, Term.compare tie-break verified")
+
+
+def test_round7_cad_soundness_smt2_and_reconstruct() raises:
+    """Verify Round-7 fixes for 1D CAD open-sector soundness, SMT-LIB2 parser semantics, and MT-G6 verifier."""
+    # 1 & 2. 1D CAD soundness on open intervals touching or strictly inside an isolating interval!
+    var budget = Budget(1_000_000)
+    var qq_c: List[QQ] = [QQ(Rational(-2)), QQ(Rational(0)), QQ(Rational(1))]
+    var f_sq2 = DensePoly[QQ].from_coefficients(Int64(0), NoContext(), qq_c^, budget)
+    var iso = isolate_real_roots(f_sq2, budget)
+    var ilo = iso.intervals[1].low.value
+    var ihi = iso.intervals[1].high.value
+    # Construct `a` strictly inside `(ilo, sqrt(2))` very close to `sqrt(2)` so fast probes miss it!
+    var lo_b = ilo
+    var hi_b = ihi
+    for _ in range(10):
+        var m = (lo_b + hi_b) / Rational(2)
+        if m * m < Rational(2):
+            lo_b = m
+        else:
+            hi_b = m
+
+    # 2 - x^2 > 0 is SAT on `(lo_b, ihi)` (at `(lo_b + sqrt(2))/2`), so MUST NOT be UNSAT!
+    var coeffs_2mx2: List[Rational] = [Rational(2), Rational(0), Rational(-1)]
+    assert_false(
+        check_univar_poly_unsat_on_box(
+            coeffs_2mx2, SYM_LE, True, True, lo_b, True, True, ihi, True
+        )
+    )
+    # Constant polynomial on an empty box MUST be UNSAT (`True`)!
+    var coeffs_const: List[Rational] = [Rational(0)]
+    assert_true(
+        check_univar_poly_unsat_on_box(
+            coeffs_const, SYM_LE, False, True, Rational(2), False, True, Rational(1), False
+        )
+    )
+    assert_true(
+        check_univar_poly_unsat_on_box(
+            coeffs_const, SYM_LE, False, True, Rational(1), True, True, Rational(1), True
+        )
+    )
+
+    # `decide_univariate_rcf` MUST return `CAD_SAT` on all open sectors touching `[ilo, ihi]`,
+    # including even-multiplicity `(x^2 - 2)^2 > 0`!
+    var ac = TermArena()
+    var x_sym = ac.intern_sym("x", is_skolem=True)
+    var xt = ac.mk_const(x_sym)
+    var x2 = ac.mk_binary(SYM_MUL, xt, xt)
+    var two = ac.mk_int(2)
+    var zero = ac.mk_int(0)
+    var p_x2m2 = ac.mk_binary(SYM_SUB, x2, two)
+    var q_2mx2 = ac.mk_binary(SYM_SUB, two, x2)
+    var p_even = ac.mk_binary(SYM_MUL, p_x2m2, p_x2m2)
+    var cl_gt: List[List[Literal]] = [[Literal(True, ac.mk_binary(SYM_LE, p_x2m2, zero))]]
+    var cl_lt: List[List[Literal]] = [[Literal(True, ac.mk_binary(SYM_LE, q_2mx2, zero))]]
+    var cl_ev: List[List[Literal]] = [[Literal(True, ac.mk_binary(SYM_LE, p_even, zero))]]
+    assert_equal(decide_univariate_rcf(ac, cl_gt, x_sym, True, ilo, True, True, ihi, True)[0], CAD_SAT)
+    assert_equal(decide_univariate_rcf(ac, cl_lt, x_sym, True, ilo, True, True, ihi, True)[0], CAD_SAT)
+    assert_equal(decide_univariate_rcf(ac, cl_lt, x_sym, True, lo_b, True, True, ihi, True)[0], CAD_SAT)
+    assert_equal(decide_univariate_rcf(ac, cl_ev, x_sym, True, ilo, True, True, ihi, True)[0], CAD_SAT)
+    # Meanwhile `(x^2 - 2)^2 < 0` on `(ilo, ihi)` is genuinely UNSAT!
+    var cl_ev_unsat: List[List[Literal]] = [[Literal(True, ac.mk_binary(SYM_LE, zero, p_even))]]
+    assert_equal(decide_univariate_rcf(ac, cl_ev_unsat, x_sym, True, ilo, True, True, ihi, True)[0], CAD_UNSAT)
+
+    # 3a. SMT-LIB2 Boolean `distinct` with >= 3 args is always UNSAT (`FM_FALSE`)!
+    var as1 = TermArena()
+    var smt_d3 = parse_smt2_conjecture(as1, "(assert (distinct true true true))")
+    var pr_s1 = Prover(ProverConfig(max_given=20, use_preflight_refute=False))
+    assert_true(pr_s1.prove(as1, smt_d3.goal_clauses, use_auto_axioms=False).is_proved())
+
+    # 3b. SMT-LIB2 `:chainable` Boolean `=` with >= 3 args (`(= false false true)` is UNSAT!)
+    #     and MetiTarski `<=>` alias!
+    var as2 = TermArena()
+    var smt_eq3 = parse_smt2_conjecture(as2, "(assert (= false false true))")
+    var pr_s2 = Prover(ProverConfig(max_given=20, use_preflight_refute=False))
+    assert_true(pr_s2.prove(as2, smt_eq3.goal_clauses, use_auto_axioms=False).is_proved())
+
+    var as2b = TermArena()
+    var smt_iff = parse_smt2_conjecture(
+        as2b,
+        "(declare-fun x () Real)(assert (not (<=> (< 0 x) (> x 0))))",
+    )
+    var pr_s2b = Prover(ProverConfig(max_given=20, use_preflight_refute=False))
+    assert_true(pr_s2b.prove(as2b, smt_iff.goal_clauses, use_auto_axioms=False).is_proved())
+
+    # 3c & 3d. SMT-LIB2 `:chainable` Real comparisons `(< 0 x 2)` and `:left-assoc` `(/ 12 3 2)`!
+    var as3 = TermArena()
+    var smt_ch = parse_smt2_conjecture(
+        as3,
+        "(declare-fun x () Real)(assert (< 0 x 2))(assert (>= x (/ 12 3 2)))",
+    )
+    var pr_s3 = Prover(ProverConfig(max_given=20, use_preflight_refute=False))
+    assert_true(pr_s3.prove(as3, smt_ch.goal_clauses, use_auto_axioms=False).is_proved())
+
+    # 3e. `declare-fun` on builtin `sin`/`pi` must NOT taint them as Skolem symbols!
+    var as4 = TermArena()
+    _ = parse_smt2_conjecture(
+        as4,
+        "(declare-fun x () Real)(declare-fun pi () Real)(declare-fun sin (Real) Real)(assert (<= (sin x) pi))",
+    )
+    assert_false(as4.is_skolem_sym(SYM_SIN))
+    assert_false(as4.is_skolem_sym(SYM_PI))
+    assert_true(as4.is_skolem_sym(as4.intern_sym("x")))
+
+    # 4. `reconstruct_recipe` (`MT-G6`) accepts `INF_SPLIT ("equals_split")` with `skip_piecewise=False`
+    #    and `ground_only=True` non-ground `INF_RESOLVE` steps!
+    var ar = TermArena()
+    var sx = ar.fresh_skolem("x")
+    var abs_x = ar.mk_unary(SYM_ABS, sx)
+    var neg_one = ar.mk_int(-1)
+    var g_eq: List[Literal] = [Literal(False, ar.mk_binary(SYM_EQ, abs_x, neg_one))]
+    var g_gt: List[Literal] = [Literal(True, ar.mk_binary(SYM_LE, abs_x, neg_one))]
+    var goals: List[List[Literal]] = [g_eq.copy(), g_gt.copy()]
+    var pr_r = MTProof()
+    var p0 = pr_r.record(INF_ASSUME, g_eq, List[ProofId](), "goal_0")
+    var p1 = pr_r.record(INF_ASSUME, g_gt, List[ProofId](), "goal_1")
+    var split_le: List[Literal] = [Literal(False, ar.mk_binary(SYM_LE, abs_x, neg_one))]
+    var p2 = pr_r.record(INF_SPLIT, split_le, [p0], "equals_split")
+    var p3 = pr_r.record(INF_RESOLVE, List[Literal](), [p2, p1], "res")
+    var rec = reconstruct_recipe(ar, goals, pr_r, p3)
+    assert_true(rec.verified)
+    print("  [PASS] Round-7 #1-#4: 1D CAD open-sector soundness, SMT-LIB2 parser, and MT-G6 verifier verified")
 
 
 def main() raises:

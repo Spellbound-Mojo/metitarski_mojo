@@ -264,8 +264,13 @@ def _smt2_parse_term(
                     for i in range(1, len(args)):
                         acc = arena.mk_binary(SYM_MUL, acc, args[i])
                     res = acc
-            elif head == "/" and len(args) == 2:
-                res = arena.mk_binary(SYM_DIV, args[0], args[1])
+            elif head == "/":
+                if len(args) < 2:
+                    raise Error("SMT-LIB2 parser: '/' requires >= 2 arguments")
+                var acc = args[0]
+                for i in range(1, len(args)):
+                    acc = arena.mk_binary(SYM_DIV, acc, args[i])
+                res = acc
             elif head == "^" and len(args) == 2:
                 res = arena.mk_binary(SYM_POW, args[0], args[1])
             else:
@@ -364,7 +369,7 @@ struct _SmtFormFrame(Copyable, Movable):
 
 def _smt2_is_formula_head(h: String) -> Bool:
     return (
-        h == "not" or h == "and" or h == "or" or h == "=>" or h == "iff"
+        h == "not" or h == "and" or h == "or" or h == "=>" or h == "iff" or h == "<=>"
         or h == "xor" or h == "ite" or h == "forall" or h == "exists"
         or h == "<=" or h == "<" or h == ">=" or h == ">" or h == "=" or h == "distinct"
     )
@@ -561,9 +566,9 @@ def _smt2_parse_formula(
                         nodes.append(FNode(kind, acc, items[i], dummy))
                         acc = len(nodes) - 1
                     nid = acc
-            elif head == "=>" or head == "iff":
+            elif head == "=>" or head == "iff" or head == "<=>":
                 if len(items) < 2:
-                    raise Error("SMT-LIB2 parser: '=>'/iff requires >= 2 operands")
+                    raise Error("SMT-LIB2 parser: '=>'/iff/'<=>' requires >= 2 operands")
                 if head == "=>":
                     # Right-associative chain `(=> a b c)` == `a => (b => c)`.
                     var acc = items[len(items) - 1]
@@ -574,12 +579,16 @@ def _smt2_parse_formula(
                         ii -= 1
                     nid = acc
                 else:
-                    var acc = items[0]
-                    for i in range(1, len(items)):
-                        nodes.append(FNode(FM_IFF, acc, items[i], dummy))
+                    # SMT-LIB2 `:chainable` Boolean equality/iff: `(a <=> b) & (b <=> c) & ...`.
+                    nodes.append(FNode(FM_IFF, items[0], items[1], dummy))
+                    var acc = len(nodes) - 1
+                    for i in range(1, len(items) - 1):
+                        nodes.append(FNode(FM_IFF, items[i], items[i + 1], dummy))
+                        var pair_id = len(nodes) - 1
+                        nodes.append(FNode(FM_AND, acc, pair_id, dummy))
                         acc = len(nodes) - 1
                     nid = acc
-            elif head == "xor" or head == "distinct_bool":
+            elif head == "xor":
                 if len(items) < 2:
                     raise Error("SMT-LIB2 parser: 'xor' requires >= 2 operands")
                 var acc = items[0]
@@ -589,6 +598,18 @@ def _smt2_parse_formula(
                     nodes.append(FNode(FM_NOT, iff_id, -1, dummy))
                     acc = len(nodes) - 1
                 nid = acc
+            elif head == "distinct_bool":
+                if len(items) < 2:
+                    raise Error("SMT-LIB2 parser: 'distinct' requires >= 2 operands")
+                if len(items) == 2:
+                    nodes.append(FNode(FM_IFF, items[0], items[1], dummy))
+                    var iff_id = len(nodes) - 1
+                    nodes.append(FNode(FM_NOT, iff_id, -1, dummy))
+                    nid = len(nodes) - 1
+                else:
+                    # By pigeonhole principle, >= 3 Booleans cannot be pairwise distinct.
+                    nodes.append(FNode(FM_FALSE, -1, -1, dummy))
+                    nid = len(nodes) - 1
             elif head == "ite":
                 if len(items) != 3:
                     raise Error("SMT-LIB2 parser: formula 'ite' requires 3 operands")
@@ -653,7 +674,7 @@ def _smt2_parse_formula(
             continue
         if (
             head == "not" or head == "and" or head == "or"
-            or head == "=>" or head == "iff" or head == "xor" or head == "ite"
+            or head == "=>" or head == "iff" or head == "<=>" or head == "xor" or head == "ite"
         ):
             frames.append(_SmtFormFrame(_FFRAME_OP, head, len(vals)))
             continue
@@ -712,27 +733,40 @@ def _smt2_parse_formula(
             frames.append(qfr^)
             continue
 
-        # Atomic comparison: <=, <, >=, >, =
-        var lhs = _smt2_parse_term(arena, toks, pos, bindings)
-        var rhs = _smt2_parse_term(arena, toks, pos, bindings)
+        # Atomic comparison (`<=`, `<`, `>=`, `>`, `=`), supporting SMT-LIB2 `:chainable` (>= 2 args).
+        if head != "<=" and head != ">=" and head != "<" and head != ">" and head != "=":
+            raise Error(String("SMT-LIB2 parser: unsupported predicate '", head, "'"))
+        var cmp_terms = List[TermId]()
+        while pos < len(toks) and toks[pos] != ")":
+            cmp_terms.append(_smt2_parse_term(arena, toks, pos, bindings))
         if pos >= len(toks) or toks[pos] != ")":
             raise Error(String("SMT-LIB2 parser: expected ')' after comparison '", head, "'"))
         pos += 1
-        var lit: Literal
-        if head == "<=":
-            lit = Literal(False, arena.mk_binary(SYM_LE, lhs, rhs))
-        elif head == ">=":
-            lit = Literal(False, arena.mk_binary(SYM_LE, rhs, lhs))
-        elif head == "<":
-            lit = Literal(True, arena.mk_binary(SYM_LE, rhs, lhs))
-        elif head == ">":
-            lit = Literal(True, arena.mk_binary(SYM_LE, lhs, rhs))
-        elif head == "=":
-            lit = Literal(False, arena.mk_binary(SYM_EQ, lhs, rhs))
-        else:
-            raise Error(String("SMT-LIB2 parser: unsupported predicate '", head, "'"))
-        nodes.append(FNode(FM_LIT, -1, -1, lit))
-        vals.append(len(nodes) - 1)
+        if len(cmp_terms) < 2:
+            raise Error(String("SMT-LIB2 parser: comparison '", head, "' requires >= 2 operands"))
+        var cnid: Int = -1
+        for ci in range(len(cmp_terms) - 1):
+            var lhs = cmp_terms[ci]
+            var rhs = cmp_terms[ci + 1]
+            var lit: Literal
+            if head == "<=":
+                lit = Literal(False, arena.mk_binary(SYM_LE, lhs, rhs))
+            elif head == ">=":
+                lit = Literal(False, arena.mk_binary(SYM_LE, rhs, lhs))
+            elif head == "<":
+                lit = Literal(True, arena.mk_binary(SYM_LE, rhs, lhs))
+            elif head == ">":
+                lit = Literal(True, arena.mk_binary(SYM_LE, lhs, rhs))
+            else:
+                lit = Literal(False, arena.mk_binary(SYM_EQ, lhs, rhs))
+            nodes.append(FNode(FM_LIT, -1, -1, lit))
+            var lnid = len(nodes) - 1
+            if cnid < 0:
+                cnid = lnid
+            else:
+                nodes.append(FNode(FM_AND, cnid, lnid, dummy))
+                cnid = len(nodes) - 1
+        vals.append(cnid)
         if len(frames) == 0:
             return vals.pop()
 
@@ -763,13 +797,23 @@ def parse_smt2_conjecture_with_includes(
         if cmd == "declare-fun" or cmd == "declare-const":
             var vname = toks[pos]
             pos += 1
+            var is_nullary = True
             if cmd == "declare-fun":
-                _smt2_skip_sexpr(toks, pos)  # arg sorts `()`
+                if pos < len(toks) and toks[pos] == "(":
+                    if pos + 1 < len(toks) and toks[pos + 1] != ")":
+                        is_nullary = False
+                _smt2_skip_sexpr(toks, pos)  # arg sorts `(...)`
             _smt2_skip_sexpr(toks, pos)      # return sort `Real`
             if pos < len(toks) and toks[pos] == ")":
                 pos += 1
-            var sk_sym = arena.intern_sym(vname, is_skolem=True)
-            bindings[vname] = arena.mk_const(sk_sym)
+            # Only bind 0-ary non-builtin constants as Skolem constants; never taint
+            # builtin symbols like `pi`, `sin`, `exp` emitted by `SMTLIB.write`!
+            var is_builtin = (vname == "pi") or Bool(lookup_builtin_fn_sym(vname))
+            if is_nullary and not is_builtin:
+                var sk_sym = arena.intern_sym(vname, is_skolem=True)
+                bindings[vname] = arena.mk_const(sk_sym)
+            elif not is_builtin:
+                _ = arena.intern_sym(vname, is_skolem=False)
         elif cmd == "set-option":
             # Support MetiTarski `(set-option includes (fname1 fname2 ...))` and `:includes`.
             if pos < len(toks) and (toks[pos] == "includes" or toks[pos] == ":includes"):
