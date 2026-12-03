@@ -485,12 +485,15 @@ def split_goal_formula(mut nodes: List[FNode], root: Int) -> List[Int]:
                 work.append(_SplitGoalFrame(nd.left, True, fr.asms.copy(), fr.wrappers.copy()))
                 continue
             elif nd.kind == FM_IFF:
-                var asms_r = fr.asms.copy()
-                asms_r.append(nd.right)
-                work.append(_SplitGoalFrame(nd.left, False, asms_r^, fr.wrappers.copy()))
+                # `~(A <=> B)` is equivalent to `(A => ~B) & (~A => B)`.
                 var asms_l = fr.asms.copy()
                 asms_l.append(nd.left)
                 work.append(_SplitGoalFrame(nd.right, False, asms_l^, fr.wrappers.copy()))
+                nodes.append(FNode(FM_NOT, nd.left, -1, dummy))
+                var nl = len(nodes) - 1
+                var asms_nl = fr.asms.copy()
+                asms_nl.append(nl)
+                work.append(_SplitGoalFrame(nd.right, True, asms_nl^, fr.wrappers.copy()))
                 continue
             elif nd.kind == FM_EXISTS:
                 var wr = List[Tuple[VarId, String, List[Int]]](capacity=len(fr.wrappers) + 1)
@@ -710,6 +713,8 @@ def skolemize_and_cnf(
                     var hoist = left_cnf.copy() if hoist_left else right_cnf.copy()
                     var keep = right_cnf.copy() if hoist_left else left_cnf.copy()
                     var free_vars = _collect_clauses_vars(arena, hoist)
+                    while String("def_cnf_", def_counter) in arena.sym_to_id:
+                        def_counter += 1
                     var def_sym = arena.intern_sym(String("def_cnf_", def_counter))
                     def_counter += 1
                     var def_atom = arena.mk_app(def_sym, free_vars)

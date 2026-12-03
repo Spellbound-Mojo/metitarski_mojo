@@ -10,6 +10,7 @@ parsing needed.
 
 from std.collections import Dict
 from std.memory import ArcPointer
+from std.time import perf_counter_ns
 from apn_mojo import Integer, Rational
 from .term import (
     TermArena, TermId, SymId,
@@ -33,7 +34,7 @@ from .formula import (
 )
 from .rcf import RCFEngine
 from .refute import preflight_refute
-from .prover import Prover, ProverConfig, ProveResult, prove_staged
+from .prover import Prover, ProverConfig, ProveResult
 
 
 struct _ContextOwner(Movable):
@@ -709,6 +710,11 @@ struct Formula(Copyable, ImplicitlyCopyable, Movable, Writable):
         if not _same_owner(self._owner, other._owner):
             raise Error("metitarski: cannot combine Formula values from different Contexts")
 
+    def check_same_context(self, expr: Expr) raises:
+        """Raise an error if `expr` does not belong to the same `Context` as this formula."""
+        if not _same_owner(self._owner, expr._owner):
+            raise Error("metitarski: Expr belongs to a different Context than Formula")
+
     def write_to(self, mut writer: Some[Writer]):
         """Format this formula into human-readable infix notation."""
         writer.write(_format_formula(self._owner[].arena, self._owner[].fnodes, self._fid))
@@ -799,7 +805,8 @@ def LowerBoundAxiom(
 ) raises -> List[AxiomDef]:
     """Build MetiTarski Horn lower-bound axioms `cond => (bound <= fn_expr)` (both `<=` and `<` forms)."""
     fn_expr._check_same_ctx(bound)
-    var y = fn_expr.ctx().axiom_var("__MT_BOUND_Y")
+    var vid = fn_expr._owner[].arena.fresh_var()
+    var y = Expr(fn_expr._owner, fn_expr._owner[].arena.mk_var(vid))
     var f_le = Implies(y <= bound, y <= fn_expr)
     var f_lt = Implies(y < bound, y < fn_expr)
     if len(cond) > 0:
@@ -821,7 +828,8 @@ def UpperBoundAxiom(
 ) raises -> List[AxiomDef]:
     """Build MetiTarski Horn upper-bound axioms `cond => (fn_expr <= bound)` (both `<=` and `<` forms)."""
     fn_expr._check_same_ctx(bound)
-    var y = fn_expr.ctx().axiom_var("__MT_BOUND_Y")
+    var vid = fn_expr._owner[].arena.fresh_var()
+    var y = Expr(fn_expr._owner, fn_expr._owner[].arena.mk_var(vid))
     var f_le = Implies(bound <= y, fn_expr <= y)
     var f_lt = Implies(bound < y, fn_expr < y)
     if len(cond) > 0:
@@ -1275,7 +1283,14 @@ def build_goal_clauses(
         claim._check_same_ctx(assume[i])
         var hyp_cnf = assume[i].to_clauses(negate=False)
         for j in range(len(hyp_cnf)):
-            clauses.append(hyp_cnf[j].copy())
+            ref hcl = hyp_cnf[j]
+            for li in range(len(hcl)):
+                if not claim._owner[].arena.is_ground(hcl[li].atom):
+                    raise Error(
+                        "metitarski: ExistsReal/AxiomVar cannot be used inside assume=[...]; "
+                        "place existential constraints inside the claim formula or pass universally quantified rules via axioms=[...]"
+                    )
+            clauses.append(hcl.copy())
     var neg_claim = claim.to_clauses(negate=True)
     for j in range(len(neg_claim)):
         clauses.append(neg_claim[j].copy())
@@ -1399,6 +1414,11 @@ struct Solver(Copyable, Movable):
     def ctx(self) -> Context:
         """Return the `Context` bound to this solver."""
         return self._ctx
+
+    def check_same_context(self, claim: Formula) raises:
+        """Raise an error if `claim` does not belong to the same `Context` as this solver."""
+        if not _same_owner(self._ctx._owner, claim._owner):
+            raise Error("metitarski: Solver claim belongs to a different Context")
 
     def assume(mut self, hyp: Formula) raises:
         """Add a hypothesis `hyp` to the active assumption list."""
@@ -1540,42 +1560,35 @@ def prove(
     var clauses = build_goal_clauses(claim, assume)
 
     if staged:
+        var t0_ns = perf_counter_ns()
         var s0 = config.max_given if config.max_given < 80 else 80
-        if len(axioms) == 0:
-            return prove_staged(
-                claim._owner[].arena,
-                clauses,
-                stage0_given=s0,
-                stage1_given=config.max_given,
-                rcf_tlimit_ms=config.rcf_tlimit_ms,
-            )
-        var p0 = Prover(
-            ProverConfig(
-                max_given=s0,
-                max_clauses=2000,
-                rcf_rlimit=80_000,
-                rcf_tlimit_ms=config.rcf_tlimit_ms,
-                axiom_tier=0,
-                max_split_depth=6,
-                use_splitting=True,
-                use_preflight_refute=True,
-            )
-        )
+        var stage0_time = (config.time_limit_ms // 3) if config.time_limit_ms > 0 else 0
+        if config.time_limit_ms > 0 and stage0_time < 500:
+            stage0_time = config.time_limit_ms
+        var cfg0 = config.copy()
+        cfg0.max_given = s0
+        if cfg0.max_clauses > 2000:
+            cfg0.max_clauses = 2000
+        cfg0.time_limit_ms = stage0_time
+        cfg0.axiom_tier = 0
+        var p0 = Prover(cfg0)
         var r0 = p0.prove(claim._owner[].arena, clauses, extra_axioms=axioms)
         if r0.is_proved() or r0.is_counterexample():
             return r0^
-        var p1 = Prover(
-            ProverConfig(
-                max_given=config.max_given,
-                max_clauses=4500,
-                rcf_rlimit=150_000,
-                rcf_tlimit_ms=config.rcf_tlimit_ms * 2,
-                axiom_tier=1,
-                max_split_depth=12,
-                use_splitting=True,
-                use_preflight_refute=False,
-            )
-        )
+        var rem_time = 0
+        if config.time_limit_ms > 0:
+            var elapsed_ms = Int(perf_counter_ns() - t0_ns) // 1_000_000
+            rem_time = config.time_limit_ms - elapsed_ms
+            if rem_time <= 100:
+                return r0^
+        var cfg1 = config.copy()
+        if cfg1.max_clauses < 4500:
+            cfg1.max_clauses = 4500
+        cfg1.rcf_tlimit_ms = config.rcf_tlimit_ms * 2
+        cfg1.time_limit_ms = rem_time
+        cfg1.axiom_tier = 1
+        cfg1.use_preflight_refute = False
+        var p1 = Prover(cfg1)
         return p1.prove(claim._owner[].arena, clauses, extra_axioms=axioms)
     var prover = Prover(config)
     return prover.prove(claim._owner[].arena, clauses, extra_axioms=axioms)

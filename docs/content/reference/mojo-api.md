@@ -102,6 +102,7 @@ s.pop()
 |---|---|---|
 | `__init__` | `__init__(ctx: Context, config: ProverConfig = ProverConfig())` | Create a stateful `Solver` tied to `ctx` with optional `ProverConfig`. |
 | `ctx` | `ctx() -> Context` | Return the `Context` bound to this solver. |
+| `check_same_context` | `check_same_context(claim: Formula) raises` | Raise an error if `claim` does not belong to the same `Context` as this solver. |
 | `assume` | `assume(hyp: Formula) raises` | Add a hypothesis `hyp` to the active assumption list. |
 | `add` | `add(hyp: Formula) raises` | Alias for `assume(hyp)`. |
 | `add_axiom` | `add_axiom(name: String, formula: Formula) raises` | Add a universally quantified user axiom (built with `AxiomVar` variables) to this solver. |
@@ -197,6 +198,7 @@ First-order real-inequality formula built from `Expr` comparisons and Boolean co
 | Method | Signature | Description |
 |---|---|---|
 | `ctx` | `ctx() -> Context` | Return the `Context` owning this formula. |
+| `check_same_context` | `check_same_context(expr: Expr) raises` | Raise an error if `expr` does not belong to the same `Context` as this formula. |
 | `write_to` | `write_to(mut writer: Some[Writer])` | Format this formula into human-readable infix notation. |
 | `to_clauses` | `to_clauses(negate: Bool = True) raises -> List[List[Literal]]` | Lower this formula (or its negation when `negate=True`) into CNF clauses. |
 

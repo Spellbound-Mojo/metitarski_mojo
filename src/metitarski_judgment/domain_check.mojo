@@ -8,9 +8,13 @@ prover runs.
 """
 
 from std.collections import Dict
+from apn_mojo import Rational
 from metitarski.term import (
     TermArena, TermId, SymId,
-    KIND_APP, SYM_LE, SYM_EQ, SYM_PI, is_special_sym,
+    KIND_APP,
+    SYM_DIV, SYM_LE, SYM_EQ, SYM_LGEN,
+    SYM_LN, SYM_LOG, SYM_SQRT, SYM_ARCSIN, SYM_ARCCOS, SYM_PI,
+    SYM_FIRST_USER,
 )
 from metitarski.clause import Literal
 from metitarski.api import Expr
@@ -19,6 +23,7 @@ from metitarski.api import Expr
 comptime DOMAIN_OK: UInt8 = 0
 comptime DOMAIN_MISSING_REAL_GUARD: UInt8 = 1
 comptime DOMAIN_EMPTY_GOAL: UInt8 = 2
+comptime DOMAIN_OUT_OF_DOMAIN: UInt8 = 3
 
 
 struct DomainContext(Copyable, Movable):
@@ -78,11 +83,17 @@ struct DomainCheckResult(Copyable, Movable):
         return self.status == DOMAIN_OK
 
 
-def _collect_skolems_in_ordered_or_special(
+def _collect_required_real_syms(
     arena: TermArena,
     clauses: List[List[Literal]],
 ) -> List[SymId]:
-    """Collect all 0-ary Skolem constants occurring in ordered (`<=`) or special-function literals."""
+    """Collect all 0-ary Skolems and non-0-ary user function symbols occurring inside
+    real comparisons (`<=`, `=`, `lgen`) or special-function literals.
+
+    In `Scalar` (`C U {oo, oo_undef}`), both ordered inequalities (`<=`) and real
+    equalities (`x^2 + 1 != 0`, `0 * x = 0`) fail for complex or infinite values, and
+    uncertified user functions `f(x)` may evaluate outside finite reals.
+    """
     var seen = Dict[SymId, Bool]()
     var out = List[SymId]()
 
@@ -93,10 +104,18 @@ def _collect_skolems_in_ordered_or_special(
             if not arena.is_app(atom):
                 continue
             var psym = arena.nodes[Int(atom)].sym
-            var needs_real = (psym == SYM_LE) or arena.has_special(atom)
+            var needs_real = (
+                psym == SYM_LE
+                or psym == SYM_EQ
+                or psym == SYM_LGEN
+                or arena.has_special(atom)
+            )
             if not needs_real:
                 continue
-            var stack: List[TermId] = [atom]
+            var stack = List[TermId]()
+            var pstart = Int(arena.nodes[Int(atom)].data)
+            for k in range(Int(arena.nodes[Int(atom)].arity)):
+                stack.append(arena.arg_pool[pstart + k])
             var vis = Dict[TermId, Bool]()
             while len(stack) > 0:
                 var cur = stack.pop()
@@ -110,10 +129,61 @@ def _collect_skolems_in_ordered_or_special(
                             seen[nd.sym] = True
                             out.append(nd.sym)
                     else:
+                        if nd.sym >= SYM_FIRST_USER and nd.sym not in seen:
+                            seen[nd.sym] = True
+                            out.append(nd.sym)
                         var start = Int(nd.data)
                         for k in range(Int(nd.arity)):
                             stack.append(arena.arg_pool[start + k])
     return out^
+
+
+def _find_constant_domain_violation(
+    arena: TermArena,
+    clauses: List[List[Literal]],
+) -> String:
+    """Detect obvious out-of-domain constant subterms (div-by-0, sqrt(<0), ln/log(<=0), asin/acos(|c|>1))."""
+    var vis = Dict[TermId, Bool]()
+    var stack = List[TermId]()
+    for ci in range(len(clauses)):
+        ref cl = clauses[ci]
+        for li in range(len(cl)):
+            stack.append(cl[li].atom)
+    while len(stack) > 0:
+        var cur = stack.pop()
+        if cur in vis:
+            continue
+        vis[cur] = True
+        ref nd = arena.nodes[Int(cur)]
+        if nd.kind != KIND_APP:
+            continue
+        var ar = Int(nd.arity)
+        var sym = nd.sym
+        if sym == SYM_DIV and ar == 2:
+            var den = arena.arg(cur, 1)
+            if arena.is_rat(den) and arena.rat_value(den).sign() == 0:
+                return "Domain refusal: constant division by zero"
+        elif sym == SYM_SQRT and ar == 1:
+            var arg0 = arena.arg(cur, 0)
+            if arena.is_rat(arg0) and arena.rat_value(arg0).sign() < 0:
+                return "Domain refusal: sqrt applied to negative constant"
+        elif (sym == SYM_LN or sym == SYM_LOG) and ar == 1:
+            var arg0 = arena.arg(cur, 0)
+            if arena.is_rat(arg0) and arena.rat_value(arg0).sign() <= 0:
+                return "Domain refusal: logarithm applied to non-positive constant"
+        elif (sym == SYM_ARCSIN or sym == SYM_ARCCOS) and ar == 1:
+            var arg0 = arena.arg(cur, 0)
+            if arena.is_rat(arg0):
+                var rv = arena.rat_value(arg0)
+                try:
+                    if rv < Rational(-1) or rv > Rational(1):
+                        return "Domain refusal: arcsin/arccos applied to constant outside [-1, 1]"
+                except:
+                    pass
+        var start = Int(nd.data)
+        for k in range(ar):
+            stack.append(arena.arg_pool[start + k])
+    return ""
 
 
 def classify_scalar_domain(
@@ -121,11 +191,15 @@ def classify_scalar_domain(
     negated_goal_clauses: List[List[Literal]],
     ctx: DomainContext,
 ) -> DomainCheckResult:
-    """Refuse any ordered or special-function goal whose variables are not certified finite real in `ctx`."""
+    """Refuse any goal with uncertified finite-real symbols or constant partial-function domain violations."""
     if len(negated_goal_clauses) == 0:
         return DomainCheckResult(DOMAIN_EMPTY_GOAL, List[String](), "Empty negated goal")
 
-    var required = _collect_skolems_in_ordered_or_special(arena, negated_goal_clauses)
+    var ood = _find_constant_domain_violation(arena, negated_goal_clauses)
+    if ood.byte_length() > 0:
+        return DomainCheckResult(DOMAIN_OUT_OF_DOMAIN, List[String](), ood)
+
+    var required = _collect_required_real_syms(arena, negated_goal_clauses)
     var missing = List[String]()
     for i in range(len(required)):
         var sid = required[i]
@@ -140,4 +214,4 @@ def classify_scalar_domain(
             msg += missing[i]
         return DomainCheckResult(DOMAIN_MISSING_REAL_GUARD, missing^, msg)
 
-    return DomainCheckResult(DOMAIN_OK, List[String](), "All ordered/special-function symbols certified real(x)")
+    return DomainCheckResult(DOMAIN_OK, List[String](), "All real/special-function symbols certified finite real")

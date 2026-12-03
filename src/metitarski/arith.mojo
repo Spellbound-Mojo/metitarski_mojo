@@ -413,6 +413,7 @@ def _simp_rel_zero(
         return None
     var zero = arena.mk_int(0)
     var one = arena.mk_int(1)
+    var neg_one = arena.mk_int(-1)
 
     if rel == SYM_EQ:
         var target = rhs if lhs_zero else lhs
@@ -437,7 +438,12 @@ def _simp_rel_zero(
             # negative arguments cannot be falsely simplified over R.
             extra.append(Literal(True, arena.mk_binary(SYM_LE, zero, arg0)))
             return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_EQ, arg0, zero)))
-        if (fsym == SYM_ABS or fsym == SYM_ARCSIN or fsym == SYM_ARCTAN
+        if fsym == SYM_ARCSIN:
+            # Domain guard: `arcsin(t)` is only real when `-1 <= t <= 1`.
+            extra.append(Literal(True, arena.mk_binary(SYM_LE, neg_one, arg0)))
+            extra.append(Literal(True, arena.mk_binary(SYM_LE, arg0, one)))
+            return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_EQ, arg0, zero)))
+        if (fsym == SYM_ABS or fsym == SYM_ARCTAN
                 or fsym == SYM_SINH or fsym == SYM_TANH or fsym == SYM_CBRT):
             return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_EQ, arg0, zero)))
         return None
@@ -466,7 +472,11 @@ def _simp_rel_zero(
         if fsym == SYM_SQRT:
             extra.append(Literal(True, arena.mk_binary(SYM_LE, zero, arg0)))
             return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, arg0, zero)))
-        if (fsym == SYM_ARCSIN or fsym == SYM_ARCTAN or fsym == SYM_SINH
+        if fsym == SYM_ARCSIN:
+            extra.append(Literal(True, arena.mk_binary(SYM_LE, neg_one, arg0)))
+            extra.append(Literal(True, arena.mk_binary(SYM_LE, arg0, one)))
+            return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, arg0, zero)))
+        if (fsym == SYM_ARCTAN or fsym == SYM_SINH
                 or fsym == SYM_TANH or fsym == SYM_CBRT):
             return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, arg0, zero)))
         return None
@@ -489,16 +499,54 @@ def _simp_rel_zero(
             return (LIT_FALSE if lit.negated else LIT_TRUE, lit.copy())
         if fsym == SYM_SQRT:
             if not lit.negated:
-                return (LIT_TRUE, lit.copy())
+                # Positive `0 <= sqrt(t)` is only provably true over R when `0 <= t` holds.
+                var rf_arg = lower_rfrac(arena, arg0)
+                if case .Some(rfa) = rf_arg:
+                    if (len(rfa.guards) == 0 and rfa.den.is_const()
+                            and rfa.den.const_val().sign() > 0 and spoly_is_nonneg(arena, rfa.num)):
+                        return (LIT_TRUE, lit.copy())
+                return None
             # Negated `~(0 <= sqrt(t))` is only contradictory when `0 <= t`; rewrite to `~(0 <= t)`.
             return (LIT_KEEP, Literal(True, arena.mk_binary(SYM_LE, zero, arg0)))
         if fsym == SYM_LN:
             extra.append(Literal(False, arena.mk_binary(SYM_LE, arg0, zero)))
             return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, one, arg0)))
-        if (fsym == SYM_ARCSIN or fsym == SYM_ARCTAN or fsym == SYM_SINH
+        if fsym == SYM_ARCSIN:
+            extra.append(Literal(True, arena.mk_binary(SYM_LE, neg_one, arg0)))
+            extra.append(Literal(True, arena.mk_binary(SYM_LE, arg0, one)))
+            return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, zero, arg0)))
+        if (fsym == SYM_ARCTAN or fsym == SYM_SINH
                 or fsym == SYM_TANH or fsym == SYM_CBRT):
             return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, zero, arg0)))
         return None
+
+
+def _emit_guards_excluding_den(
+    mut arena: TermArena,
+    guards: List[TermId],
+    surviving_den: Optional[TermId],
+    mut extra: List[Literal],
+) raises:
+    """Emit `g = 0` for every guard `g` not preserved verbatim as `surviving_den`."""
+    var zero = arena.mk_int(0)
+    for i in range(len(guards)):
+        if case .Some(sd) = surviving_den:
+            if guards[i] == sd:
+                continue
+        extra.append(Literal(False, arena.mk_binary(SYM_EQ, guards[i], zero)))
+
+
+def _surviving_lit_den(arena: TermArena, lit: Literal) -> Optional[TermId]:
+    """If `lit` is a comparison whose LHS or RHS is a single `SYM_DIV`, return its denominator."""
+    if not arena.is_app(lit.atom) or Int(arena.nodes[Int(lit.atom)].arity) != 2:
+        return None
+    var lhs = arena.arg(lit.atom, 0)
+    var rhs = arena.arg(lit.atom, 1)
+    if arena.is_app(lhs) and arena.nodes[Int(lhs)].sym == SYM_DIV and Int(arena.nodes[Int(lhs)].arity) == 2:
+        return arena.arg(lhs, 1)
+    if arena.is_app(rhs) and arena.nodes[Int(rhs)].sym == SYM_DIV and Int(arena.nodes[Int(rhs)].arity) == 2:
+        return arena.arg(rhs, 1)
+    return None
 
 
 def _simp_term_independent(
@@ -525,10 +573,11 @@ def _simp_term_independent(
         and not arena.has_div(arena.arg(t, 0))
         and not arena.has_div(arena.arg(t, 1))
     )
-    if not already_single_quo:
-        for i in range(len(rf.guards)):
-            extra.append(Literal(False, arena.mk_binary(SYM_EQ, rf.guards[i], zero)))
-    return arena.mk_binary(SYM_DIV, spoly_to_term(arena, rf.num), spoly_to_term(arena, rf.den))
+    var num_t = spoly_to_term(arena, rf.num)
+    var den_t = spoly_to_term(arena, rf.den)
+    var skip_den: Optional[TermId] = Optional[TermId](den_t) if already_single_quo else None
+    _emit_guards_excluding_den(arena, rf.guards, skip_den, extra)
+    return arena.mk_binary(SYM_DIV, num_t, den_t)
 
 
 def _simplify_literal_arith_once(
@@ -645,9 +694,8 @@ def _simplify_literal_arith_once(
     if (arena.has_div(lhs) or arena.has_div(rhs)) and not lhs_bare_sf and not rhs_bare_sf:
         var q_iso_first = _try_isolate_quotient(arena, sym, lit.negated, diff_term)
         if case .Some(qres) = q_iso_first:
-            if not already_single_quo:
-                for i in range(len(qres[1])):
-                    extra.append(Literal(False, arena.mk_binary(SYM_EQ, qres[1][i], zero)))
+            var skip_den: Optional[TermId] = _surviving_lit_den(arena, qres[0]) if already_single_quo else None
+            _emit_guards_excluding_den(arena, qres[1], skip_den, extra)
             return (LIT_KEEP, qres[0])
 
     # Next try rational-preserving special-function isolation on `lhs` and `rhs` separately
@@ -659,10 +707,9 @@ def _simplify_literal_arith_once(
         var rf_r = rf_r_opt.take()
         var iso = _try_isolate_special(arena, sym, lit.negated, rf_l, rf_r)
         if case .Some(iso_lit) = iso:
-            if not already_single_quo:
-                var merged_g = merge_guards(rf_l.guards, rf_r.guards)
-                for i in range(len(merged_g)):
-                    extra.append(Literal(False, arena.mk_binary(SYM_EQ, merged_g[i], zero)))
+            var merged_g = merge_guards(rf_l.guards, rf_r.guards)
+            var skip_den: Optional[TermId] = _surviving_lit_den(arena, iso_lit) if already_single_quo else None
+            _emit_guards_excluding_den(arena, merged_g, skip_den, extra)
             var z2 = _simp_rel_zero(arena, iso_lit, extra)
             if case .Some(zr2) = z2:
                 return (zr2[0], zr2[1])
@@ -672,9 +719,8 @@ def _simplify_literal_arith_once(
     if (arena.has_div(lhs) or arena.has_div(rhs)) and (lhs_bare_sf or rhs_bare_sf):
         var q_iso = _try_isolate_quotient(arena, sym, lit.negated, diff_term)
         if case .Some(qres) = q_iso:
-            if not already_single_quo:
-                for i in range(len(qres[1])):
-                    extra.append(Literal(False, arena.mk_binary(SYM_EQ, qres[1][i], zero)))
+            var skip_den: Optional[TermId] = _surviving_lit_den(arena, qres[0]) if already_single_quo else None
+            _emit_guards_excluding_den(arena, qres[1], skip_den, extra)
             return (LIT_KEEP, qres[0])
 
     var rf_opt = lower_rfrac(arena, diff_term)
@@ -829,11 +875,10 @@ def _simplify_literal_arith_once(
         return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, nt, zero)))
 
     # Non-constant denominator remains: flatten into single quotient `num / den <= 0` (or `= 0`).
-    if not already_single_quo:
-        for i in range(len(rf.guards)):
-            extra.append(Literal(False, arena.mk_binary(SYM_EQ, rf.guards[i], zero)))
     var num_t = spoly_to_term(arena, rf.num)
     var den_t = spoly_to_term(arena, rf.den)
+    var skip_den: Optional[TermId] = Optional[TermId](den_t) if already_single_quo else None
+    _emit_guards_excluding_den(arena, rf.guards, skip_den, extra)
     var quo_t = arena.mk_binary(SYM_DIV, num_t, den_t)
     return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(sym, quo_t, zero)))
 
@@ -1106,7 +1151,7 @@ def _drop_subsumed_zero_eqs(mut arena: TermArena, lits: List[Literal]) raises ->
         if not rf_opt:
             continue
         var rf = rf_opt.take()
-        if rf.den.is_const() and rf.den.const_val().sign() != 0 and not rf.num.is_zero():
+        if len(rf.guards) == 0 and rf.den.is_const() and rf.den.const_val().sign() != 0 and not rf.num.is_zero():
             le_keys[_spoly_canon_scale_key(arena, rf.num)] = True
     if len(le_keys) == 0:
         return lits.copy()
@@ -1122,7 +1167,7 @@ def _drop_subsumed_zero_eqs(mut arena: TermArena, lits: List[Literal]) raises ->
             var rf_opt = lower_rfrac(arena, diff, max_terms=64)
             if rf_opt:
                 var rf = rf_opt.take()
-                if rf.den.is_const() and rf.den.const_val().sign() != 0 and not rf.num.is_zero():
+                if len(rf.guards) == 0 and rf.den.is_const() and rf.den.const_val().sign() != 0 and not rf.num.is_zero():
                     var ek = _spoly_canon_scale_key(arena, rf.num)
                     if ek in le_keys:
                         drop = True
@@ -1142,6 +1187,7 @@ def simplify_clause_arith(
     sorted, deduplicated literal list (empty list = contradiction `$false`!).
     """
     var out = List[Literal](capacity=len(lits))
+    var pending_guards = List[Literal]()
     for i in range(len(lits)):
         var res = simplify_literal_arith(arena, lits[i], ground_only)
         var status = res[0]
@@ -1149,13 +1195,35 @@ def simplify_clause_arith(
             return None
         elif status == LIT_KEEP:
             out.append(res[1])
-        # Canonicalize every emitted Scalar-safe denominator guard literal as well!
         for j in range(len(res[2])):
-            var gres = simplify_literal_arith(arena, res[2][j], ground_only)
-            if gres[0] == LIT_TRUE:
-                return None
-            elif gres[0] == LIT_KEEP:
-                out.append(gres[1])
+            pending_guards.append(res[2][j])
+    # Iteratively simplify all emitted Scalar/domain guards AND any secondary guards they emit,
+    # keeping work strictly bounded (never dropping secondary guards if cap is reached).
+    var seen_guards = List[Literal]()
+    var g_head = 0
+    var g_steps = 0
+    while g_head < len(pending_guards):
+        var glit = pending_guards[g_head]
+        g_head += 1
+        var already_seen = False
+        for si in range(len(seen_guards)):
+            if seen_guards[si] == glit:
+                already_seen = True
+                break
+        if already_seen:
+            continue
+        seen_guards.append(glit)
+        if g_steps >= 64:
+            out.append(glit)
+            continue
+        g_steps += 1
+        var gres = simplify_literal_arith(arena, glit, ground_only)
+        if gres[0] == LIT_TRUE:
+            return None
+        elif gres[0] == LIT_KEEP:
+            out.append(gres[1])
+        for k in range(len(gres[2])):
+            pending_guards.append(gres[2][k])
     var cleaned = simplify_clause_eq_rules(arena, out^)
     if cleaned[1]:
         return None

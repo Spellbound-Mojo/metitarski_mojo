@@ -1379,7 +1379,13 @@ def lower_rfrac(
                 continue
             var rpn = _reduce_root_powers(arena, pn.value())
             var rpd = _reduce_root_powers(arena, pd.value())
+            if rpd.is_zero():
+                memo[cur] = None
+                continue
             var canc = _cancel_common_rfrac(arena, rpn, rpd, g)
+            if canc[1].is_zero():
+                memo[cur] = None
+                continue
             if canc[1].is_const() and canc[1].const_val().sign() != 0:
                 memo[cur] = RFrac(spoly_scale(canc[0], Rational(1) / canc[1].const_val()), one_poly.copy(), g^)
             else:
@@ -1425,7 +1431,13 @@ def lower_rfrac(
                 continue
             var rpn = _reduce_root_powers(arena, pn.value())
             var rpd = _reduce_root_powers(arena, pd.value())
+            if rpd.is_zero():
+                memo[cur] = None
+                continue
             var canc = _cancel_common_rfrac(arena, rpn, rpd, g)
+            if canc[1].is_zero():
+                memo[cur] = None
+                continue
             if canc[1].is_const():
                 var inv_c = Rational(1) / canc[1].const_val()
                 memo[cur] = RFrac(spoly_scale(canc[0], inv_c), one_poly.copy(), g^)
@@ -1462,6 +1474,9 @@ def lower_rfrac(
                 continue
             var g = merge_guards(f0.guards, f1.guards)
             if ei == 0:
+                if f0.num.is_zero():
+                    memo[cur] = None
+                    continue
                 _record_poly_guard(arena, f0.num, g)
                 memo[cur] = RFrac(one_poly.copy(), one_poly.copy(), g^)
             elif ei > 0:
@@ -1470,7 +1485,11 @@ def lower_rfrac(
                 if not pn or not pd:
                     memo[cur] = None
                     continue
-                memo[cur] = RFrac(_reduce_root_powers(arena, pn.value()), _reduce_root_powers(arena, pd.value()), g^)
+                var rpd = _reduce_root_powers(arena, pd.value())
+                if rpd.is_zero():
+                    memo[cur] = None
+                    continue
+                memo[cur] = RFrac(_reduce_root_powers(arena, pn.value()), rpd^, g^)
             else:
                 if f0.num.is_zero():
                     memo[cur] = None
@@ -1483,6 +1502,9 @@ def lower_rfrac(
                     continue
                 var rpn = _reduce_root_powers(arena, pn.value())
                 var rpd = _reduce_root_powers(arena, pd.value())
+                if rpd.is_zero():
+                    memo[cur] = None
+                    continue
                 if keep_nonconst_div_atomic and not rpd.is_const():
                     var q_term = rfrac_to_term(arena, rpn, rpd)
                     memo[cur] = RFrac(SPoly.from_atom(q_term), one_poly.copy(), g^)

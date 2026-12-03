@@ -233,6 +233,8 @@ def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) -> Int:
     Returns `KBO_LESS` (-1), `KBO_EQUAL` (0), `KBO_GREATER` (1), or `KBO_INCOMPARABLE` (2).
     """
     var stack: List[Tuple[TermId, TermId]] = [(t1, t2)]
+    var allow_gt = True
+    var allow_lt = True
     while len(stack) > 0:
         var pair = stack.pop()
         var a = pair[0]
@@ -246,12 +248,12 @@ def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) -> Int:
             return KBO_INCOMPARABLE
         if ka == KIND_VAR:
             var empty = Subst()
-            if arena.occurs(arena.nodes[Int(a)].data, b, empty):
+            if allow_lt and arena.occurs(arena.nodes[Int(a)].data, b, empty):
                 return KBO_LESS
             return KBO_INCOMPARABLE
         if kb == KIND_VAR:
             var empty = Subst()
-            if arena.occurs(arena.nodes[Int(b)].data, a, empty):
+            if allow_gt and arena.occurs(arena.nodes[Int(b)].data, a, empty):
                 return KBO_GREATER
             return KBO_INCOMPARABLE
 
@@ -288,10 +290,15 @@ def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) -> Int:
             elif wa_ex < wb_ex:
                 wt_cmp = -1
 
+        allow_gt = allow_gt and can_gt
+        allow_lt = allow_lt and can_lt
+        if not allow_gt and not allow_lt:
+            return KBO_INCOMPARABLE
+
         if wt_cmp > 0:
-            return KBO_GREATER if can_gt else KBO_INCOMPARABLE
+            return KBO_GREATER if allow_gt else KBO_INCOMPARABLE
         if wt_cmp < 0:
-            return KBO_LESS if can_lt else KBO_INCOMPARABLE
+            return KBO_LESS if allow_lt else KBO_INCOMPARABLE
 
         # Equal weight: compare heads / rationals (`KnuthBendixOrder.sml:205-215`).
         if ka == KIND_RAT and kb == KIND_RAT:
@@ -299,22 +306,26 @@ def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) -> Int:
             var rb = arena.rat_value(b)
             if ra == rb:
                 continue
+            var gt: Bool
             try:
-                return KBO_GREATER if ra > rb else KBO_LESS
+                gt = ra > rb
             except:
-                return KBO_GREATER if a > b else KBO_LESS
+                gt = a > b
+            if gt:
+                return KBO_GREATER if allow_gt else KBO_INCOMPARABLE
+            return KBO_LESS if allow_lt else KBO_INCOMPARABLE
         if ka == KIND_RAT:
-            return KBO_LESS if can_lt else KBO_INCOMPARABLE
+            return KBO_LESS if allow_lt else KBO_INCOMPARABLE
         if kb == KIND_RAT:
-            return KBO_GREATER if can_gt else KBO_INCOMPARABLE
+            return KBO_GREATER if allow_gt else KBO_INCOMPARABLE
 
         ref na = arena.nodes[Int(a)]
         ref nb = arena.nodes[Int(b)]
         var pcmp = sym_precedence(arena, na.sym, nb.sym, Int(na.arity), Int(nb.arity))
         if pcmp > 0:
-            return KBO_GREATER if can_gt else KBO_INCOMPARABLE
+            return KBO_GREATER if allow_gt else KBO_INCOMPARABLE
         if pcmp < 0:
-            return KBO_LESS if can_lt else KBO_INCOMPARABLE
+            return KBO_LESS if allow_lt else KBO_INCOMPARABLE
 
         # Same head & arity: lexicographic comparison on first differing child.
         var sa = Int(na.data)

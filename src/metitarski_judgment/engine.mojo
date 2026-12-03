@@ -11,8 +11,9 @@ Imports ZERO private `_` APIs from `judgment_core`, `termbank`, or `judgment_she
 
 from metitarski.term import TermArena
 from metitarski.clause import Literal
+from metitarski.axioms import AxiomDef
 from metitarski.prover import (
-    ProveResult, prove_staged,
+    Prover, ProverConfig, ProveResult, prove_staged,
     STATUS_PROVED, STATUS_EXHAUSTED, STATUS_LIMIT, STATUS_COUNTEREXAMPLE,
 )
 from metitarski.api import Expr, Formula, Solver, build_goal_clauses
@@ -100,6 +101,7 @@ struct MetiTarskiEngine(Copyable, Movable):
         mut arena: TermArena,
         negated_goal_clauses: List[List[Literal]],
         domain_ctx: DomainContext,
+        extra_axioms: List[AxiomDef] = List[AxiomDef](),
     ) raises -> EngineOutcome:
         """Run full domain-guarded, independently verified MetiTarski proof pipeline."""
         # 1. Scalar domain safety check (Gate MT-G5).
@@ -109,13 +111,45 @@ struct MetiTarskiEngine(Copyable, Movable):
             return EngineOutcome(ENGINE_REFUSED_DOMAIN, dchk^, None, None, msg)
 
         # 2. Pre-flight counterexample check + staged saturation proof search.
-        var res = prove_staged(
-            arena,
-            negated_goal_clauses,
-            self.stage0_given,
-            self.stage1_given,
-            self.rcf_tlimit_ms,
-        )
+        var res: ProveResult
+        if len(extra_axioms) == 0:
+            res = prove_staged(
+                arena,
+                negated_goal_clauses,
+                self.stage0_given,
+                self.stage1_given,
+                self.rcf_tlimit_ms,
+            )
+        else:
+            var p0 = Prover(
+                ProverConfig(
+                    max_given=self.stage0_given,
+                    max_clauses=2000,
+                    rcf_rlimit=80_000,
+                    rcf_tlimit_ms=self.rcf_tlimit_ms,
+                    axiom_tier=0,
+                    max_split_depth=100,
+                    use_splitting=True,
+                    use_preflight_refute=True,
+                )
+            )
+            var r0 = p0.prove(arena, negated_goal_clauses, extra_axioms=extra_axioms)
+            if r0.is_proved() or r0.is_counterexample():
+                res = r0^
+            else:
+                var p1 = Prover(
+                    ProverConfig(
+                        max_given=self.stage1_given,
+                        max_clauses=4500,
+                        rcf_rlimit=150_000,
+                        rcf_tlimit_ms=self.rcf_tlimit_ms * 2,
+                        axiom_tier=1,
+                        max_split_depth=100,
+                        use_splitting=True,
+                        use_preflight_refute=False,
+                    )
+                )
+                res = p1.prove(arena, negated_goal_clauses, extra_axioms=extra_axioms)
         if res.status == STATUS_COUNTEREXAMPLE:
             return EngineOutcome(
                 ENGINE_COUNTEREXAMPLE,
@@ -134,7 +168,13 @@ struct MetiTarskiEngine(Copyable, Movable):
             )
 
         # 3. Independent cone verification & recipe reconstruction (Gates MT-G6 & MT-G8).
-        var rec = reconstruct_recipe(arena, negated_goal_clauses, res.proof, res.proof_root)
+        var rec = reconstruct_recipe(
+            arena,
+            negated_goal_clauses,
+            res.proof,
+            res.proof_root,
+            extra_axioms=extra_axioms,
+        )
         if not rec.verified:
             var fail_msg = rec.failure_reason
             return EngineOutcome(ENGINE_VERIFY_FAILED, dchk^, res^, rec^, fail_msg)
@@ -152,23 +192,26 @@ struct MetiTarskiEngine(Copyable, Movable):
         claim: Formula,
         domain_ctx: DomainContext,
         assume: List[Formula] = List[Formula](),
+        extra_axioms: List[AxiomDef] = List[AxiomDef](),
     ) raises -> EngineOutcome:
         """Run the domain-guarded, independently verified pipeline on a high-level `Formula`."""
         var clauses = build_goal_clauses(claim, assume)
         var ctx = claim.ctx()
-        return self.prove_checked(ctx.arena(), clauses, domain_ctx)
+        return self.prove_checked(ctx.arena(), clauses, domain_ctx, extra_axioms=extra_axioms)
 
     def prove_checked(
         self,
         claim: Formula,
         real_vars: List[Expr],
         assume: List[Formula] = List[Formula](),
+        extra_axioms: List[AxiomDef] = List[AxiomDef](),
     ) raises -> EngineOutcome:
         """Run the domain-guarded, independently verified pipeline certifying `real_vars` as finite reals."""
         var domain_ctx = DomainContext()
         for i in range(len(real_vars)):
+            claim.check_same_context(real_vars[i])
             domain_ctx.declare_real(real_vars[i])
-        return self.prove_checked(claim, domain_ctx, assume)
+        return self.prove_checked(claim, domain_ctx, assume, extra_axioms=extra_axioms)
 
     def prove_checked(
         self,
@@ -176,5 +219,11 @@ struct MetiTarskiEngine(Copyable, Movable):
         claim: Formula,
         real_vars: List[Expr],
     ) raises -> EngineOutcome:
-        """Run the domain-guarded, independently verified pipeline using all active assumptions in `solver`."""
-        return self.prove_checked(claim, real_vars=real_vars, assume=solver.assumptions())
+        """Run the domain-guarded, independently verified pipeline using all active assumptions and axioms in `solver`."""
+        solver.check_same_context(claim)
+        return self.prove_checked(
+            claim,
+            real_vars=real_vars,
+            assume=solver.assumptions(),
+            extra_axioms=solver.axioms(),
+        )

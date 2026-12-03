@@ -121,6 +121,8 @@ struct JudgmentRecipe(Copyable, Movable):
 
 def _lits_key(lits: List[Literal]) -> String:
     var cleaned = sort_and_dedup_lits(lits.copy())
+    if cleaned[1]:
+        return "__TAUT__"
     ref ls = cleaned[0]
     var out = String()
     for i in range(len(ls)):
@@ -130,6 +132,95 @@ def _lits_key(lits: List[Literal]) -> String:
             out += "~"
         out += String(Int(ls[i].atom))
     return out^
+
+
+def _rcf_query_key(clauses: List[List[Literal]]) -> String:
+    """Canonical key for an RCF query so Z3 cache hits preserve `DEP_EXTERNAL` provenance."""
+    var keys = List[String](capacity=len(clauses))
+    for i in range(len(clauses)):
+        keys.append(_lits_key(clauses[i]))
+    for i in range(1, len(keys)):
+        var k = keys[i]
+        var j = i - 1
+        while j >= 0 and k < keys[j]:
+            keys[j + 1] = keys[j]
+            j -= 1
+        keys[j + 1] = k
+    var out = String()
+    for i in range(len(keys)):
+        if i > 0:
+            out += ";;"
+        out += keys[i]
+    return out^
+
+
+def _has_proof_cycle(proof: MTProof, root: ProofId) raises -> Bool:
+    """Iterative 3-color cycle check on `proof` reachable from `root` (defensive against malformed DAGs)."""
+    if Int(root) < 0 or Int(root) >= len(proof.steps):
+        return True
+    var color = Dict[ProofId, UInt8]()  # 1 = visiting (gray), 2 = done (black)
+    var stack: List[Tuple[ProofId, Bool]] = [(root, False)]
+    while len(stack) > 0:
+        var item = stack.pop()
+        var pid = item[0]
+        var finishing = item[1]
+        if Int(pid) < 0 or Int(pid) >= len(proof.steps):
+            return True
+        if finishing:
+            color[pid] = 2
+            continue
+        if pid in color:
+            if color[pid] == 1:
+                return True
+            continue
+        color[pid] = 1
+        stack.append((pid, True))
+        ref parents = proof.steps[Int(pid)].parents
+        for i in range(len(parents) - 1, -1, -1):
+            var pp = parents[i]
+            if Int(pp) < 0 or Int(pp) >= len(proof.steps):
+                return True
+            if pp in color:
+                if color[pp] == 1:
+                    return True
+                continue
+            stack.append((pp, False))
+    return False
+
+
+def _assump_key(parent_pid: ProofId, lit: Literal) -> String:
+    return String(Int(parent_pid), ":", "1" if lit.negated else "0", ":", Int(lit.atom))
+
+
+def _merge_assump_sets(
+    a: List[String],
+    b: List[String],
+) -> List[String]:
+    var out = a.copy()
+    for i in range(len(b)):
+        var found = False
+        for j in range(len(out)):
+            if out[j] == b[i]:
+                found = True
+                break
+        if not found:
+            out.append(b[i])
+    return out^
+
+
+def _remove_assump(a: List[String], target: String) -> List[String]:
+    var out = List[String](capacity=len(a))
+    for i in range(len(a)):
+        if a[i] != target:
+            out.append(a[i])
+    return out^
+
+
+def _contains_assump(a: List[String], target: String) -> Bool:
+    for i in range(len(a)):
+        if a[i] == target:
+            return True
+    return False
 
 
 def _is_native_provable_axiom(name: String) -> Bool:
@@ -232,15 +323,17 @@ def _verify_paramod_step(
         for d in range(2):
             var from_t = dirs[d][0]
             var to_t = dirs[d][1]
-            if arena.is_var(from_t):
-                continue
             for ti in range(len(tgt_lits)):
                 var sub_paths = arena.collect_nonvar_paths(tgt_lits[ti].atom)
                 for si in range(len(sub_paths)):
                     ref path = sub_paths[si][0]
                     var sub = sub_paths[si][1]
-                    if arena.nodes[Int(sub)].sym != arena.nodes[Int(from_t)].sym:
-                        continue
+                    if arena.is_app(from_t):
+                        if not arena.is_app(sub) or arena.nodes[Int(sub)].sym != arena.nodes[Int(from_t)].sym:
+                            continue
+                    elif arena.is_rat(from_t):
+                        if sub != from_t:
+                            continue
                     var subst = Subst()
                     if not arena.unify(from_t, sub, subst):
                         continue
@@ -408,6 +501,9 @@ def reconstruct_recipe(
     Tags every step with exact `EvidenceLevel` and `DependencyClass` metadata (explicitly marking
     any `z3_mojo` obligation as `DEP_EXTERNAL`) and rejects any tampered or invalid proof step.
     """
+    if _has_proof_cycle(proof, proof_root):
+        return _fail_recipe("Proof DAG contains a cycle or out-of-bounds parent")
+
     var cone = proof.extract_cone(proof_root)
     if len(cone) == 0:
         return _fail_recipe("Empty proof cone")
@@ -420,55 +516,86 @@ def reconstruct_recipe(
     # 1. Build allowed goal-assumption key table.
     var goal_keys = Dict[String, Bool]()
     for i in range(len(negated_goal_clauses)):
+        var raw_k = _lits_key(negated_goal_clauses[i])
+        if raw_k != "__TAUT__":
+            goal_keys[raw_k] = True
         var simp = simplify_clause_arith(arena, negated_goal_clauses[i])
         if simp:
-            goal_keys[_lits_key(simp.value())] = True
+            var sk = _lits_key(simp.value())
+            if sk != "__TAUT__":
+                goal_keys[sk] = True
         var simp_g = simplify_clause_arith(arena, negated_goal_clauses[i], ground_only=True)
         if simp_g:
-            goal_keys[_lits_key(simp_g.value())] = True
+            var sgk = _lits_key(simp_g.value())
+            if sgk != "__TAUT__":
+                goal_keys[sgk] = True
 
-    # 2. Build registered audited axiom table (Tier 0 + Tier 1 + any explicit extra axioms).
-    var reg_axioms = auto_include_axioms(arena, negated_goal_clauses, tier=1)
-    for i in range(len(extra_axioms)):
-        reg_axioms.append(extra_axioms[i].copy())
-    var axiom_key_to_name = Dict[String, String]()
-    for i in range(len(reg_axioms)):
-        var cleaned = simplify_clause_eq_rules(arena, reg_axioms[i].lits.copy())
+    # 2. Build registered audited axiom tables: keep built-in axioms separate from user `extra_axioms`
+    #    so user axioms can never spoof native `DEP_THEOREM` provenance via name collisions.
+    var builtin_axioms = auto_include_axioms(arena, negated_goal_clauses, tier=1)
+    var builtin_key_to_name = Dict[String, String]()
+    for i in range(len(builtin_axioms)):
+        var cleaned = simplify_clause_eq_rules(arena, builtin_axioms[i].lits.copy())
         if not cleaned[1]:
-            axiom_key_to_name[_lits_key(cleaned[0])] = reg_axioms[i].name
+            var bk = _lits_key(cleaned[0])
+            if bk != "__TAUT__":
+                builtin_key_to_name[bk] = builtin_axioms[i].name
+    var extra_key_to_name = Dict[String, String]()
+    for i in range(len(extra_axioms)):
+        var cleaned = simplify_clause_eq_rules(arena, extra_axioms[i].lits.copy())
+        if not cleaned[1]:
+            var ek = _lits_key(cleaned[0])
+            if ek != "__TAUT__":
+                extra_key_to_name[ek] = extra_axioms[i].name
 
-    # 3. Walk cone in topological order, independently re-checking every single step!
+    # 3. Walk cone in topological order, independently re-checking every single step and
+    #    tracking undischarged `INF_CASE_SPLIT` assumptions per step!
     var verified_lits = Dict[ProofId, List[Literal]]()
+    var step_assumptions = Dict[ProofId, List[String]]()
     var ops = List[RecipeOp](capacity=len(cone))
     var dep_flags = Dict[UInt8, Bool]()
     var ext_claims = List[ExternalClaimRecord]()
     var checker_rcf = RCFEngine(rlimit=200_000, tlimit_ms=1000)
+    var cached_rcf_external = Dict[String, Bool]()
 
     for ci in range(len(cone)):
         ref st = cone[ci]
         var exp_key = _lits_key(st.conclusion)
+        if exp_key == "__TAUT__":
+            return _fail_recipe(String("Step ", Int(st.id), ": refutation step concludes a tautology"))
 
         # Every parent MUST already have been verified earlier in the topological cone.
+        var cur_assumps = List[String]()
         for pi in range(len(st.parents)):
             if st.parents[pi] not in verified_lits:
                 return _fail_recipe(String("Step ", Int(st.id), ": parent ", Int(st.parents[pi]), " not verified"))
+            cur_assumps = _merge_assump_sets(cur_assumps, step_assumptions[st.parents[pi]])
 
         if st.rule == INF_ASSUME:
+            if len(st.parents) != 0:
+                return _fail_recipe(String("Step ", Int(st.id), ": INF_ASSUME must have 0 parents"))
             if exp_key not in goal_keys:
                 return _fail_recipe(String("Step ", Int(st.id), ": INF_ASSUME does not match any goal assumption"))
             ops.append(RecipeOp(OP_ASSUME, st.id, st.parents.copy(), st.conclusion.copy(), DEP_CORE, st.note))
             dep_flags[DEP_CORE] = True
 
         elif st.rule == INF_AXIOM:
-            if exp_key not in axiom_key_to_name:
-                return _fail_recipe(String("Step ", Int(st.id), ": INF_AXIOM '", st.note, "' is not a registered audited axiom"))
-            var ax_name = axiom_key_to_name[exp_key]
-            if _is_native_provable_axiom(ax_name):
-                ops.append(RecipeOp(OP_THEOREM, st.id, st.parents.copy(), st.conclusion.copy(), DEP_THEOREM, ax_name))
-                dep_flags[DEP_THEOREM] = True
-            else:
+            if len(st.parents) != 0:
+                return _fail_recipe(String("Step ", Int(st.id), ": INF_AXIOM must have 0 parents"))
+            if exp_key in builtin_key_to_name:
+                var ax_name = builtin_key_to_name[exp_key]
+                if _is_native_provable_axiom(ax_name):
+                    ops.append(RecipeOp(OP_THEOREM, st.id, st.parents.copy(), st.conclusion.copy(), DEP_THEOREM, ax_name))
+                    dep_flags[DEP_THEOREM] = True
+                else:
+                    ops.append(RecipeOp(OP_AUDITED_BOUND, st.id, st.parents.copy(), st.conclusion.copy(), DEP_IMPORTED_STATEMENT, ax_name))
+                    dep_flags[DEP_IMPORTED_STATEMENT] = True
+            elif exp_key in extra_key_to_name:
+                var ax_name = extra_key_to_name[exp_key]
                 ops.append(RecipeOp(OP_AUDITED_BOUND, st.id, st.parents.copy(), st.conclusion.copy(), DEP_IMPORTED_STATEMENT, ax_name))
                 dep_flags[DEP_IMPORTED_STATEMENT] = True
+            else:
+                return _fail_recipe(String("Step ", Int(st.id), ": INF_AXIOM '", st.note, "' is not a registered audited axiom"))
 
         elif st.rule == INF_RESOLVE:
             if len(st.parents) != 2:
@@ -551,14 +678,17 @@ def reconstruct_recipe(
                 if len(st.parents) != 1:
                     return _fail_recipe(String("Step ", Int(st.id), ": split_left requires 1 parent"))
                 var p0 = verified_lits[st.parents[0]].copy()
-                var matched = False
+                var matched_idx = -1
                 for li in range(len(p0)):
                     var unit: List[Literal] = [p0[li]]
                     if _matches_expected_arith(arena, unit, exp_key):
-                        matched = True
+                        matched_idx = li
                         break
-                if not matched:
+                if matched_idx < 0:
                     return _fail_recipe(String("Step ", Int(st.id), ": split_left literal not in parent"))
+                # Record undischarged hypothesis `(parent_pid, p0[matched_idx])` on this branch!
+                var ak: List[String] = [_assump_key(st.parents[0], p0[matched_idx])]
+                cur_assumps = _merge_assump_sets(step_assumptions[st.parents[0]], ak)
             elif st.note == "split_learn" or st.note == "split_right":
                 if len(st.parents) != 2:
                     return _fail_recipe(String("Step ", Int(st.id), ": ", st.note, " requires 2 parents"))
@@ -566,13 +696,17 @@ def reconstruct_recipe(
                 var p_empty = verified_lits[st.parents[1]].copy()
                 if len(p_empty) != 0:
                     return _fail_recipe(String("Step ", Int(st.id), ": ", st.note, " second parent must be empty clause []"))
-                var matched = False
+                ref empty_assumps = step_assumptions[st.parents[1]]
+                var matched_idx = -1
                 if st.note == "split_learn":
                     for li in range(len(p0)):
                         var neg_u: List[Literal] = [p0[li].negate()]
                         if _matches_expected_arith(arena, neg_u, exp_key):
-                            matched = True
-                            break
+                            var cand_ak = _assump_key(st.parents[0], p0[li])
+                            if matched_idx < 0 or _contains_assump(empty_assumps, cand_ak):
+                                matched_idx = li
+                                if _contains_assump(empty_assumps, cand_ak):
+                                    break
                 else:
                     for li in range(len(p0)):
                         var rest = List[Literal](capacity=len(p0) - 1)
@@ -580,10 +714,16 @@ def reconstruct_recipe(
                             if k != li:
                                 rest.append(p0[k])
                         if _matches_expected_arith(arena, rest, exp_key):
-                            matched = True
-                            break
-                if not matched:
+                            var cand_ak = _assump_key(st.parents[0], p0[li])
+                            if matched_idx < 0 or _contains_assump(empty_assumps, cand_ak):
+                                matched_idx = li
+                                if _contains_assump(empty_assumps, cand_ak):
+                                    break
+                if matched_idx < 0:
                     return _fail_recipe(String("Step ", Int(st.id), ": ", st.note, " does not match parent split discharge"))
+                # Discharge ONLY `(parents[0], p0[matched_idx])` from `parents[1]`'s assumptions!
+                var discharged = _remove_assump(empty_assumps, _assump_key(st.parents[0], p0[matched_idx]))
+                cur_assumps = _merge_assump_sets(step_assumptions[st.parents[0]], discharged)
             elif st.note == "right_collapse":
                 if len(st.parents) != 2:
                     return _fail_recipe(String("Step ", Int(st.id), ": right_collapse requires 2 parents"))
@@ -593,6 +733,9 @@ def reconstruct_recipe(
                 var p1 = verified_lits[st.parents[1]].copy()
                 if len(p0) != 0 or len(p1) != 0:
                     return _fail_recipe(String("Step ", Int(st.id), ": right_collapse parents must both be empty clauses []"))
+                # `parents[1]` already proved `[]` after discharging the split via `split_right`/`split_learn`;
+                # inherit `parents[1]`'s exact undischarged assumptions without allowing any discharge here.
+                cur_assumps = step_assumptions[st.parents[1]].copy()
             else:
                 return _fail_recipe(String("Step ", Int(st.id), ": unknown INF_CASE_SPLIT note '", st.note, "'"))
             ops.append(RecipeOp(OP_CASE_SPLIT, st.id, st.parents.copy(), st.conclusion.copy(), DEP_CORE, st.note))
@@ -624,10 +767,14 @@ def reconstruct_recipe(
                         return _fail_recipe(String("Step ", Int(st.id), ": alg_lit_del fabricated literal not in parent"))
                 var alg_ctx = List[List[Literal]]()
                 for pi in range(len(st.parents) - 1):
-                    alg_ctx.append(verified_lits[st.parents[pi]].copy())
+                    var apl = verified_lits[st.parents[pi]].copy()
+                    for ali in range(len(apl)):
+                        if not apl[ali].is_algebraic(arena, ground_only=False):
+                            return _fail_recipe(String("Step ", Int(st.id), ": alg_lit_del premise is not algebraic"))
+                    alg_ctx.append(apl^)
 
                 # Verify every deleted literal `L in base_lits \ st.conclusion` is UNSAT given `alg_ctx` & `~surviving_alg`.
-                var smt_before = checker_rcf.stats.smt_calls
+                var used_ext = False
                 for li in range(len(base_lits)):
                     var bl = base_lits[li]
                     if _lit_in_list(bl, st.conclusion):
@@ -641,9 +788,16 @@ def reconstruct_recipe(
                         if st.conclusion[si].is_algebraic(arena, ground_only=False):
                             var neg_u: List[Literal] = [st.conclusion[si].negate()]
                             q.append(neg_u^)
+                    var qkey = _rcf_query_key(q)
+                    var smt_before = checker_rcf.stats.smt_calls
                     if checker_rcf.check_sat_with_vars(arena, q) != RCF_UNSAT:
                         return _fail_recipe(String("Step ", Int(st.id), ": alg_lit_del deleted literal is NOT RCF-unsat"))
-                if checker_rcf.stats.smt_calls > smt_before:
+                    if checker_rcf.stats.smt_calls > smt_before:
+                        cached_rcf_external[qkey] = True
+                        used_ext = True
+                    elif qkey in cached_rcf_external and cached_rcf_external[qkey]:
+                        used_ext = True
+                if used_ext:
                     ops.append(RecipeOp(OP_RCF_EXTERNAL_CLAIM, st.id, st.parents.copy(), st.conclusion.copy(), DEP_EXTERNAL, st.note))
                     dep_flags[DEP_EXTERNAL] = True
                     ext_claims.append(ExternalClaimRecord("z3_mojo:QF_NRA", st.id, "alg_lit_del"))
@@ -652,15 +806,28 @@ def reconstruct_recipe(
                     dep_flags[DEP_THEOREM] = True
 
             elif st.note == "rcf_contradiction":
-                if len(st.conclusion) != 0:
-                    return _fail_recipe(String("Step ", Int(st.id), ": rcf_contradiction must conclude []"))
+                if len(st.conclusion) != 0 or len(st.parents) < 1:
+                    return _fail_recipe(String("Step ", Int(st.id), ": rcf_contradiction requires >= 1 parent and [] conclusion"))
                 var q = List[List[Literal]](capacity=len(st.parents))
                 for pi in range(len(st.parents)):
-                    q.append(verified_lits[st.parents[pi]].copy())
+                    var pl = verified_lits[st.parents[pi]].copy()
+                    if len(pl) == 0:
+                        return _fail_recipe(String("Step ", Int(st.id), ": rcf_contradiction received empty premise"))
+                    for li in range(len(pl)):
+                        if not pl[li].is_algebraic(arena, ground_only=True):
+                            return _fail_recipe(String("Step ", Int(st.id), ": rcf_contradiction premise contains non-ground or non-algebraic literal"))
+                    q.append(pl^)
+                var qkey = _rcf_query_key(q)
                 var smt_before = checker_rcf.stats.smt_calls
                 if checker_rcf.check_sat(arena, q) != RCF_UNSAT:
                     return _fail_recipe(String("Step ", Int(st.id), ": rcf_contradiction premises are NOT RCF-unsat"))
+                var used_ext = False
                 if checker_rcf.stats.smt_calls > smt_before:
+                    cached_rcf_external[qkey] = True
+                    used_ext = True
+                elif qkey in cached_rcf_external and cached_rcf_external[qkey]:
+                    used_ext = True
+                if used_ext:
                     ops.append(RecipeOp(OP_RCF_EXTERNAL_CLAIM, st.id, st.parents.copy(), st.conclusion.copy(), DEP_EXTERNAL, st.note))
                     dep_flags[DEP_EXTERNAL] = True
                     ext_claims.append(ExternalClaimRecord("z3_mojo:QF_NRA", st.id, "rcf_contradiction"))
@@ -674,11 +841,14 @@ def reconstruct_recipe(
                 var univ_ctx = List[List[Literal]]()
                 for pi in range(len(st.parents)):
                     var pl = verified_lits[st.parents[pi]].copy()
+                    if len(pl) == 0:
+                        return _fail_recipe(String("Step ", Int(st.id), ": rcf_univ_contradiction received empty premise"))
                     var all_gnd = True
                     for li in range(len(pl)):
+                        if not pl[li].is_algebraic(arena, ground_only=False):
+                            return _fail_recipe(String("Step ", Int(st.id), ": rcf_univ_contradiction premise contains non-algebraic literal"))
                         if not arena.is_ground(pl[li].atom):
                             all_gnd = False
-                            break
                     if all_gnd:
                         alg_ctx.append(pl^)
                     else:
@@ -699,6 +869,11 @@ def reconstruct_recipe(
             return _fail_recipe(String("Step ", Int(st.id), ": unsupported inference rule ", Int(st.rule)))
 
         verified_lits[st.id] = st.conclusion.copy()
+        step_assumptions[st.id] = cur_assumps^
+
+    # Proof root MUST have zero undischarged case-split assumptions!
+    if proof_root not in step_assumptions or len(step_assumptions[proof_root]) != 0:
+        return _fail_recipe("Proof root has undischarged case-split assumptions")
 
     # Collect sorted distinct `DependencyClass` codes.
     var cls_order: List[UInt8] = [DEP_CORE, DEP_PROFILE_AXIOM, DEP_THEOREM, DEP_IMPORTED_STATEMENT, DEP_EXTERNAL]

@@ -590,7 +590,15 @@ def _looks_like_term_start(toks: List[_Token], pos: Int) -> Bool:
                 or k == TOK_AMP or k == TOK_PIPE or k == TOK_IMPLIES or k == TOK_IFF
                 or k == TOK_XOR or k == TOK_NAND or k == TOK_NOR
                 or k == TOK_TILDE or k == TOK_BANG or k == TOK_QUEST
-                or (k == TOK_IDENT and (toks[i].text == "$true" or toks[i].text == "$false"))
+                or (
+                    k == TOK_IDENT
+                    and (
+                        toks[i].text == "$true"
+                        or toks[i].text == "$false"
+                        or toks[i].text == "lgen"
+                        or toks[i].text == "interval"
+                    )
+                )
             ):
                 return False
         i += 1
@@ -850,20 +858,48 @@ def _expand_lgen_clause(mut arena: TermArena, name: String, lits: List[Literal],
         return
 
     # Emit BOTH `R = 0` (`<=`) and `R = 1` (`<`, encoded as `~(b <= a)`)!
+    # Preserve any constant-0 / constant-1 `lgen` literals in the same clause rather than overwriting them.
     var c_le = List[Literal](capacity=len(fixed_lits))
     var c_lt = List[Literal](capacity=len(fixed_lits))
     for i in range(len(fixed_lits)):
         var lit = fixed_lits[i]
         if arena.is_app(lit.atom) and arena.nodes[Int(lit.atom)].sym == SYM_LGEN and arena.nodes[Int(lit.atom)].arity == 3:
+            var r_arg = arena.arg(lit.atom, 0)
             var a = arena.arg(lit.atom, 1)
             var b = arena.arg(lit.atom, 2)
-            c_le.append(Literal(lit.negated, arena.mk_binary(SYM_LE, a, b)))
-            c_lt.append(Literal(not lit.negated, arena.mk_binary(SYM_LE, b, a)))
+            if arena.is_rat(r_arg):
+                var rv = arena.rat_value(r_arg)
+                var fixed_l = Literal(lit.negated, arena.mk_binary(SYM_LE, a, b)) if rv.sign() == 0 else Literal(not lit.negated, arena.mk_binary(SYM_LE, b, a))
+                c_le.append(fixed_l)
+                c_lt.append(fixed_l)
+            else:
+                c_le.append(Literal(lit.negated, arena.mk_binary(SYM_LE, a, b)))
+                c_lt.append(Literal(not lit.negated, arena.mk_binary(SYM_LE, b, a)))
         else:
             c_le.append(lit)
             c_lt.append(lit)
     out.append(AxiomDef(String(name, "_le"), c_le^))
     out.append(AxiomDef(String(name, "_lt"), c_lt^))
+
+
+def _expand_const_lgen_clause(mut arena: TermArena, lits: List[Literal]) -> List[Literal]:
+    """Expand any constant-0 / constant-1 `lgen(0/1, A, B)` literals in a goal/hypothesis clause."""
+    var out = List[Literal](capacity=len(lits))
+    for i in range(len(lits)):
+        var lit = lits[i]
+        if arena.is_app(lit.atom) and arena.nodes[Int(lit.atom)].sym == SYM_LGEN and arena.nodes[Int(lit.atom)].arity == 3:
+            var r_arg = arena.arg(lit.atom, 0)
+            if arena.is_rat(r_arg):
+                var rv = arena.rat_value(r_arg)
+                var a = arena.arg(lit.atom, 1)
+                var b = arena.arg(lit.atom, 2)
+                if rv.sign() == 0:
+                    out.append(Literal(lit.negated, arena.mk_binary(SYM_LE, a, b)))
+                else:
+                    out.append(Literal(not lit.negated, arena.mk_binary(SYM_LE, b, a)))
+                continue
+        out.append(lit)
+    return out^
 
 
 def _dirname(path: String) -> String:
@@ -1138,23 +1174,30 @@ def _parse_tptp_stream(
                     if len(sg_roots) > 1:
                         for si in range(len(sg_roots)):
                             var sg_cnf = skolemize_and_cnf(arena, nodes, sg_roots[si], True)
+                            if expand_lgen:
+                                for ci in range(len(sg_cnf)):
+                                    sg_cnf[ci] = _expand_const_lgen_clause(arena, sg_cnf[ci])
                             subgoal_clauses.append(sg_cnf^)
                 var cnf = skolemize_and_cnf(arena, nodes, root, is_conj)
                 for i in range(len(cnf)):
-                    goal_clauses.append(cnf[i].copy())
+                    if expand_lgen:
+                        goal_clauses.append(_expand_const_lgen_clause(arena, cnf[i]))
+                    else:
+                        goal_clauses.append(cnf[i].copy())
             else:
                 has_explicit_axioms = True
                 var cnf = skolemize_and_cnf(arena, nodes, root, False)
                 for i in range(len(cnf)):
-                    var is_ground_hyp = load_includes and (not is_included_file)
+                    var is_ground_hyp = not is_included_file
                     if is_ground_hyp:
                         for li in range(len(cnf[i])):
                             if not arena.is_ground(cnf[i][li].atom):
                                 is_ground_hyp = False
                                 break
                     if is_ground_hyp:
-                        goal_clauses.append(cnf[i].copy())
-                        ground_hyps.append(cnf[i].copy())
+                        var cl_g = _expand_const_lgen_clause(arena, cnf[i]) if expand_lgen else cnf[i].copy()
+                        goal_clauses.append(cl_g.copy())
+                        ground_hyps.append(cl_g^)
                     elif expand_lgen:
                         _expand_lgen_clause(arena, name, cnf[i], axioms)
                     else:

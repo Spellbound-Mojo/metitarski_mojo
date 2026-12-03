@@ -11,22 +11,25 @@ Covers:
 from std.testing import assert_true, assert_false, assert_equal
 from apn_mojo import Rational
 from metitarski import (
-    TermArena, Literal, Clause, MTProof, NO_PROOF,
-    SYM_ADD, SYM_MUL, SYM_DIV, SYM_NEG, SYM_POW, SYM_LE, SYM_EQ,
+    TermArena, Literal, Clause, ProofId, MTProof, NO_PROOF,
+    INF_ASSUME, INF_AXIOM, INF_CASE_SPLIT, INF_DECISION,
+    SYM_ADD, SYM_SUB, SYM_MUL, SYM_DIV, SYM_NEG, SYM_POW, SYM_LE, SYM_EQ,
     SYM_EXP, SYM_LN, SYM_SIN, SYM_COS, SYM_ARCCOS, SYM_ARCSIN,
-    SYM_SQRT, SYM_MIN, SYM_MAX, SYM_ABS,
+    SYM_SQRT, SYM_CBRT, SYM_MIN, SYM_MAX, SYM_ABS,
     KBO_LESS, KBO_EQUAL, KBO_GREATER, KBO_INCOMPARABLE,
     kbo_compare, select_maximal_literals,
     simplify_literal_arith, simplify_clause_arith,
     product_split_clause, equals_split_clause, square_split_clause,
     parse_tptp_conjecture,
-    Context, Real, sqrt, exp, prove,
+    Context, Real, ExistsReal, AxiomVar, Function, LowerBoundAxiom,
+    Solver, ProverConfig, build_goal_clauses,
+    sqrt, cbrt, nthrt, arcsin, arccos, exp, pi, prove,
 )
 from metitarski.clause import simplify_clause_eq_rules, expand_abbrevs_one_step
 from metitarski.kbo import sym_weight, sym_subterm_coeff, sym_precedence
 from metitarski.arith import lower_rfrac, spoly_to_term, _is_elem_prod, is_arith_tautology, LIT_KEEP, LIT_TRUE, LIT_FALSE
 from metitarski.formula import (
-    FNode, FM_LIT, FM_AND, FM_OR, FM_IFF, FM_FORALL,
+    FNode, FM_LIT, FM_NOT, FM_AND, FM_OR, FM_IFF, FM_FORALL,
     skolemize_and_cnf, split_goal_formula,
 )
 from metitarski.waiting import WaitingQueue, clause_priority_weight, DEFAULT_MAX_WEIGHT
@@ -34,6 +37,12 @@ from metitarski.tptp import (
     format_tstp_proof, parse_smt2_conjecture, format_smt2_clauses,
     parse_tptp_file, parse_smt2_file, _check_missing_includes,
 )
+from metitarski_judgment import (
+    DomainContext, MetiTarskiEngine, classify_scalar_domain, reconstruct_recipe,
+    DOMAIN_MISSING_REAL_GUARD,
+    DEP_THEOREM, DEP_IMPORTED_STATEMENT,
+)
+from metitarski_judgment.domain_check import DOMAIN_OUT_OF_DOMAIN
 
 
 def test_item2_kbo_and_atom_to_terms() raises:
@@ -583,6 +592,256 @@ def test_round5_linear_order_taut_and_smt2_includes() raises:
     print("  [PASS] Round-5 #1 & #4: isLinearTaut, isOrderTaut neg/div, SMT-LIB2 quoted symbols & includes")
 
 
+def test_round8_track_local_soundness() raises:
+    # 1. `formula.mojo`: `split_goal_formula` on negated `<=>` produces TWO DISTINCT subgoals
+    #    (`A => ~B` and `~A => B`), NOT two copies of `~(A & B)`!
+    var a1 = TermArena()
+    var sx1 = a1.fresh_skolem("x")
+    var sy1 = a1.fresh_skolem("y")
+    var l_a1 = Literal(False, a1.mk_binary(SYM_LE, sx1, a1.mk_int(0)))
+    var l_b1 = Literal(False, a1.mk_binary(SYM_LE, sy1, a1.mk_int(0)))
+    var dummy = Literal(False, 0)
+    var fn1 = List[FNode]()
+    fn1.append(FNode(FM_LIT, -1, -1, l_a1))
+    fn1.append(FNode(FM_LIT, -1, -1, l_b1))
+    fn1.append(FNode(FM_IFF, 0, 1, dummy))
+    fn1.append(FNode(FM_NOT, 2, -1, dummy))
+    var neg_iff_sgs = split_goal_formula(fn1, 3)
+    assert_equal(len(neg_iff_sgs), 2)
+    var cnf_sg0 = skolemize_and_cnf(a1, fn1, neg_iff_sgs[0], True)
+    var cnf_sg1 = skolemize_and_cnf(a1, fn1, neg_iff_sgs[1], True)
+    # Negated `(A => ~B)` is `A & B`; negated `(~A => B)` is `~A & ~B`.
+    assert_equal(len(cnf_sg0), 2)
+    assert_equal(len(cnf_sg1), 2)
+    assert_false(cnf_sg0[0][0].negated == cnf_sg1[0][0].negated and cnf_sg0[1][0].negated == cnf_sg1[1][0].negated)
+
+    # 2. `formula.mojo`: `skolemize_and_cnf` skips pre-existing `def_cnf_0` symbol!
+    var a2 = TermArena()
+    var user_def0 = a2.intern_sym("def_cnf_0")
+    var fn2 = List[FNode]()
+    var disj2 = -1
+    for i in range(6):
+        var u1 = a2.fresh_skolem(String("u", i))
+        var u2 = a2.fresh_skolem(String("v", i))
+        fn2.append(FNode(FM_LIT, -1, -1, Literal(False, a2.mk_binary(SYM_LE, u1, a2.mk_int(0)))))
+        var id1 = len(fn2) - 1
+        fn2.append(FNode(FM_LIT, -1, -1, Literal(False, a2.mk_binary(SYM_LE, u2, a2.mk_int(0)))))
+        var id2 = len(fn2) - 1
+        fn2.append(FNode(FM_AND, id1, id2, dummy))
+        var cid = len(fn2) - 1
+        if disj2 < 0:
+            disj2 = cid
+        else:
+            fn2.append(FNode(FM_OR, disj2, cid, dummy))
+            disj2 = len(fn2) - 1
+    var cnf2 = skolemize_and_cnf(a2, fn2, disj2, False, max_clauses=512, tseitin_threshold=8)
+    for ci in range(len(cnf2)):
+        for li in range(len(cnf2[ci])):
+            var atom = cnf2[ci][li].atom
+            if a2.is_app(atom):
+                assert_false(a2.nodes[Int(atom)].sym == user_def0)
+
+    # 3. `tptp.mojo`: mixed constant+var `lgen`, parenthesized `(lgen(...))`, and inline ground axioms!
+    var a3 = TermArena()
+    var p_mix = parse_tptp_conjecture(
+        a3,
+        "cnf(mix, axiom, lgen(0, 1, 2) | lgen(R, X, Y)).\n"
+        "fof(g_hyp, axiom, 0 <= 1).\n"
+        "fof(p_lgen, conjecture, ! [X] : ((lgen(0, 0, X)) => 0 <= X)).\n",
+    )
+    # Inline ground axiom `0 <= 1` MUST be preserved (not dropped), and `p_lgen` parses cleanly!
+    assert_true(len(p_mix[1]) >= 3)
+    with open("/tmp/mt_r8_mix_lgen.tptp", "w") as fm:
+        fm.write("cnf(mix, axiom, lgen(0, 1, 2) | lgen(R, X, Y)).\nfof(c, conjecture, 0 <= 1).\n")
+    var a3f = TermArena()
+    var prob_mix = parse_tptp_file(a3f, "/tmp/mt_r8_mix_lgen.tptp", tptp_root="/tmp")
+    assert_equal(len(prob_mix.axioms), 2)
+    # In BOTH R=0 and R=1 expansions, constant `lgen(0, 1, 2)` MUST remain `1 <= 2` (NOT `~(2 <= 1)`)!
+    var one_le_two = Literal(False, a3f.mk_binary(SYM_LE, a3f.mk_int(1), a3f.mk_int(2)))
+    for ai in range(len(prob_mix.axioms)):
+        var has_1le2 = False
+        for li in range(len(prob_mix.axioms[ai].lits)):
+            if prob_mix.axioms[ai].lits[li] == one_le_two:
+                has_1le2 = True
+        assert_true(has_1le2)
+
+    # 4. `kbo.mojo`: cumulative variable-count check across lexicographic descent!
+    #    `f(c_hi, V)` vs `f(c_lo, W)` with `c_hi > c_lo` (same weight): MUST be KBO_INCOMPARABLE!
+    var a4 = TermArena()
+    var fsym = a4.intern_sym("f_pair")
+    var c_lo = a4.fresh_skolem("aaa")
+    var c_hi = a4.fresh_skolem("zzz")
+    var vV = a4.mk_var_named("V")
+    var vW = a4.mk_var_named("W")
+    var t_hi = a4.mk_binary(fsym, c_hi, vV)
+    var t_lo = a4.mk_binary(fsym, c_lo, vW)
+    assert_equal(kbo_compare(a4, t_hi, t_lo), KBO_INCOMPARABLE)
+    assert_equal(kbo_compare(a4, t_lo, t_hi), KBO_INCOMPARABLE)
+
+    # 5. `poly.mojo`: zero denominator via `_reduce_root_powers` and `0^0` / `(x - x)^0`!
+    var a5 = TermArena()
+    var sx5 = a5.fresh_skolem("x")
+    var sqrt2 = a5.mk_unary(SYM_SQRT, a5.mk_int(2))
+    var sqrt2_sq = a5.mk_binary(SYM_POW, sqrt2, a5.mk_int(2))
+    var zero_den = a5.mk_binary(SYM_SUB, sqrt2_sq, a5.mk_int(2))
+    var bad_div = a5.mk_binary(SYM_DIV, a5.mk_int(1), zero_den)
+    assert_false(Bool(lower_rfrac(a5, bad_div)))
+    var zero_pow_zero = a5.mk_binary(SYM_POW, a5.mk_int(0), a5.mk_int(0))
+    assert_false(Bool(lower_rfrac(a5, zero_pow_zero)))
+    var x_minus_x_pow0 = a5.mk_binary(SYM_POW, a5.mk_binary(SYM_SUB, sx5, sx5), a5.mk_int(0))
+    assert_false(Bool(lower_rfrac(a5, x_minus_x_pow0)))
+
+    # 6. `arith.mojo`: `arcsin(2)` guards, positive `0 <= sqrt(-1)`, `already_single_quo` cancelled
+    #    factor, and secondary guard worklist (`1 / ln(-1) = 0`)!
+    var a6 = TermArena()
+    var sx6 = a6.fresh_skolem("x")
+    var sy6 = a6.fresh_skolem("y")
+    var sz6 = a6.fresh_skolem("z")
+    # `arcsin(2) <= 0` must emit `[-1, 1]` guards -> tautology (None), NOT false!
+    var asin2_le0 = Literal(False, a6.mk_binary(SYM_LE, a6.mk_unary(SYM_ARCSIN, a6.mk_int(2)), a6.mk_int(0)))
+    assert_false(Bool(simplify_clause_arith(a6, [asin2_le0])))
+    # Positive `0 <= sqrt(-1)` MUST NOT simplify to `LIT_TRUE`!
+    var sqrt_neg1_pos = Literal(False, a6.mk_binary(SYM_LE, a6.mk_int(0), a6.mk_unary(SYM_SQRT, a6.mk_int(-1))))
+    assert_false(simplify_literal_arith(a6, sqrt_neg1_pos)[0] == LIT_TRUE)
+    # Single-quotient `(x * y) / (x * z) <= 0` cancels `x` -> MUST still emit `x = 0` guard!
+    var xy_div_xz = a6.mk_binary(SYM_DIV, a6.mk_binary(SYM_MUL, sx6, sy6), a6.mk_binary(SYM_MUL, sx6, sz6))
+    var q_simp = simplify_clause_arith(a6, [Literal(False, a6.mk_binary(SYM_LE, xy_div_xz, a6.mk_int(0)))])
+    assert_true(Bool(q_simp))
+    assert_true(len(q_simp.value()) >= 2)
+    # Secondary guard worklist: `1 / ln(-1) = 0` -> guard `ln(-1) = 0` -> secondary guard `-1 <= 0` (TRUE) -> None!
+    var inv_ln_neg1 = a6.mk_binary(SYM_DIV, a6.mk_int(1), a6.mk_unary(SYM_LN, a6.mk_int(-1)))
+    var inv_ln_eq0 = Literal(False, a6.mk_binary(SYM_EQ, inv_ln_neg1, a6.mk_int(0)))
+    assert_false(Bool(simplify_clause_arith(a6, [inv_ln_eq0])))
+
+    # 7. `axioms.mojo`: `arccos` domain guard, negative-domain `cbrt`, and `nthrt`!
+    var ctx7 = Context()
+    var x7 = Real("x", ctx7)
+    # Out-of-domain `arccos(2) <= pi/2 - arcsin(2)` MUST NOT prove!
+    assert_false(prove(arccos(ctx7.val(2)) <= pi(ctx7) / 2 - arcsin(ctx7.val(2))).is_proved())
+    # Negative-domain `cbrt` bounds work!
+    assert_true(prove(cbrt(x7) >= x7 / 3 - ctx7.rat(2, 3), assume=[x7 <= 0]).is_proved())
+    # `nthrt(2, x) >= 0` for `x >= 0` proves!
+    assert_true(prove(nthrt(2, x7) >= 0, assume=[x7 >= 0]).is_proved())
+
+    # 8. `api.mojo`: `ExistsReal` inside `assume=[...]` raises; `LowerBoundAxiom` avoids `__MT_BOUND_Y` capture!
+    var ctx8 = Context()
+    var ex_y = ExistsReal("y", ctx8)
+    var x8 = Real("x", ctx8)
+    var ex_raised = False
+    try:
+        _ = build_goal_clauses(x8 >= 0, assume=[ex_y >= 0])
+    except:
+        ex_raised = True
+    assert_true(ex_raised)
+    var u_cap = AxiomVar("__MT_BOUND_Y", ctx8)
+    var f_cap = Function("f_cap", ctx8)
+    var lb_cap = LowerBoundAxiom("f_cap_lb", f_cap(u_cap), u_cap + 1)
+    assert_equal(len(lb_cap), 2)
+    # The fresh bound variable MUST differ from `u_cap` (`f_cap(u_cap)` argument != fresh `y` in `y <= u_cap + 1`)!
+    var saw_two_distinct_vars = False
+    var cap_lits = lb_cap[0].lits.copy()
+    for li in range(len(cap_lits)):
+        var s = ctx8.arena().format_term(cap_lits[li].atom)
+        if "AX___MT_BOUND_Y" in s and "V" in s:
+            saw_two_distinct_vars = True
+    assert_true(saw_two_distinct_vars)
+
+    # 9. `domain_check.mojo` & `engine.mojo`: cross-context checks, `SYM_EQ`, user funcs, OOD constants, Solver axioms!
+    var ctx9a = Context()
+    var ctx9b = Context()
+    var x9a = Real("x", ctx9a)
+    var x9b = Real("x", ctx9b)
+    var eng = MetiTarskiEngine()
+    var cross_var_raised = False
+    try:
+        _ = eng.prove_checked(x9a**2 >= 0, real_vars=[x9b])
+    except:
+        cross_var_raised = True
+    assert_true(cross_var_raised)
+    var s9b = Solver(ctx9b)
+    var cross_solver_raised = False
+    try:
+        _ = eng.prove_checked(s9b, x9a**2 >= 0, real_vars=[x9a])
+    except:
+        cross_solver_raised = True
+    assert_true(cross_solver_raised)
+    # `SYM_EQ` without `real(x)` (`x^2 + 1 != 0`) MUST be refused!
+    var a9_eq = TermArena()
+    var x9_eq = a9_eq.fresh_skolem("x")
+    var eq_cl: List[List[Literal]] = [[Literal(False, a9_eq.mk_binary(SYM_EQ, a9_eq.mk_binary(SYM_ADD, a9_eq.mk_binary(SYM_POW, x9_eq, a9_eq.mk_int(2)), a9_eq.mk_int(1)), a9_eq.mk_int(0)))]]
+    assert_equal(classify_scalar_domain(a9_eq, eq_cl, DomainContext()).status, DOMAIN_MISSING_REAL_GUARD)
+    # Uncertified user function `f(x) <= 1` MUST be refused even when `x` is certified real!
+    var f9 = Function("my_u_fn", ctx9a)
+    var dc9 = DomainContext()
+    dc9.declare_real(x9a)
+    var f9_cl = build_goal_clauses(f9(x9a) <= 1)
+    assert_equal(classify_scalar_domain(ctx9a.arena(), f9_cl, dc9).status, DOMAIN_MISSING_REAL_GUARD)
+    # Constant out-of-domain `sqrt(-1) >= 0` MUST be refused!
+    var ood_cl = build_goal_clauses(sqrt(ctx9a.val(-1)) >= 0)
+    assert_equal(classify_scalar_domain(ctx9a.arena(), ood_cl, dc9).status, DOMAIN_OUT_OF_DOMAIN)
+    # `engine.prove_checked(solver, ...)` forwards `solver.axioms()` and tags them `DEP_IMPORTED_STATEMENT`!
+    var ctx9c = Context()
+    var x9c = Real("x", ctx9c)
+    var u9c = AxiomVar("u", ctx9c)
+    var g9c = Function("g_custom", ctx9c)
+    var s9c = Solver(ctx9c)
+    s9c.add_lower_bound("sqrt_spoof_name", g9c(u9c), u9c**2 + 1)
+    var dc9c = DomainContext()
+    dc9c.declare_real(x9c)
+    dc9c.declare_real_sym(ctx9c.arena().intern_sym("g_custom"))
+    var out_ax = eng.prove_checked(g9c(x9c) >= 1, dc9c, extra_axioms=s9c.axioms())
+    assert_true(out_ax.is_checked())
+    var rec_ax = out_ax.recipe.value().copy()
+    assert_true(rec_ax.has_dependency_class(DEP_IMPORTED_STATEMENT))
+    # Verify the custom axiom named `"sqrt_spoof_name"` was NOT misclassified as native `DEP_THEOREM`!
+    for oi in range(len(rec_ax.ops)):
+        if rec_ax.ops[oi].note == "sqrt_spoof_name_le" or rec_ax.ops[oi].note == "sqrt_spoof_name_lt":
+            assert_equal(rec_ax.ops[oi].dep_class, DEP_IMPORTED_STATEMENT)
+
+    # 10. `reconstruct.mojo`: `split_left` forgery, `right_collapse` forgery, `_lits_key` tautology
+    #     forgery, `rcf_contradiction` non-algebraic forgery, `rcf_univ_contradiction` predicate forgery,
+    #     and cyclic proof DAG!
+    var ar = TermArena()
+    var xr = ar.fresh_skolem("x")
+    var l_pos = Literal(False, ar.mk_binary(SYM_LE, ar.mk_int(1), ar.mk_int(0)))  # false literal (1 <= 0)
+    var l_sat = Literal(False, ar.mk_binary(SYM_LE, ar.mk_int(0), xr))            # satisfiable (0 <= x)
+    var disj_goal: List[List[Literal]] = [[l_pos, l_sat]]
+    # (a) Forged `split_left` picking false branch `1 <= 0` -> `[]` without closing `0 <= x`!
+    var pf_sl = MTProof()
+    var s_g = pf_sl.record(INF_ASSUME, [l_pos, l_sat], List[ProofId](), "goal_0")
+    var s_left = pf_sl.record(INF_CASE_SPLIT, List[Literal](), [s_g], "split_left")
+    assert_false(reconstruct_recipe(ar, disj_goal, pf_sl, s_left).verified)
+    # (b) Forged `right_collapse(s_left, s_left)`!
+    var s_rc = pf_sl.record(INF_CASE_SPLIT, List[Literal](), [s_left, s_left], "right_collapse")
+    assert_false(reconstruct_recipe(ar, disj_goal, pf_sl, s_rc).verified)
+    # (c) Forged tautology `[l_sat, ~l_sat, l_pos]` claiming to match `INF_ASSUME`!
+    var pf_taut = MTProof()
+    var s_taut = pf_taut.record(INF_ASSUME, [l_sat, l_sat.negate(), l_pos], List[ProofId](), "taut")
+    var s_taut_root = pf_taut.record(INF_DECISION, List[Literal](), [s_taut], "rcf_contradiction")
+    assert_false(reconstruct_recipe(ar, [[l_sat]], pf_taut, s_taut_root).verified)
+    # (d) Forged `rcf_contradiction` on non-algebraic `sin(x) <= 0`!
+    var sin_lit = Literal(False, ar.mk_binary(SYM_LE, ar.mk_unary(SYM_SIN, xr), ar.mk_int(0)))
+    var pf_na = MTProof()
+    var s_na = pf_na.record(INF_ASSUME, [sin_lit], List[ProofId](), "goal_0")
+    var s_na_root = pf_na.record(INF_DECISION, List[Literal](), [s_na], "rcf_contradiction")
+    assert_false(reconstruct_recipe(ar, [[sin_lit]], pf_na, s_na_root).verified)
+    # (e) Forged `rcf_univ_contradiction` on non-algebraic user predicate `p(X)`!
+    var vX_r = ar.mk_var_named("X")
+    var p_u = ar.intern_sym("pred_u")
+    var pred_lit = Literal(False, ar.mk_unary(p_u, vX_r))
+    var pf_pu = MTProof()
+    var s_pu = pf_pu.record(INF_ASSUME, [pred_lit], List[ProofId](), "goal_0")
+    var s_pu_root = pf_pu.record(INF_DECISION, List[Literal](), [s_pu], "rcf_univ_contradiction")
+    assert_false(reconstruct_recipe(ar, [[pred_lit]], pf_pu, s_pu_root).verified)
+    # (f) Cyclic proof DAG MUST be rejected immediately!
+    var pf_cyc = MTProof()
+    var cyc0 = pf_cyc.record(INF_CASE_SPLIT, List[Literal](), List[ProofId](), "right_collapse")
+    pf_cyc.steps[Int(cyc0)].parents = [cyc0, cyc0]
+    assert_false(reconstruct_recipe(ar, disj_goal, pf_cyc, cyc0).verified)
+
+    print("  [PASS] Round-8 Track Local: formula, tptp, kbo, poly, arith, axioms, api, domain_check, engine, reconstruct")
+
+
 def main() raises:
     print("=== MetiTarski Track A Faithfulness Tests ===")
     test_item2_kbo_and_atom_to_terms()
@@ -594,4 +853,5 @@ def main() raises:
     test_round3_power_flags_split_goal_miniscoping_and_parsers()
     test_round4_rule_simplify_arith_and_include_warnings()
     test_round5_linear_order_taut_and_smt2_includes()
+    test_round8_track_local_soundness()
     print("=== ALL TRACK A FAITHFULNESS TESTS PASSED ===")
