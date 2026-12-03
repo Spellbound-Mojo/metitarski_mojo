@@ -577,6 +577,114 @@ struct Prover(Movable):
             return (ref_pid, full_lbls^)
         return None
 
+    def _has_univ_alg_pid(self, pid: ProofId) -> Bool:
+        for i in range(len(self.univ_alg_pids)):
+            if self.univ_alg_pids[i] == pid:
+                return True
+        return False
+
+    def _check_univ_single_refutation(
+        mut self,
+        mut arena: TermArena,
+        lits: List[Literal],
+        pid: ProofId,
+        clause_labels: List[Int32],
+    ) raises -> Optional[Tuple[ProofId, List[Int32]]]:
+        """Test a single non-ground pure-polynomial clause for universal RCF refutation.
+
+        Tests subset-label `alg_clauses` FIRST when inside a split so lower-level contradictions
+        carry ONLY `clause_labels` (zero tainting from deeper split levels).
+        """
+        if self.splits.depth() > 0:
+            var sub_alg = List[List[Literal]]()
+            var sub_pids = List[ProofId]()
+            var all_included = True
+            for k in range(len(self.alg_clauses)):
+                if labels_subset(self.alg_labels[k], clause_labels):
+                    sub_alg.append(self.alg_clauses[k].copy())
+                    sub_pids.append(self.alg_proof_ids[k])
+                else:
+                    all_included = False
+            if not all_included:
+                if self.rcf.check_univ_clause_false(arena, lits, sub_alg):
+                    sub_pids.append(pid)
+                    var empty = List[Literal]()
+                    var ref_pid = self.proof.record(INF_DECISION, empty, sub_pids^, "rcf_univ_contradiction")
+                    return (ref_pid, clause_labels.copy())
+
+        if self.rcf.check_univ_clause_false(arena, lits, self.alg_clauses):
+            var used_pids = self.alg_proof_ids.copy()
+            used_pids.append(pid)
+            var used_lbls = merge_labels(clause_labels, self._union_alg_labels())
+            var empty = List[Literal]()
+            var ref_pid = self.proof.record(INF_DECISION, empty, used_pids^, "rcf_univ_contradiction")
+            return (ref_pid, used_lbls^)
+        return None
+
+    def _check_univ_multi_refutation(
+        mut self,
+        mut arena: TermArena,
+        clause_labels: List[Int32],
+    ) raises -> Optional[Tuple[ProofId, List[Int32]]]:
+        """Test `self.univ_alg_clauses` jointly for universal RCF refutation, subset-label first."""
+        if len(self.univ_alg_clauses) < 2:
+            return None
+        if self.splits.depth() > 0:
+            var sub_ucls = List[List[Literal]]()
+            var sub_upids = List[ProofId]()
+            var sub_alg = List[List[Literal]]()
+            var sub_apids = List[ProofId]()
+            var all_included = True
+            for k in range(len(self.univ_alg_clauses)):
+                if labels_subset(self.univ_alg_labels[k], clause_labels):
+                    sub_ucls.append(self.univ_alg_clauses[k].copy())
+                    sub_upids.append(self.univ_alg_pids[k])
+                else:
+                    all_included = False
+            for k in range(len(self.alg_clauses)):
+                if labels_subset(self.alg_labels[k], clause_labels):
+                    sub_alg.append(self.alg_clauses[k].copy())
+                    sub_apids.append(self.alg_proof_ids[k])
+                else:
+                    all_included = False
+            if not all_included and len(sub_ucls) >= 2:
+                if self.rcf.check_univ_clauses_false(arena, sub_ucls, sub_alg):
+                    var used_pids = sub_apids.copy()
+                    for uk in range(len(sub_upids)):
+                        used_pids.append(sub_upids[uk])
+                    var empty = List[Literal]()
+                    var ref_pid = self.proof.record(INF_DECISION, empty, used_pids^, "rcf_univ_contradiction")
+                    return (ref_pid, clause_labels.copy())
+
+            var u_union = List[Int32]()
+            for uk in range(len(self.univ_alg_labels)):
+                u_union = merge_labels(u_union, self.univ_alg_labels[uk])
+            var sub_alg_u = List[List[Literal]]()
+            var sub_apids_u = List[ProofId]()
+            for k in range(len(self.alg_clauses)):
+                if labels_subset(self.alg_labels[k], u_union):
+                    sub_alg_u.append(self.alg_clauses[k].copy())
+                    sub_apids_u.append(self.alg_proof_ids[k])
+            if len(sub_alg_u) < len(self.alg_clauses):
+                if self.rcf.check_univ_clauses_false(arena, self.univ_alg_clauses, sub_alg_u):
+                    var used_pids = sub_apids_u.copy()
+                    for uk in range(len(self.univ_alg_pids)):
+                        used_pids.append(self.univ_alg_pids[uk])
+                    var empty = List[Literal]()
+                    var ref_pid = self.proof.record(INF_DECISION, empty, used_pids^, "rcf_univ_contradiction")
+                    return (ref_pid, u_union^)
+
+        if self.rcf.check_univ_clauses_false(arena, self.univ_alg_clauses, self.alg_clauses):
+            var used_pids = self.alg_proof_ids.copy()
+            var used_lbls = self._union_alg_labels()
+            for uk in range(len(self.univ_alg_pids)):
+                used_pids.append(self.univ_alg_pids[uk])
+                used_lbls = merge_labels(used_lbls, self.univ_alg_labels[uk])
+            var empty = List[Literal]()
+            var ref_pid = self.proof.record(INF_DECISION, empty, used_pids^, "rcf_univ_contradiction")
+            return (ref_pid, used_lbls^)
+        return None
+
     def _register_unit_rewrite_and_back_demod(
         mut self,
         mut arena: TermArena,
@@ -638,7 +746,7 @@ struct Prover(Movable):
                     if not labels_subset(rr[1], rcl.labels):
                         self.splits.save_deleted_clause(
                             rr[1],
-                            RestoredClause(rcl.lits.copy(), rcl.labels.copy(), r_pid, 1.0, True),
+                            RestoredClause(rcl.lits.copy(), rcl.labels.copy(), r_pid, 1.0, True, rcl.origin_name),
                         )
                     if not best_emp or empty_labels_better(rr[1], best_emp.value()[1]):
                         best_emp = (rr[0], rr[1].copy())
@@ -704,7 +812,7 @@ struct Prover(Movable):
                         if not labels_subset(rr[1], ecl.labels):
                             self.splits.save_deleted_clause(
                                 rr[1],
-                                RestoredClause(ecl.lits.copy(), ecl.labels.copy(), ecl.proof_id, ecl.distance, ecl.is_sos),
+                                RestoredClause(ecl.lits.copy(), ecl.labels.copy(), ecl.proof_id, ecl.distance, ecl.is_sos, ecl.origin_name),
                             )
                         if not best_emp or empty_labels_better(rr[1], best_emp.value()[1]):
                             best_emp = (rr[0], rr[1].copy())
@@ -799,14 +907,14 @@ struct Prover(Movable):
                     if cchk[0] == 1:
                         self.splits.save_deleted_clause(
                             cchk[2],
-                            RestoredClause(lits.copy(), labels.copy(), pid, distance, is_sos),
+                            RestoredClause(lits.copy(), labels.copy(), pid, distance, is_sos, note),
                         )
                         return (None, None)
                     if cchk[0] == 2:
                         var new_lbls = merge_labels(labels, cchk[2])
                         self.splits.save_deleted_clause(
                             new_lbls,
-                            RestoredClause(lits.copy(), labels.copy(), pid, distance, is_sos),
+                            RestoredClause(lits.copy(), labels.copy(), pid, distance, is_sos, note),
                         )
                         _ = lits.pop(cui)
                         labels = new_lbls^
@@ -860,7 +968,7 @@ struct Prover(Movable):
                     var new_lbls = merge_labels(labels, alg_lbl)
                     self.splits.save_deleted_clause(
                         new_lbls,
-                        RestoredClause(pre_lits^, pre_lbls^, pre_pid, distance, is_sos),
+                        RestoredClause(pre_lits^, pre_lbls^, pre_pid, distance, is_sos, note),
                     )
                     lits = sort_and_dedup_lits(del_b[0].copy())[0].copy()
                     labels = new_lbls^
@@ -900,7 +1008,7 @@ struct Prover(Movable):
         if found_cross_sub:
             self.splits.save_deleted_clause(
                 cross_sub_lbls,
-                RestoredClause(cl.lits.copy(), cl.labels.copy(), pid, distance, is_sos),
+                RestoredClause(cl.lits.copy(), cl.labels.copy(), pid, distance, is_sos, cl.origin_name),
             )
             return (None, None)
 
@@ -945,7 +1053,7 @@ struct Prover(Movable):
                     if not labels_subset(used_lbls, cl.labels):
                         self.splits.save_deleted_clause(
                             used_lbls,
-                            RestoredClause(cl.lits.copy(), cl.labels.copy(), pid, distance, is_sos),
+                            RestoredClause(cl.lits.copy(), cl.labels.copy(), pid, distance, is_sos, cl.origin_name),
                         )
                     return ((ref_pid, used_lbls^), None)
             else:
@@ -953,46 +1061,38 @@ struct Prover(Movable):
         elif not self.ground_only and rule != INF_AXIOM and (not self.config.use_sos or cl.is_sos) and not cl.is_ground(arena):
             # Existential conjecture (`? [X] : F` or `! [Y] : ? [X] : F`, matching `Resolution.sml:135`
             # `Poly.ground_only := List.all (all_clause_lits Literal.isGround) conj_cls`):
-            # single + multi-clause quantified `NRA`!
+            # single + multi-clause quantified `NRA` (subset-label first for zero tainting)!
             if self.rcf.is_univ_poly_clause(arena, cl.lits):
-                if self.rcf.check_univ_clause_false(arena, cl.lits, self.alg_clauses):
-                    var used_pids = self.alg_proof_ids.copy()
-                    used_pids.append(pid)
-                    var used_lbls = merge_labels(cl.labels, self._union_alg_labels())
-                    var ref_pid: ProofId
+                var uref = self._check_univ_single_refutation(arena, cl.lits, pid, cl.labels)
+                if case .Some(rr) = uref:
+                    var ref_pid = rr[0]
+                    var used_lbls = rr[1].copy()
                     if pending_bd_emp and empty_labels_better(pending_bd_emp.value()[1], used_lbls):
                         ref_pid = pending_bd_emp.value()[0]
                         used_lbls = pending_bd_emp.value()[1].copy()
-                    else:
-                        var empty = List[Literal]()
-                        ref_pid = self.proof.record(INF_DECISION, empty, used_pids^, "rcf_univ_contradiction")
                     if not labels_subset(used_lbls, cl.labels):
                         self.splits.save_deleted_clause(
                             used_lbls,
-                            RestoredClause(cl.lits.copy(), cl.labels.copy(), pid, distance, is_sos),
+                            RestoredClause(cl.lits.copy(), cl.labels.copy(), pid, distance, is_sos, cl.origin_name),
                         )
                     return ((ref_pid, used_lbls^), None)
-                if len(self.univ_alg_clauses) < 32 and cl.symbol_count(arena) <= self.eff_max_alg_syms:
+                if (len(self.univ_alg_clauses) < 32
+                        and cl.symbol_count(arena) <= self.eff_max_alg_syms
+                        and not self._has_univ_alg_pid(pid)):
                     self.univ_alg_clauses.append(cl.lits.copy())
                     self.univ_alg_pids.append(pid)
                     self.univ_alg_labels.append(cl.labels.copy())
-                    if len(self.univ_alg_clauses) >= 2 and self.rcf.check_univ_clauses_false(arena, self.univ_alg_clauses, self.alg_clauses):
-                        var used_pids = self.alg_proof_ids.copy()
-                        var used_lbls = self._union_alg_labels()
-                        for uk in range(len(self.univ_alg_pids)):
-                            used_pids.append(self.univ_alg_pids[uk])
-                            used_lbls = merge_labels(used_lbls, self.univ_alg_labels[uk])
-                        var ref_pid: ProofId
+                    var mref = self._check_univ_multi_refutation(arena, cl.labels)
+                    if case .Some(rr) = mref:
+                        var ref_pid = rr[0]
+                        var used_lbls = rr[1].copy()
                         if pending_bd_emp and empty_labels_better(pending_bd_emp.value()[1], used_lbls):
                             ref_pid = pending_bd_emp.value()[0]
                             used_lbls = pending_bd_emp.value()[1].copy()
-                        else:
-                            var empty = List[Literal]()
-                            ref_pid = self.proof.record(INF_DECISION, empty, used_pids^, "rcf_univ_contradiction")
                         if not labels_subset(used_lbls, cl.labels):
                             self.splits.save_deleted_clause(
                                 used_lbls,
-                                RestoredClause(cl.lits.copy(), cl.labels.copy(), pid, distance, is_sos),
+                                RestoredClause(cl.lits.copy(), cl.labels.copy(), pid, distance, is_sos, cl.origin_name),
                             )
                         return ((ref_pid, used_lbls^), None)
 
@@ -1218,12 +1318,15 @@ struct Prover(Movable):
     ) raises -> Optional[Tuple[ProofId, List[Int32]]]:
         """Re-enqueue restored clauses into `waiting` and re-register their units/rewrites/alg_clauses."""
         var restored_alg = False
+        var restored_univ = False
+        var best_emp: Optional[Tuple[ProofId, List[Int32]]] = None
         for ri in range(len(restored_list)):
             ref rp = restored_list[ri]
             if not self.splits.is_deleted(rp.labels):
                 var rcid = self.next_clause_id
                 self.next_clause_id += 1
-                var rcl = Clause(rcid, rp.lits.copy(), rp.labels.copy(), rp.is_sos, rp.distance, rp.proof_id, "restored")
+                var r_origin = rp.origin_name if rp.origin_name != "" else "restored"
+                var rcl = Clause(rcid, rp.lits.copy(), rp.labels.copy(), rp.is_sos, rp.distance, rp.proof_id, r_origin)
                 if len(rcl.lits) == 1:
                     self.units.add(arena, rcl.lits[0], rcl.proof_id, rcl.labels)
                     if len(rcl.labels) == 0:
@@ -1234,12 +1337,40 @@ struct Prover(Movable):
                     self.alg_proof_ids.append(rcl.proof_id)
                     self.alg_labels.append(rcl.labels.copy())
                     restored_alg = True
+                elif (not self.ground_only and (not self.config.use_sos or rcl.is_sos)
+                        and not rcl.is_ground(arena) and self.rcf.is_univ_poly_clause(arena, rcl.lits)):
+                    if (len(self.univ_alg_clauses) < 32
+                            and rcl.symbol_count(arena) <= self.eff_max_alg_syms
+                            and not self._has_univ_alg_pid(rcl.proof_id)):
+                        self.univ_alg_clauses.append(rcl.lits.copy())
+                        self.univ_alg_pids.append(rcl.proof_id)
+                        self.univ_alg_labels.append(rcl.labels.copy())
+                        restored_univ = True
+                    var uref = self._check_univ_single_refutation(arena, rcl.lits, rcl.proof_id, rcl.labels)
+                    if case .Some(rr) = uref:
+                        if not best_emp or empty_labels_better(rr[1], best_emp.value()[1]):
+                            best_emp = (rr[0], rr[1].copy())
                 self.waiting.push(arena, rcl^, bypass_max_weight=True)
         if restored_alg:
             var ref_res = self._check_alg_refutation(arena, None, NO_PROOF, List[Int32]())
-            if ref_res:
-                return ref_res^
-        return None
+            if case .Some(rr) = ref_res:
+                if not best_emp or empty_labels_better(rr[1], best_emp.value()[1]):
+                    best_emp = (rr[0], rr[1].copy())
+        if (restored_univ or restored_alg) and not self.ground_only and len(self.univ_alg_clauses) > 0:
+            if restored_alg and not restored_univ:
+                for uk in range(len(self.univ_alg_clauses)):
+                    var ulits = self.univ_alg_clauses[uk].copy()
+                    var upid = self.univ_alg_pids[uk]
+                    var ulbls = self.univ_alg_labels[uk].copy()
+                    var uref = self._check_univ_single_refutation(arena, ulits, upid, ulbls)
+                    if case .Some(rr) = uref:
+                        if not best_emp or empty_labels_better(rr[1], best_emp.value()[1]):
+                            best_emp = (rr[0], rr[1].copy())
+            var mref = self._check_univ_multi_refutation(arena, List[Int32]())
+            if case .Some(rr) = mref:
+                if not best_emp or empty_labels_better(rr[1], best_emp.value()[1]):
+                    best_emp = (rr[0], rr[1].copy())
+        return best_emp^
 
     def _resolve_contradiction_loop(
         mut self,
@@ -1468,9 +1599,13 @@ struct Prover(Movable):
         """
         if not arena.has_special(root):
             return False
+        var seen = Dict[TermId, Bool]()
         var stack: List[TermId] = [root]
         while len(stack) > 0:
             var cur = stack.pop()
+            if cur in seen:
+                continue
+            seen[cur] = True
             ref nd = arena.nodes[Int(cur)]
             if nd.kind == KIND_APP:
                 var ar = Int(nd.arity)
@@ -1637,7 +1772,7 @@ struct Prover(Movable):
                         var new_lbls = merge_labels(left_labels, cchk[2])
                         self.splits.save_deleted_clause(
                             new_lbls,
-                            RestoredClause(lits.copy(), left_labels.copy(), pid, distance, is_sos),
+                            RestoredClause(lits.copy(), left_labels.copy(), pid, distance, is_sos, "split_left"),
                         )
                         _ = lits.pop(cui)
                         left_labels = new_lbls^
@@ -1687,7 +1822,7 @@ struct Prover(Movable):
                     var merged_lbls = merge_labels(left_labels, self._union_alg_labels())
                     self.splits.save_deleted_clause(
                         merged_lbls,
-                        RestoredClause(pre_lits^, pre_lbls^, pre_pid, distance, is_sos),
+                        RestoredClause(pre_lits^, pre_lbls^, pre_pid, distance, is_sos, "split_left"),
                     )
                     left_labels = merged_lbls^
                     pid = self.proof.record(INF_DECISION, lits, dp^, "alg_lit_del")
@@ -1966,8 +2101,9 @@ struct Prover(Movable):
                 ref sc = saved_lvl0[si]
                 var rcid = self.next_clause_id
                 self.next_clause_id += 1
+                var sc_origin = sc.origin_name if sc.origin_name != "" else "lvl0_retry"
                 lvl0_clauses.append(
-                    Clause(rcid, sc.lits.copy(), List[Int32](), sc.is_sos, sc.distance, sc.proof_id, "lvl0_retry")
+                    Clause(rcid, sc.lits.copy(), List[Int32](), sc.is_sos, sc.distance, sc.proof_id, sc_origin)
                 )
             while not self.waiting.is_empty():
                 var wopt = self.waiting.pop()
@@ -2071,12 +2207,47 @@ struct Prover(Movable):
                 if not labels_subset(used_lbls, given.labels):
                     self.splits.save_deleted_clause(
                         used_lbls,
-                        RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos),
+                        RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos, given.origin_name),
                     )
                 var proved = self._resolve_contradiction_loop(arena, ref_pid, used_lbls^)
                 if case .Some(pid) = proved:
                     return (False, self._finish_proved(arena, pid))
                 return (False, None)
+        elif (not self.ground_only and (not self.config.use_sos or given.is_sos)
+                and not given.is_ground(arena) and self.rcf.is_univ_poly_clause(arena, given.lits)
+                and not self._timed_out()):
+            var uref = self._check_univ_single_refutation(arena, given.lits, given.proof_id, given.labels)
+            if case .Some(rr) = uref:
+                var ref_pid = rr[0]
+                var used_lbls = rr[1].copy()
+                if not labels_subset(used_lbls, given.labels):
+                    self.splits.save_deleted_clause(
+                        used_lbls,
+                        RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos, given.origin_name),
+                    )
+                var proved = self._resolve_contradiction_loop(arena, ref_pid, used_lbls^)
+                if case .Some(pid) = proved:
+                    return (False, self._finish_proved(arena, pid))
+                return (False, None)
+            if (len(self.univ_alg_clauses) < 32
+                    and given.symbol_count(arena) <= self.eff_max_alg_syms
+                    and not self._has_univ_alg_pid(given.proof_id)):
+                self.univ_alg_clauses.append(given.lits.copy())
+                self.univ_alg_pids.append(given.proof_id)
+                self.univ_alg_labels.append(given.labels.copy())
+                var mref = self._check_univ_multi_refutation(arena, given.labels)
+                if case .Some(rr) = mref:
+                    var ref_pid = rr[0]
+                    var used_lbls = rr[1].copy()
+                    if not labels_subset(used_lbls, given.labels):
+                        self.splits.save_deleted_clause(
+                            used_lbls,
+                            RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos, given.origin_name),
+                        )
+                    var proved = self._resolve_contradiction_loop(arena, ref_pid, used_lbls^)
+                    if case .Some(pid) = proved:
+                        return (False, self._finish_proved(arena, pid))
+                    return (False, None)
 
         # Lazy algebraic subsumption on popped `given` (`Resolution.sml:354` `clause_is_new`):
         if (self.config.use_algebraic_subsumption
@@ -2107,7 +2278,7 @@ struct Prover(Movable):
                     var alg_lbl = merge_labels(given.labels, self._union_alg_labels())
                     self.splits.save_deleted_clause(
                         alg_lbl,
-                        RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos),
+                        RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos, given.origin_name),
                     )
                     return (False, None)
 
@@ -2180,14 +2351,14 @@ struct Prover(Movable):
                     if cchk[0] == 1:
                         self.splits.save_deleted_clause(
                             cchk[2],
-                            RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos),
+                            RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos, given.origin_name),
                         )
                         return (False, None)
                     if cchk[0] == 2:
                         var new_lbls = merge_labels(given.labels, cchk[2])
                         self.splits.save_deleted_clause(
                             new_lbls,
-                            RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos),
+                            RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos, given.origin_name),
                         )
                         _ = given.lits.pop(cui)
                         given.labels = new_lbls^
@@ -2249,7 +2420,7 @@ struct Prover(Movable):
                         var new_lbls = merge_labels(given.labels, all_lbls_p)
                         self.splits.save_deleted_clause(
                             new_lbls,
-                            RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos),
+                            RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos, given.origin_name),
                         )
                         given.lits = sort_and_dedup_lits(del_pb[0].copy())[0].copy()
                         given.labels = new_lbls^
@@ -2283,7 +2454,7 @@ struct Prover(Movable):
         if found_cross_sub:
             self.splits.save_deleted_clause(
                 cross_sub_lbls,
-                RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos),
+                RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos, given.origin_name),
             )
             return (False, None)
 
@@ -2323,7 +2494,7 @@ struct Prover(Movable):
                     if not labels_subset(used_lbls, given.labels):
                         self.splits.save_deleted_clause(
                             used_lbls,
-                            RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos),
+                            RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos, given.origin_name),
                         )
                     var proved = self._resolve_contradiction_loop(arena, ref_pid, used_lbls^)
                     if case .Some(pid) = proved:
@@ -2331,47 +2502,39 @@ struct Prover(Movable):
                     return (False, None)
             elif (not self.ground_only and (not self.config.use_sos or given.is_sos)
                     and not given.is_ground(arena) and self.rcf.is_univ_poly_clause(arena, given.lits)):
-                if self.rcf.check_univ_clause_false(arena, given.lits, self.alg_clauses):
-                    var used_pids = self.alg_proof_ids.copy()
-                    used_pids.append(given.proof_id)
-                    var used_lbls = merge_labels(given.labels, self._union_alg_labels())
-                    var ref_pid: ProofId
+                var uref = self._check_univ_single_refutation(arena, given.lits, given.proof_id, given.labels)
+                if case .Some(rr) = uref:
+                    var ref_pid = rr[0]
+                    var used_lbls = rr[1].copy()
                     if pending_bd_emp and empty_labels_better(pending_bd_emp.value()[1], used_lbls):
                         ref_pid = pending_bd_emp.value()[0]
                         used_lbls = pending_bd_emp.value()[1].copy()
-                    else:
-                        var empty = List[Literal]()
-                        ref_pid = self.proof.record(INF_DECISION, empty, used_pids^, "rcf_univ_contradiction")
                     if not labels_subset(used_lbls, given.labels):
                         self.splits.save_deleted_clause(
                             used_lbls,
-                            RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos),
+                            RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos, given.origin_name),
                         )
                     var proved = self._resolve_contradiction_loop(arena, ref_pid, used_lbls^)
                     if case .Some(pid) = proved:
                         return (False, self._finish_proved(arena, pid))
                     return (False, None)
-                if len(self.univ_alg_clauses) < 32 and given.symbol_count(arena) <= self.eff_max_alg_syms:
+                if (len(self.univ_alg_clauses) < 32
+                        and given.symbol_count(arena) <= self.eff_max_alg_syms
+                        and not self._has_univ_alg_pid(given.proof_id)):
                     self.univ_alg_clauses.append(given.lits.copy())
                     self.univ_alg_pids.append(given.proof_id)
                     self.univ_alg_labels.append(given.labels.copy())
-                    if len(self.univ_alg_clauses) >= 2 and self.rcf.check_univ_clauses_false(arena, self.univ_alg_clauses, self.alg_clauses):
-                        var used_pids = self.alg_proof_ids.copy()
-                        var used_lbls = self._union_alg_labels()
-                        for uk in range(len(self.univ_alg_pids)):
-                            used_pids.append(self.univ_alg_pids[uk])
-                            used_lbls = merge_labels(used_lbls, self.univ_alg_labels[uk])
-                        var ref_pid: ProofId
+                    var mref = self._check_univ_multi_refutation(arena, given.labels)
+                    if case .Some(rr) = mref:
+                        var ref_pid = rr[0]
+                        var used_lbls = rr[1].copy()
                         if pending_bd_emp and empty_labels_better(pending_bd_emp.value()[1], used_lbls):
                             ref_pid = pending_bd_emp.value()[0]
                             used_lbls = pending_bd_emp.value()[1].copy()
-                        else:
-                            var empty = List[Literal]()
-                            ref_pid = self.proof.record(INF_DECISION, empty, used_pids^, "rcf_univ_contradiction")
                         if not labels_subset(used_lbls, given.labels):
                             self.splits.save_deleted_clause(
                                 used_lbls,
-                                RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos),
+                                RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos, given.origin_name),
                             )
                         var proved = self._resolve_contradiction_loop(arena, ref_pid, used_lbls^)
                         if case .Some(pid) = proved:
@@ -2661,6 +2824,7 @@ struct Prover(Movable):
                             given.proof_id,
                             given.distance,
                             given.is_sos,
+                            given.origin_name,
                         )
                         var prep = self._prepare_split_left_direct(
                             arena,
@@ -2691,6 +2855,7 @@ struct Prover(Movable):
                                             orphan.parent_proof_id,
                                             orphan.parent_distance,
                                             orphan.parent_is_sos,
+                                            orphan.parent_origin_name,
                                         ),
                                     )
                             continue

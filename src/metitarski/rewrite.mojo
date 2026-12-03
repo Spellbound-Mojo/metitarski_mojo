@@ -19,9 +19,13 @@ from .split_stack import SplitStack, labels_subset
 
 
 def _term_contains_sym(arena: TermArena, root: TermId, target: SymId) -> Bool:
+    var seen = Dict[TermId, Bool]()
     var stack: List[TermId] = [root]
     while len(stack) > 0:
         var cur = stack.pop()
+        if cur in seen:
+            continue
+        seen[cur] = True
         ref node = arena.nodes[Int(cur)]
         if node.kind == KIND_APP:
             if node.sym == target:

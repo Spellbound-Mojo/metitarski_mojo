@@ -36,7 +36,7 @@ from metitarski.arith import simplify_literal_arith, is_arith_tautology
 from metitarski.poly import term_compare, kbo_or_term_gt
 from metitarski.term import SYM_SINH, SYM_COSH, SYM_TANH, SYM_COS
 from metitarski.split_stack import RestoredClause, labels_contains, empty_labels_better
-from metitarski.rewrite import rewrite_neq_convs_one_step
+from metitarski.rewrite import rewrite_neq_convs_one_step, _term_contains_sym
 from metitarski.waiting import WaitingQueue, DEFAULT_MAX_WEIGHT, clause_priority_weight
 from metitarski.univar_cad import _f64_iv_mul, _f64_iv_pow, bap_multivar_icp, CAD_UNKNOWN
 from metitarski.net import LiteralNet
@@ -1573,6 +1573,169 @@ def test_round11_pow_div_skolem_waiting_split_and_equals_backdemod() raises:
     assert_true(pr5.active[0].lits[0] == lit_le_ec)
 
     print("  [PASS] Round-11 #1-#5: SYM_POW has_div, Skolem collision, WaitingQueue empty_clauses, split-left parent restore, equals_split back-demod verified")
+
+
+def test_round12_dag_memo_origin_restore_and_existential_univ() raises:
+    """Verify Round-12 Track B fixes #1-#3 across rewrite, split_stack, and prover."""
+    # 1. `rewrite.mojo:_term_contains_sym` & `prover.mojo:_has_non_abs_special`:
+    #    35-level hash-consed diamond DAG runs in O(V+E) instead of O(2^35)!
+    var a1 = TermArena()
+    var sx1 = a1.fresh_skolem("x")
+    # `x^5000` sets `FLAG_HAS_SPECIAL` while `is_special_sym(SYM_POW, 2) == False`,
+    # forcing `_has_non_abs_special` to traverse the entire DAG without short-circuiting!
+    var dag_no_spec = a1.mk_binary(SYM_POW, sx1, a1.mk_int(5000))
+    for _ in range(35):
+        dag_no_spec = a1.mk_binary(SYM_ADD, dag_no_spec, dag_no_spec)
+    var pr1 = Prover(ProverConfig(use_preflight_refute=False))
+    assert_false(_term_contains_sym(a1, dag_no_spec, SYM_EXP))
+    assert_false(pr1._has_non_abs_special(a1, dag_no_spec))
+
+    var dag_with_exp = a1.mk_unary(SYM_EXP, sx1)
+    for _ in range(35):
+        dag_with_exp = a1.mk_binary(SYM_ADD, dag_with_exp, dag_with_exp)
+    assert_true(_term_contains_sym(a1, dag_with_exp, SYM_EXP))
+    assert_true(pr1._has_non_abs_special(a1, dag_with_exp))
+
+    # 2. `split_stack.mojo` + `prover.mojo`: `origin_name` ("equals_split") survives `SplitFrame`,
+    #    `RestoredClause`, `collect_level0_restored`, `_restore_clauses_list`, and popped demod!
+    var a2 = TermArena()
+    var sx2 = a2.fresh_skolem("x")
+    var sc2 = a2.fresh_skolem("c")
+    var sy2 = a2.fresh_skolem("y")
+    var exp_x2 = a2.mk_unary(SYM_EXP, sx2)
+    var lit_eq2 = Literal(False, a2.mk_binary(SYM_EQ, exp_x2, sc2))
+    var lit_le2 = Literal(False, a2.mk_binary(SYM_LE, exp_x2, sc2))
+    var lit_other2 = Literal(False, a2.mk_binary(SYM_LE, sy2, a2.mk_int(0)))
+
+    var pr2 = Prover(ProverConfig(use_preflight_refute=False))
+    var pid_eq2 = pr2.proof.record(INF_ASSUME, [lit_eq2], List[ProofId](), "eq2")
+    _ = pr2.rewrites.add_unit_eq(a2, lit_eq2, pid_eq2, List[Int32]())
+    var pid_es2 = pr2.proof.record(INF_SPLIT, [lit_le2, lit_other2], [pid_eq2], "equals_split")
+    var s2 = pr2.splits.push_split(
+        lit_le2, [lit_other2], [lit_le2, lit_other2], List[Int32](), pid_es2, 1.0, True, "equals_split"
+    )
+    assert_equal(Int(s2[0]), 1)
+    var pid_es2_unit = pr2.proof.record(INF_SPLIT, [lit_le2], [pid_eq2], "equals_split")
+    pr2.splits.save_deleted_clause(
+        [Int32(1)],
+        RestoredClause([lit_le2], List[Int32](), pid_es2_unit, 1.0, True, "equals_split"),
+    )
+    pr2.splits.save_deleted_clause(
+        [Int32(1)],
+        RestoredClause([lit_other2], List[Int32](), ProofId(99), 1.0, True),
+    )
+    # `collect_level0_restored` preserves `"equals_split"` on both frame parent and deleted clause:
+    var lvl0_2 = pr2.splits.collect_level0_restored()
+    var saw_parent_es = False
+    var saw_del_es = False
+    for i in range(len(lvl0_2)):
+        if lvl0_2[i].origin_name == "equals_split":
+            if len(lvl0_2[i].lits) == 2:
+                saw_parent_es = True
+            elif len(lvl0_2[i].lits) == 1:
+                saw_del_es = True
+    assert_true(saw_parent_es and saw_del_es)
+
+    # Unforced backtrack restores clauses into `waiting` preserving `"equals_split"` (and fallback `"restored"`):
+    var ubt2 = pr2.splits.unforced_backtrack()
+    assert_true(ubt2.did_backtrack)
+    _ = pr2._restore_clauses_list(a2, ubt2.restored_clauses)
+    var saw_es_unit = False
+    var saw_fallback_restored = False
+    while not pr2.waiting.is_empty():
+        var wopt = pr2.waiting.pop()
+        var wcl = wopt.take()
+        if wcl.proof_id == pid_es2_unit:
+            assert_equal(wcl.origin_name, "equals_split")
+            # Popped `equals_split` clause MUST NOT be demodulated into `c <= c` tautology!
+            var pop_res = pr2._process_popped_algebraic(a2, wcl)
+            assert_true(pop_res[0])
+            assert_equal(len(wcl.lits), 1)
+            assert_true(wcl.lits[0] == lit_le2)
+            saw_es_unit = True
+        elif wcl.proof_id == ProofId(99):
+            assert_equal(wcl.origin_name, "restored")
+            saw_fallback_restored = True
+    assert_true(saw_es_unit and saw_fallback_restored)
+
+    # 3. `prover.mojo`: existential (`ground_only == False`) subset-label-first univ refutation
+    #    (zero tainting from split-level `alg_clauses`) + restore & popped `given.proof_id == pre_pid`!
+    var a3 = TermArena()
+    var vx3 = a3.mk_var_named("X")
+    var ss3 = a3.fresh_skolem("s")
+    var st3 = a3.fresh_skolem("t")
+    var z3 = a3.mk_int(0)
+    var m1_3 = a3.mk_int(-1)
+    var five3 = a3.mk_int(5)
+
+    # 3a. Single-clause univ contradiction `[X <= 0]` at level 0 while split `[1]` has `[t <= 5]`:
+    var pr3a = Prover(ProverConfig(use_preflight_refute=False))
+    pr3a.ground_only = False
+    var lit_t5 = Literal(False, a3.mk_binary(SYM_LE, st3, five3))
+    var lit_dummy = Literal(False, a3.mk_binary(SYM_LE, a3.mk_int(1), st3))
+    var p_sp3 = pr3a.proof.record(INF_ASSUME, [lit_t5, lit_dummy], List[ProofId](), "sp3")
+    _ = pr3a.splits.push_split(lit_t5, [lit_dummy], [lit_t5, lit_dummy], List[Int32](), p_sp3, 1.0, True)
+    var p_t5 = pr3a.proof.record(INF_CASE_SPLIT, [lit_t5], [p_sp3], "split_left")
+    pr3a.alg_clauses.append([lit_t5])
+    pr3a.alg_proof_ids.append(p_t5)
+    pr3a.alg_labels.append([Int32(1)])
+
+    var lit_xle0 = Literal(False, a3.mk_binary(SYM_LE, vx3, z3))
+    var res3a = pr3a._admit_single_clause(
+        a3, [lit_xle0], List[Int32](), True, 1.0, INF_ASSUME, List[ProofId](), "goal_univ"
+    )
+    assert_true(Bool(res3a[0]))
+    # MUST carry level-0 `[]` labels (ZERO tainting from split level `[1]`)!
+    assert_equal(len(res3a[0].value()[1]), 0)
+
+    # 3b. Multi-clause univ contradiction `U1 = [0 <= s, X <= 0]` & `U2 = [s <= -1, 0 <= X]` at level 0
+    #     while split `[1]` has `[t <= 5]`: MUST close with level-0 `[]` labels (ZERO tainting)!
+    var pr3b = Prover(ProverConfig(use_preflight_refute=False))
+    pr3b.ground_only = False
+    var p_sp3b = pr3b.proof.record(INF_ASSUME, [lit_t5, lit_dummy], List[ProofId](), "sp3b")
+    _ = pr3b.splits.push_split(lit_t5, [lit_dummy], [lit_t5, lit_dummy], List[Int32](), p_sp3b, 1.0, True)
+    var p_t5b = pr3b.proof.record(INF_CASE_SPLIT, [lit_t5], [p_sp3b], "split_left")
+    pr3b.alg_clauses.append([lit_t5])
+    pr3b.alg_proof_ids.append(p_t5b)
+    pr3b.alg_labels.append([Int32(1)])
+
+    var u1_lits: List[Literal] = [
+        Literal(False, a3.mk_binary(SYM_LE, z3, ss3)),
+        Literal(False, a3.mk_binary(SYM_LE, vx3, z3)),
+    ]
+    var u2_lits: List[Literal] = [
+        Literal(False, a3.mk_binary(SYM_LE, ss3, m1_3)),
+        Literal(False, a3.mk_binary(SYM_LE, z3, vx3)),
+    ]
+    var r_u1 = pr3b._admit_single_clause(a3, u1_lits^, List[Int32](), True, 1.0, INF_ASSUME, List[ProofId](), "u1")
+    assert_false(Bool(r_u1[0]))
+    var r_u2 = pr3b._admit_single_clause(a3, u2_lits^, List[Int32](), True, 1.0, INF_ASSUME, List[ProofId](), "u2")
+    assert_true(Bool(r_u2[0]))
+    assert_equal(len(r_u2[0].value()[1]), 0)
+
+    # 3c. `_restore_clauses_list` re-registers & refutes restored `[X <= 0]`, and `_process_popped_algebraic`
+    #     refutes popped `[X <= 0]` even when `given.proof_id == pre_pid` (unmodified)!
+    var pr3c = Prover(ProverConfig(use_preflight_refute=False))
+    pr3c.ground_only = False
+    var pid_u3c = pr3c.proof.record(INF_ASSUME, [lit_xle0], List[ProofId](), "u3c")
+    var rc_list3c: List[RestoredClause] = [
+        RestoredClause([lit_xle0], List[Int32](), pid_u3c, 1.0, True, "goal_u")
+    ]
+    var rest_emp3c = pr3c._restore_clauses_list(a3, rc_list3c)
+    assert_true(Bool(rest_emp3c))
+    assert_equal(len(rest_emp3c.value()[1]), 0)
+    assert_equal(len(pr3c.univ_alg_clauses), 1)
+
+    var pr3d = Prover(ProverConfig(use_preflight_refute=False))
+    pr3d.ground_only = False
+    var pid_u3d = pr3d.proof.record(INF_ASSUME, [lit_xle0], List[ProofId](), "u3d")
+    var cl_pop = Clause(1, [lit_xle0], List[Int32](), True, 1.0, pid_u3d, "restored")
+    var pop_r = pr3d._process_popped_algebraic(a3, cl_pop)
+    assert_false(pop_r[0])
+    assert_true(Bool(pop_r[1]))
+    assert_true(pop_r[1].value().is_proved())
+
+    print("  [PASS] Round-12 #1-#3: DAG memo (_term_contains_sym/_has_non_abs_special), origin_name restore, existential univ hygiene verified")
 
 
 def main() raises:

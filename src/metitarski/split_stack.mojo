@@ -84,6 +84,7 @@ struct RestoredClause(Copyable, Movable):
     var proof_id: ProofId
     var distance: Float64
     var is_sos: Bool
+    var origin_name: String
 
     def __init__(
         out self,
@@ -92,12 +93,14 @@ struct RestoredClause(Copyable, Movable):
         proof_id: ProofId,
         distance: Float64,
         is_sos: Bool,
+        origin_name: String = "",
     ):
         self.lits = lits^
         self.labels = labels^
         self.proof_id = proof_id
         self.distance = distance
         self.is_sos = is_sos
+        self.origin_name = origin_name
 
     def __init__(out self, *, copy: Self):
         self.lits = copy.lits.copy()
@@ -105,6 +108,7 @@ struct RestoredClause(Copyable, Movable):
         self.proof_id = copy.proof_id
         self.distance = copy.distance
         self.is_sos = copy.is_sos
+        self.origin_name = copy.origin_name
 
 
 struct DeletedClauseEntry(Copyable, Movable):
@@ -134,6 +138,7 @@ struct SplitFrame(Copyable, Movable):
     var parent_proof_id: ProofId
     var parent_distance: Float64
     var parent_is_sos: Bool
+    var parent_origin_name: String
     var leaf_marker_proof_id: ProofId
     var leaf_marker_labels: List[Int32]
 
@@ -150,6 +155,7 @@ struct SplitFrame(Copyable, Movable):
         is_right: Bool = False,
         leaf_marker_proof_id: ProofId = NO_PROOF,
         var leaf_marker_labels: List[Int32] = List[Int32](),
+        parent_origin_name: String = "",
     ):
         self.level = level
         self.is_right = is_right
@@ -160,6 +166,7 @@ struct SplitFrame(Copyable, Movable):
         self.parent_proof_id = parent_proof_id
         self.parent_distance = parent_distance
         self.parent_is_sos = parent_is_sos
+        self.parent_origin_name = parent_origin_name
         self.leaf_marker_proof_id = leaf_marker_proof_id
         self.leaf_marker_labels = leaf_marker_labels^
 
@@ -173,6 +180,7 @@ struct SplitFrame(Copyable, Movable):
         self.parent_proof_id = copy.parent_proof_id
         self.parent_distance = copy.parent_distance
         self.parent_is_sos = copy.parent_is_sos
+        self.parent_origin_name = copy.parent_origin_name
         self.leaf_marker_proof_id = copy.leaf_marker_proof_id
         self.leaf_marker_labels = copy.leaf_marker_labels.copy()
 
@@ -361,6 +369,7 @@ struct SplitStack(Movable):
                         top.parent_proof_id,
                         top.parent_distance,
                         top.parent_is_sos,
+                        top.parent_origin_name,
                     )
                 )
         while len(saved_left) > 0:
@@ -375,6 +384,7 @@ struct SplitStack(Movable):
         parent_proof_id: ProofId,
         parent_distance: Float64,
         parent_is_sos: Bool,
+        parent_origin_name: String = "",
     ) -> Tuple[Int32, List[Int32]]:
         """Push a new odd-level left split frame (`SplitStack.sml:714`) and return `(level, left_labels)`."""
         var lvl = self.next_level
@@ -391,6 +401,7 @@ struct SplitStack(Movable):
                 parent_distance,
                 parent_is_sos,
                 is_right=False,
+                parent_origin_name=parent_origin_name,
             )
         )
         var lvl_list: List[Int32] = [lvl]
@@ -472,6 +483,7 @@ struct SplitStack(Movable):
                         top.parent_proof_id,
                         top.parent_distance,
                         top.parent_is_sos,
+                        top.parent_origin_name,
                     )
                 )
 
@@ -510,6 +522,7 @@ struct SplitStack(Movable):
                         top.parent_proof_id,
                         top.parent_distance,
                         top.parent_is_sos,
+                        top.parent_origin_name,
                     )
                 )
                 var red_cur = labels_remove(cur_labels, top.level)
@@ -542,6 +555,7 @@ struct SplitStack(Movable):
                     is_right=True,
                     leaf_marker_proof_id=cur_pid,
                     leaf_marker_labels=cur_labels.copy(),
+                    parent_origin_name=top.parent_origin_name,
                 )
             )
 
@@ -594,6 +608,7 @@ struct SplitStack(Movable):
                 top.parent_proof_id,
                 top.parent_distance,
                 top.parent_is_sos,
+                top.parent_origin_name,
             )
         )
         self._drain_deleted_clauses(restored)
@@ -620,6 +635,7 @@ struct SplitStack(Movable):
                         f.parent_proof_id,
                         f.parent_distance,
                         f.parent_is_sos,
+                        f.parent_origin_name,
                     )
                 )
         for i in range(len(self.deleted_clauses)):
