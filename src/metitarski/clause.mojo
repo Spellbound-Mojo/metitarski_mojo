@@ -221,7 +221,7 @@ def clause_subsumes(arena: TermArena, subsumer: Clause, target: Clause) -> Bool:
     # Explicit backtracking stack: (sub_idx, target_start_idx, subst_snapshot)
     var stack: List[Tuple[Int, Int, Subst]] = [(0, 0, Subst())]
     var steps = 0
-    while len(stack) > 0 and steps < 256:
+    while len(stack) > 0 and steps < 2048:
         steps += 1
         var top = stack.pop()
         var si = top[0]

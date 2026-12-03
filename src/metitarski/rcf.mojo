@@ -525,6 +525,34 @@ struct _UnivarConstraint(Copyable, Movable):
         self.negated = copy.negated
 
 
+def _has_explicit_pi_interval(mut arena: TermArena, clauses: List[List[Literal]]) raises -> Bool:
+    """True iff `clauses` already contains explicit linear lower AND upper bounds on `pi`
+    (or an equality `pi = c`, e.g. from `Axioms/pi.ax`), determined via exact `lower_rfrac`.
+    """
+    var boxes = Dict[TermId, _Interval]()
+    var dummy_u = List[_UnivarConstraint]()
+    var pi_tid = arena.mk_const(SYM_PI)
+    for i in range(len(clauses)):
+        ref cl = clauses[i]
+        if len(cl) != 1:
+            continue
+        ref lit = cl[0]
+        if not arena.is_app(lit.atom):
+            continue
+        var psym = arena.nodes[Int(lit.atom)].sym
+        if psym != SYM_LE and (psym != SYM_EQ or lit.negated):
+            continue
+        var csyms = Dict[SymId, Bool]()
+        _collect_ground_atoms(arena, lit.atom, csyms)
+        if len(csyms) != 1 or SYM_PI not in csyms:
+            continue
+        var sub: List[List[Literal]] = [cl.copy()]
+        _ = _icp_and_sturm_check_unsat(arena, sub, boxes, dummy_u)
+        if pi_tid in boxes and boxes[pi_tid].has_lo and boxes[pi_tid].has_hi:
+            return True
+    return False
+
+
 def _icp_and_sturm_check_unsat(
     mut arena: TermArena,
     clauses: List[List[Literal]],
@@ -746,6 +774,7 @@ def _icp_and_sturm_check_unsat(
     var pi_tid = arena.mk_const(SYM_PI)
     var pi_lo_r = Rational(Integer("31415926"), Integer("10000000"))
     var pi_hi_r = Rational(Integer("31415927"), Integer("10000000"))
+    var pi_has_explicit = (pi_tid in boxes) and boxes[pi_tid].has_lo and boxes[pi_tid].has_hi
 
     for i in range(len(eq_sq_consts)):
         var aid = eq_sq_consts[i][0]
@@ -792,7 +821,7 @@ def _icp_and_sturm_check_unsat(
                 var src = a1 if dir == 0 else a0
                 var cs = c1 if dir == 0 else c0
                 var sbx = boxes[src].copy() if src in boxes else _Interval()
-                if src == pi_tid:
+                if src == pi_tid and not pi_has_explicit:
                     sbx.tighten_lo(pi_lo_r, True)
                     sbx.tighten_hi(pi_hi_r, True)
                 if not (sbx.has_lo and sbx.has_hi) or ct.sign() == 0:
@@ -930,7 +959,8 @@ def _probe_icp_box_sat(
     var pi_rat = Rational(Integer("3141592653589795"), Integer("1000000000000000"))
     for sid in syms:
         sym_list.append(sid)
-        if sid == SYM_PI:
+        var has_explicit_pi_box = (sid == SYM_PI) and (sid in sym_boxes) and sym_boxes[sid].has_lo and sym_boxes[sid].has_hi
+        if sid == SYM_PI and not has_explicit_pi_box:
             var p_one: List[Rational] = [pi_rat]
             sym_pts.append(p_one^)
         else:
@@ -1444,17 +1474,20 @@ struct RCFEngine(Movable):
             sym_list.append(sid)
             sym_tids.append(arena.mk_const(sid))
 
-        # Compact sound `pi.ax` interval (3.1415926 < pi < 3.1415927) — avoids 15-digit
-        # coefficient blowup on high-degree `pi` polynomials when `pi.ax` is already present.
+        # Compact sound `pi.ax` interval (3.1415926 < pi < 3.1415927): only injected when
+        # `work_clauses` does NOT already contain an explicit `pi` interval (both lo and hi bounds).
         var pi_lo = Rational(Integer("31415926"), Integer("10000000"))
         var pi_hi = Rational(Integer("31415927"), Integer("10000000"))
+        var inject_pi_fallback = not (
+            (SYM_PI in sym_boxes) and sym_boxes[SYM_PI].has_lo and sym_boxes[SYM_PI].has_hi
+        )
 
         # Tier 1.5: Complete exact multi-polynomial univariate CAD (`Sturm.sml` + `RealAlg.sml`)!
         # Decides 1-variable queries up to degree 20 natively with ZERO Z3 calls!
         if len(sym_list) == 1:
             var s0 = sym_list[0]
             var bx = sym_boxes[s0].copy() if s0 in sym_boxes else _Interval()
-            if s0 == SYM_PI:
+            if s0 == SYM_PI and inject_pi_fallback:
                 bx.tighten_lo(pi_lo, True)
                 bx.tighten_hi(pi_hi, True)
             var t_cad0 = perf_counter_ns()
@@ -1511,7 +1544,10 @@ struct RCFEngine(Movable):
                     if case .Some(qv) = pcad[1]:
                         var m = Dict[SymId, Rational]()
                         m[x_sym] = qv
-                        m[SYM_PI] = Rational(Integer("314159265"), Integer("100000000"))
+                        if SYM_PI in sym_boxes and sym_boxes[SYM_PI].has_lo and sym_boxes[SYM_PI].has_hi:
+                            m[SYM_PI] = (sym_boxes[SYM_PI].lo + sym_boxes[SYM_PI].hi) / Rational(2)
+                        else:
+                            m[SYM_PI] = Rational(Integer("314159265"), Integer("100000000"))
                         if _model_satisfies_clauses(arena, work_clauses, m):
                             if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, m):
                                 self._record_model(m^)
@@ -1546,7 +1582,7 @@ struct RCFEngine(Movable):
             var all_bounded = True
             for si in range(len(sym_list)):
                 var sid = sym_list[si]
-                if sid == SYM_PI:
+                if sid == SYM_PI and inject_pi_fallback:
                     var bx_pi = sym_boxes[sid].copy() if sid in sym_boxes else _Interval()
                     bx_pi.tighten_lo(pi_lo, True)
                     bx_pi.tighten_hi(pi_hi, True)
@@ -1634,9 +1670,9 @@ struct RCFEngine(Movable):
             or (len(sym_list) == 2 and (SYM_PI in syms or max_atom_sz > 40))
         )
         var tac = self._get_z3_tactic(use_no_factor, quick=quick)
-        var solver = tac.try_for(eff_tlim).to_solver() if eff_tlim > 0 else tac.to_solver()
-        if eff_tlim > 0:
-            solver.set_timeout_ms(eff_tlim)
+        var hard_tlim = eff_tlim if eff_tlim > 0 else (self.tlimit_ms if self.tlimit_ms > 0 else 250)
+        var solver = tac.try_for(hard_tlim).to_solver()
+        solver.set_timeout_ms(hard_tlim)
 
         var const_map = Dict[SymId, Z3Ast]()
         for si in range(len(sym_list)):
@@ -1644,7 +1680,7 @@ struct RCFEngine(Movable):
             var cname = String("c_", Int(sid))
             var ct = ctx.mk_real_const(cname)
             const_map[sid] = ct
-            if sid == SYM_PI:
+            if sid == SYM_PI and inject_pi_fallback:
                 var pi_bounded = (sid in sym_boxes) and sym_boxes[sid].has_lo and sym_boxes[sid].has_hi
                 if not pi_bounded:
                     var lo = ctx.mk_real(pi_lo)
@@ -1785,17 +1821,21 @@ struct RCFEngine(Movable):
         self.stats.min_ns += Int(perf_counter_ns() - t_min0)
         return kept^
 
-    def algebraic_literal_deletion(
+    def algebraic_literal_deletion_ex(
         mut self,
         mut arena: TermArena,
         lits: List[Literal],
         alg_clauses: List[List[Literal]],
-    ) raises -> Tuple[List[Literal], Bool]:
-        """MetiTarski Algebraic Literal Deletion (`Resolution.sml:169`, `MetiTarski-jar.pdf` §4.2).
+        quick: Bool = True,
+    ) raises -> Tuple[List[Literal], Bool, Optional[Literal]]:
+        """MetiTarski Algebraic Literal Deletion (`Resolution.sml:169`, `MetiTarski-jar.pdf` §4.2,
+        `SplitStack.sml:999-1001`).
 
         Deletes the LARGEST ground algebraic literals first (`decreasingLitSize`):
         for each ground algebraic literal `L` in `lits`, if `L & ~(other alg lits) & alg_clauses`
-        is UNSAT in RCF, delete `L`. Returns `(reduced_lits, any_deleted)`.
+        is UNSAT in RCF, delete `L`.
+        Returns `(reduced_lits, any_deleted, first_unknown_lit)` where `first_unknown_lit` records
+        the first algebraic literal whose quick RCF test returned `RCF_UNKNOWN` (speculative split candidate).
         """
         var cur = lits.copy()
         # Sort by decreasing atom size so the largest algebraic literals are tested/deleted first!
@@ -1809,6 +1849,7 @@ struct RCFEngine(Movable):
             cur[j + 1] = key^
 
         var deleted_any = False
+        var first_unknown: Optional[Literal] = None
         var idx = 0
         while idx < len(cur):
             if not cur[idx].is_algebraic(arena):
@@ -1823,19 +1864,33 @@ struct RCFEngine(Movable):
                 if j != idx and cur[j].is_algebraic(arena):
                     var neg_unit: List[Literal] = [cur[j].negate()]
                     query.append(neg_unit^)
-            var verdict = self.check_sat(arena, query, quick=True)
+            var verdict = self.check_sat(arena, query, quick=quick)
             if verdict == RCF_UNSAT:
                 _ = cur.pop(idx)
                 deleted_any = True
             else:
+                if verdict == RCF_UNKNOWN and not first_unknown:
+                    first_unknown = cur[idx]
                 idx += 1
-        return (cur^, deleted_any)
+        return (cur^, deleted_any, first_unknown)
+
+    def algebraic_literal_deletion(
+        mut self,
+        mut arena: TermArena,
+        lits: List[Literal],
+        alg_clauses: List[List[Literal]],
+        quick: Bool = True,
+    ) raises -> Tuple[List[Literal], Bool]:
+        """MetiTarski Algebraic Literal Deletion (`Resolution.sml:169`). Returns `(reduced_lits, any_deleted)`."""
+        var res = self.algebraic_literal_deletion_ex(arena, lits, alg_clauses, quick=quick)
+        return (res[0].copy(), res[1])
 
     def algebraic_subsumption(
         mut self,
         mut arena: TermArena,
         lits: List[Literal],
         alg_clauses: List[List[Literal]],
+        quick: Bool = True,
     ) raises -> Bool:
         """MetiTarski Algebraic Subsumption (`MetiTarski-jar.pdf` §4.3).
 
@@ -1853,7 +1908,7 @@ struct RCFEngine(Movable):
             return False
         for k in range(len(alg_clauses)):
             query.append(alg_clauses[k].copy())
-        return self.check_sat(arena, query, quick=True) == RCF_UNSAT
+        return self.check_sat(arena, query, quick=quick) == RCF_UNSAT
 
     def _translate_term_with_vars(
         self,
@@ -1942,7 +1997,7 @@ struct RCFEngine(Movable):
 
     def check_univ_clause_false(
         mut self,
-        arena: TermArena,
+        mut arena: TermArena,
         lits: List[Literal],
         alg_clauses: List[List[Literal]],
     ) raises -> Bool:
@@ -2003,7 +2058,11 @@ struct RCFEngine(Movable):
             # Pure-variable clause `forall X. (L1 | ... | Lk)` is FALSE iff `~L1 & ... & ~Lk` is SAT!
             var n_vars = len(vars) + (1 if SYM_PI in syms else 0)
             var tac = self._get_z3_tactic(n_vars == 1)
-            var solver = tac.try_for(self.tlimit_ms).to_solver() if self.tlimit_ms > 0 else tac.to_solver()
+            var u_tlim = self.tlimit_ms if self.tlimit_ms > 0 else 250
+            var solver = tac.try_for(u_tlim).to_solver()
+            solver.set_timeout_ms(u_tlim)
+            if self.rlimit > 0:
+                solver.set_rlimit(self.rlimit)
             var const_map = Dict[SymId, Z3Ast]()
             if SYM_PI in syms:
                 var ct = ctx.mk_real_const("c_pi")
@@ -2046,17 +2105,18 @@ struct RCFEngine(Movable):
                 _collect_ground_atoms(arena, cl[j].atom, syms)
 
         var solver = Z3Solver(ctx)
-        var q_tlim = self.tlimit_ms if self.tlimit_ms < 500 else 500
+        var q_tlim = self.tlimit_ms if (self.tlimit_ms > 0 and self.tlimit_ms < 500) else 500
         solver.set_timeout_ms(q_tlim)
         if self.rlimit > 0:
             solver.set_rlimit(self.rlimit)
         solver.set_seed(0)
 
+        var inject_pi_u = not _has_explicit_pi_interval(arena, alg_clauses)
         var const_map = Dict[SymId, Z3Ast]()
         for sid in syms:
             var ct = ctx.mk_real_const(String("c_", Int(sid)))
             const_map[sid] = ct
-            if sid == SYM_PI:
+            if sid == SYM_PI and inject_pi_u:
                 var lo = ctx.mk_real(Rational(Integer("314159265358979"), Integer("100000000000000")))
                 var hi = ctx.mk_real(Rational(Integer("314159265358980"), Integer("100000000000000")))
                 solver.assert_formula(ctx.mk_lt(lo, ct))
@@ -2158,7 +2218,7 @@ struct RCFEngine(Movable):
 
     def check_univ_clauses_false(
         mut self,
-        arena: TermArena,
+        mut arena: TermArena,
         univ_clauses: List[List[Literal]],
         alg_clauses: List[List[Literal]],
     ) raises -> Bool:
@@ -2183,17 +2243,18 @@ struct RCFEngine(Movable):
         self.stats.smt_calls += 1
         var ctx = self._get_z3_ctx()
         var solver = Z3Solver(ctx)
-        var q_tlim = self.tlimit_ms if self.tlimit_ms < 500 else 500
+        var q_tlim = self.tlimit_ms if (self.tlimit_ms > 0 and self.tlimit_ms < 500) else 500
         solver.set_timeout_ms(q_tlim)
         if self.rlimit > 0:
             solver.set_rlimit(self.rlimit)
         solver.set_seed(0)
 
+        var inject_pi_u = not _has_explicit_pi_interval(arena, alg_clauses)
         var const_map = Dict[SymId, Z3Ast]()
         for sid in syms:
             var ct = ctx.mk_real_const(String("c_", Int(sid)))
             const_map[sid] = ct
-            if sid == SYM_PI:
+            if sid == SYM_PI and inject_pi_u:
                 var lo = ctx.mk_real(Rational(Integer("314159265358979"), Integer("100000000000000")))
                 var hi = ctx.mk_real(Rational(Integer("314159265358980"), Integer("100000000000000")))
                 solver.assert_formula(ctx.mk_lt(lo, ct))

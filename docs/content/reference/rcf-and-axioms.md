@@ -85,26 +85,24 @@ def algebraic_literal_deletion(
     mut arena: TermArena,
     lits: List[Literal],
     alg_clauses: List[List[Literal]],
+    quick: Bool = True,
 ) raises -> Tuple[List[Literal], Bool]
 ```
 
 </div>
 
-MetiTarski Algebraic Literal Deletion (`Resolution.sml:169`, `MetiTarski-jar.pdf` §4.2).
-
-Deletes the LARGEST ground algebraic literals first (`decreasingLitSize`):
-for each ground algebraic literal `L` in `lits`, if `L & ~(other alg lits) & alg_clauses`
-is UNSAT in RCF, delete `L`. Returns `(reduced_lits, any_deleted)`.
+MetiTarski Algebraic Literal Deletion (`Resolution.sml:169`). Returns `(reduced_lits, any_deleted)`.
 
 | Method | Signature | Description |
 |---|---|---|
 | `__init__` | `__init__(rlimit: Int = 100_000, tlimit_ms: Int = 250, max_models: Int = 64, max_cache: Int = 4096)` | Create an in-process RCF solver with per-query Z3 limits and cache sizes. |
 | `clear_unknown_cache` | `clear_unknown_cache()` | Remove cached `RCF_UNKNOWN` entries before a full-budget retry. |
 | `minimize_unsat_premises` | `minimize_unsat_premises(mut arena: TermArena, clauses: List[List[Literal]]) raises -> List[Int]` | Extract minimal subset of `clauses` indices sufficient for `RCF_UNSAT` (`--optProof`). |
-| `algebraic_subsumption` | `algebraic_subsumption(mut arena: TermArena, lits: List[Literal], alg_clauses: List[List[Literal]]) raises -> Bool` | MetiTarski Algebraic Subsumption (`MetiTarski-jar.pdf` §4.3). |
-| `check_univ_clause_false` | `check_univ_clause_false(arena: TermArena, lits: List[Literal], alg_clauses: List[List[Literal]]) raises -> Bool` | Check whether a non-ground pure-polynomial clause `forall X. C(X, s)` contradicts `alg_clauses`. |
+| `algebraic_literal_deletion_ex` | `algebraic_literal_deletion_ex(mut arena: TermArena, lits: List[Literal], alg_clauses: List[List[Literal]], quick: Bool = True) raises -> Tuple[List[Literal], Bool, Optional[Literal]]` | MetiTarski Algebraic Literal Deletion (`Resolution.sml:169`, `MetiTarski-jar.pdf` §4.2, `SplitStack.sml:999-1001`). |
+| `algebraic_subsumption` | `algebraic_subsumption(mut arena: TermArena, lits: List[Literal], alg_clauses: List[List[Literal]], quick: Bool = True) raises -> Bool` | MetiTarski Algebraic Subsumption (`MetiTarski-jar.pdf` §4.3). |
+| `check_univ_clause_false` | `check_univ_clause_false(mut arena: TermArena, lits: List[Literal], alg_clauses: List[List[Literal]]) raises -> Bool` | Check whether a non-ground pure-polynomial clause `forall X. C(X, s)` contradicts `alg_clauses`. |
 | `is_univ_poly_clause` | `is_univ_poly_clause(arena: TermArena, lits: List[Literal]) -> Bool` | True iff `lits` is a non-ground pure-polynomial clause (contains >= 1 variable, no special fns/div). |
-| `check_univ_clauses_false` | `check_univ_clauses_false(arena: TermArena, univ_clauses: List[List[Literal]], alg_clauses: List[List[Literal]]) raises -> Bool` | Multi-clause quantified `NRA` refutation for `X1-*` / `X2-*` existential conjectures: asserts all `alg_clauses` AND `forall X_i. C_i(X_i, s)` for every `C_i` in `univ_clauses`. |
+| `check_univ_clauses_false` | `check_univ_clauses_false(mut arena: TermArena, univ_clauses: List[List[Literal]], alg_clauses: List[List[Literal]]) raises -> Bool` | Multi-clause quantified `NRA` refutation for `X1-*` / `X2-*` existential conjectures: asserts all `alg_clauses` AND `forall X_i. C_i(X_i, s)` for every `C_i` in `univ_clauses`. |
 
 ### `sturm_deduce_sf_bounds` { #sturm_deduce_sf_bounds .api-name }
 
@@ -230,7 +228,7 @@ max-depth leaf so SAT/hard queries take <0.05ms while refutable bounded queries 
 
 ### `RestoredClause` { #restoredclause .api-name }
 
-A valid parent clause popped during backjumping that must be restored to `waiting`.
+A valid clause popped during backjumping or deleted by a deeper split level to restore to `waiting`.
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -240,13 +238,23 @@ A valid parent clause popped during backjumping that must be restored to `waitin
 | `distance` | `Float64` | Search priority distance |
 | `is_sos` | `Bool` | `True` if the clause belongs to the set of support |
 
-### `SplitFrame` { #splitframe .api-name }
+### `DeletedClauseEntry` { #deletedclauseentry .api-name }
 
-One active case-split frame on `SplitStack`.
+A lower-level clause deleted/simplified by a clause carrying `deleting_labels` (`SplitStack.sml:647`).
 
 | Field | Type | Meaning |
 |---|---|---|
-| `level` | `Int32` | 1-based split level identifier |
+| `deleting_labels` | `List[Int32]` | Split labels of the clause that caused this deletion |
+| `clause` | `RestoredClause` | Saved lower-level clause to restore if `deleting_labels` is popped |
+
+### `SplitFrame` { #splitframe .api-name }
+
+One active case-split frame on `SplitStack` (odd = left branch, even = right branch).
+
+| Field | Type | Meaning |
+|---|---|---|
+| `level` | `Int32` | 1-based split level identifier (odd = left branch, even = right branch) |
+| `is_right` | `Bool` | `True` for an even right-branch frame (`enterRight`) |
 | `left_lit` | `Literal` | Literal assumed on the active left branch |
 | `right_lits` | `List[Literal]` | Remaining disjunction pushed when the left branch closes |
 | `parent_lits` | `List[Literal]` | Original unsplit parent clause literals |
@@ -254,6 +262,8 @@ One active case-split frame on `SplitStack`.
 | `parent_proof_id` | `ProofId` | Proof step ID of the parent clause |
 | `parent_distance` | `Float64` | Search priority distance of the parent clause |
 | `parent_is_sos` | `Bool` | `True` if the parent clause belonged to the set of support |
+| `leaf_marker_proof_id` | `ProofId` | Proof step ID that closed the paired left branch (for `rightCollapse`) |
+| `leaf_marker_labels` | `List[Int32]` | Split labels of the left-branch refutation |
 
 ### `BacktrackResult` { #backtrackresult .api-name }
 
@@ -265,26 +275,41 @@ Result of handling a derived empty clause against `SplitStack`.
 | `new_right_lits` | `List[Literal]` | Right-branch clause literals to enqueue next |
 | `learned_neg_left` | `Optional[Literal]` | Negated left literal learned as a unit clause (if ground) |
 | `new_labels` | `List[Int32]` | Split labels for the newly opened right branch |
+| `learn_labels` | `List[Int32]` | Split labels for the learned negated left literal |
 | `parent_proof_id` | `ProofId` | Proof step ID of the parent split clause |
 | `distance` | `Float64` | Priority distance for the right-branch clause |
 | `is_sos` | `Bool` | Set-of-support flag for the right-branch clause |
 | `deleted_levels` | `List[Int32]` | Split levels popped and invalidated by this backtrack |
 | `restored_parents` | `List[RestoredClause]` | Lower-level parent clauses to restore to the waiting queue |
 
+### `UnforcedBacktrackResult` { #unforcedbacktrackresult .api-name }
+
+Result of `SplitStack.unforced_backtrack()` when `waiting` empties inside an active split.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `did_backtrack` | `Bool` | `True` if an open split frame was popped on exhaustion |
+| `popped_levels` | `List[Int32]` | Split levels invalidated by the unforced backtrack |
+| `popped_parent_proof_id` | `ProofId` | Proof ID of the popped split parent (marked no-re-split) |
+| `restored_clauses` | `List[RestoredClause]` | Saved/deleted clauses restored to `waiting` |
+
 ### `SplitStack` { #splitstack .api-name }
 
-Iterative case-splitting & backjumping stack with Bridge's `saved_parents` restoration.
+Iterative case-splitting & backjumping stack mirroring MetiTarski 2.4 `SplitStack.sml`.
 
 | Method | Signature | Description |
 |---|---|---|
-| `__init__` | `__init__(max_depth: Int = 16)` | Create an empty case-splitting stack bounded by `max_depth`. |
+| `__init__` | `__init__(max_depth: Int = 100)` | Create an empty case-splitting stack bounded by `max_depth`. |
 | `depth` | `depth() -> Int` | Return the current number of active split frames. |
 | `can_split` | `can_split() -> Bool` | Return `True` if `depth() < max_depth`. |
 | `is_deleted` | `is_deleted(labels: List[Int32]) -> Bool` | Return `True` if any label in `labels` belongs to a popped branch. |
 | `has_active_left_lit` | `has_active_left_lit(lit: Literal) -> Bool` | Return `True` if `lit` is already assumed on an active left branch. |
+| `save_deleted_clause` | `save_deleted_clause(deleting_labels: List[Int32], var cl: RestoredClause)` | Record a lower-level clause deleted/simplified by a clause with `deleting_labels` (`SplitStack.sml:647-698`), so backtracking restores it if any level in `deleting_labels` is popped. |
 | `save_clause_for_level` | `save_clause_for_level(lvl: Int32, var cl: RestoredClause)` | Register a lower-level clause to be restored into `waiting` when split `lvl` is popped. |
-| `push_split` | `push_split(left_lit: Literal, var right_lits: List[Literal], parent_lits: List[Literal], parent_labels: List[Int32], parent_proof_id: ProofId, parent_distance: Float64, parent_is_sos: Bool) -> Tuple[Int32, List[Int32]]` | Push a new split frame and return `(level, left_branch_labels)`. |
-| `handle_empty_clause` | `handle_empty_clause(empty_labels: List[Int32]) -> BacktrackResult` | Process a derived empty clause with `empty_labels` via iterative backjumping. |
+| `push_split` | `push_split(left_lit: Literal, var right_lits: List[Literal], parent_lits: List[Literal], parent_labels: List[Int32], parent_proof_id: ProofId, parent_distance: Float64, parent_is_sos: Bool) -> Tuple[Int32, List[Int32]]` | Push a new odd-level left split frame (`SplitStack.sml:714`) and return `(level, left_labels)`. |
+| `handle_empty_clause` | `handle_empty_clause(empty_labels: List[Int32], empty_proof_id: ProofId = NO_PROOF) -> BacktrackResult` | Process a derived empty clause with `empty_labels` via `backJump`, `rightCollapse`, `enterRight`, and `branchCondense` (`SplitStack.sml:859-1104`). |
+| `unforced_backtrack` | `unforced_backtrack() -> UnforcedBacktrackResult` | MetiTarski `SplitStack.sml:1110-1134` `unforcedBacktrack`: when `waiting` empties while inside an active split branch, pop the top split frame, restore its parent and any deleted clauses unlocked by popping it, and keep searching. |
+| `collect_level0_restored` | `collect_level0_restored() -> List[RestoredClause]` | Collect all level-0 clauses preserved in active frame parents or `deleted_clauses` for in-place `maxalg = 1001` retry (`Resolution.sml:282-289`). |
 
 | Function | Signature | Description |
 |---|---|---|
@@ -292,6 +317,8 @@ Iterative case-splitting & backjumping stack with Bridge's `saved_parents` resto
 | `labels_remove` | `labels_remove(labels: List[Int32], lvl: Int32) -> List[Int32]` | Return a copy of `labels` with split level `lvl` removed. |
 | `labels_subset` | `labels_subset(sub: List[Int32], sup: List[Int32]) -> Bool` | True iff every split label in `sub` also appears in `sup` (both sorted ascending). |
 | `labels_has_deleted` | `labels_has_deleted(labels: List[Int32], deleted: Dict[Int32, Bool]) -> Bool` | Return `True` if any level in `labels` is marked deleted. |
+| `is_left_level` | `is_left_level(lvl: Int32) -> Bool` | MetiTarski `SplitStack.sml:897`: left split levels are positive odd integers. |
+| `is_right_level` | `is_right_level(lvl: Int32) -> Bool` | MetiTarski `SplitStack.sml:898`: right split levels are positive even integers. |
 
 ## Bound library & audit { #axiom-bank-and-bound-audit }
 
@@ -393,25 +420,30 @@ counterexample was found.
 
 ### `RewriteSet` { #rewriteset .api-name }
 
-Indexed set of terminating unit rewrite rules (`lhs -> rhs`), label-subset hygienic.
+Indexed set of terminating ordered & unordered unit rewrite rules (`lhs -> rhs`),
+with rule inter-reduction (`Rewrite.sml:493-640`) and label-subset hygiene.
 
 | Method | Signature | Description |
 |---|---|---|
 | `__init__` | `__init__()` | Create an empty unit-demodulation rewrite index. |
-| `add_unit_eq` | `add_unit_eq(arena: TermArena, lit: Literal, pid: ProofId, labels: List[Int32]) raises -> Bool` | If `lit` is a positive orientable unit equality `l = r`, register it as a rewrite rule. |
+| `add_unit_eq` | `add_unit_eq(arena: TermArena, lit: Literal, pid: ProofId, labels: List[Int32]) raises -> Bool` | If `lit` is a positive unit equality `l = r`, register it as ordered or unordered rewrite rule(s). |
 | `purge_deleted` | `purge_deleted(arena: TermArena, splits: SplitStack) raises` | Remove rewrite rules whose split labels were popped. |
 | `rewrite_one_step` | `rewrite_one_step(mut arena: TermArena, lits: List[Literal], cl_labels: List[Int32], skip_pid: ProofId, poly_def_only: Bool = False) raises -> Optional[Tuple[List[Literal], ProofId]]` | Apply ONE matching rewrite rule (`rule.labels subset cl_labels`) to ONE subterm of `lits`. |
+| `is_clause_rewritable` | `is_clause_rewritable(mut arena: TermArena, lits: List[Literal], cl_labels: List[Int32], skip_pid: ProofId) raises -> Bool` | True iff any rule in `self` can rewrite a subterm in `lits` (`Active.sml:1124`). |
+| `reduce_rules` | `reduce_rules(mut arena: TermArena, mut proof: MTProof) raises -> List[ProofId]` | Inter-reduce existing rules in `self` (`Rewrite.sml:493-640`), recording valid `INF_EQUALITY` steps in `proof`. Returns the list of newly reduced rule `ProofId`s. |
 
 ### `UnitStore` { #unitstore .api-name }
 
-MetiTarski `Units.sml`: indexed ground + non-ground unit store for subsumption & literal deletion.
+MetiTarski `Units.sml`: indexed ground + non-ground unit store for subsumption & literal deletion,
+with full equality symmetry (`l = r` <-> `r = l`, `l != r` <-> `r != l`).
 
 | Method | Signature | Description |
 |---|---|---|
 | `__init__` | `__init__()` | Create an empty ground/non-ground unit literal index. |
-| `add` | `add(arena: TermArena, lit: Literal, pid: ProofId, labels: List[Int32]) raises` | Insert a unit literal with its proof ID and split labels. |
+| `add` | `add(mut arena: TermArena, lit: Literal, pid: ProofId, labels: List[Int32]) raises` | Register unit `lit` and (if `=`/`!=`) its symmetric counterpart (`Units.sml:40-48`). |
 | `purge_deleted` | `purge_deleted(arena: TermArena, splits: SplitStack) raises` | Remove unit entries whose split labels were popped. |
 | `check_literal` | `check_literal(arena: TermArena, lit: Literal, cl_labels: List[Int32]) raises -> Tuple[UInt8, ProofId]` | Check `lit` against active units (ground & non-ground) with `labels_subset`. |
+| `check_literal_cross_level` | `check_literal_cross_level(arena: TermArena, lit: Literal, cl_labels: List[Int32], splits: SplitStack) raises -> Tuple[UInt8, ProofId, List[Int32]]` | Check `lit` against deeper split-level active units (`not labels_subset(u.labels, cl_labels)`). |
 
 ### `sym_weight` { #sym_weight .api-name }
 
@@ -423,11 +455,18 @@ def sym_weight(arena: TermArena, sym: SymId, arity: Int = 1) -> Int
 
 </div>
 
-MetiTarski 2.4 non-uniform KBO symbol weights (`KnuthBendixOrder.sml`).
+MetiTarski 2.4 non-uniform KBO symbol weights (`KnuthBendixOrder.sml:43-91`).
 
-Note: Polynomial integer powers `X^k` use algebraic weight `5` so rational/Taylor bounds
-never outweigh special functions; user-defined special functions (`pow`, `cosec`, `j0`, ...)
-get proper dominance weights when `arity > 0`.
+Matches Original exactly:
+- `pow`: 5500
+- `arcsin`, `arccos`: 5000
+- `sin`, `cos`, `tan`, `j0`..`j10`: 3500
+- `log`: 3000
+- `ln`, `exp`, `sinh`, `cosh`, `tanh`, `arctan`, `sqrt`, `cbrt`, `nthrt`: 2500
+- `abs`: 2000
+- `/`: 175
+- Constants (`arity == 0`), algebraic ops, `min`, `max`, predicates, and unknown/user
+functions: 5 (user functions dominate via `subterm_coeff = 1000`).
 
 ### `sym_subterm_coeff` { #sym_subterm_coeff .api-name }
 
@@ -439,22 +478,30 @@ def sym_subterm_coeff(arena: TermArena, sym: SymId, arity: Int = 1) -> Int
 
 </div>
 
-MetiTarski 2.4 Ludwig-Waldmann subterm coefficients (`KnuthBendixOrder.sml`).
+MetiTarski 2.4 Ludwig-Waldmann subterm coefficients (`KnuthBendixOrder.sml:98-146`).
 
-Exact hierarchy: `pow` (10000) > user fns (1000) > `arcsin`/`arccos` (200, dominates `sqrt`)
-> standard special fns (100) > `abs`/`/`/algebraic ops (1).
+Exact hierarchy: `pow` (10000) > unknown/user functions (1000) > `arcsin`/`arccos` (200)
+> standard special fns & `j0`..`j10` (100) > `/`, `*`, `+`, `-`, `abs`, `min`, `max`, `^`,
+`<=`, `lgen`, `interval`, `=` (1).
 
 ### `sym_precedence` { #sym_precedence .api-name }
 
 <div class="api-signature" markdown="1">
 
 ```mojo
-def sym_precedence(arena: TermArena, a: SymId, b: SymId) -> Int
+def sym_precedence(
+    arena: TermArena,
+    a: SymId,
+    b: SymId,
+    arity_a: Int = -1,
+    arity_b: Int = -1,
+) -> Int
 ```
 
 </div>
 
-Total symbol precedence: special functions > div > algebraic ops > Skolems > constants.
+MetiTarski 2.4 `arityPrecedence` (`KnuthBendixOrder.sml:150-155`):
+compare arity first, then symbol name alphabetically (`Name.compare`).
 
 ### `kbo_compare` { #kbo_compare .api-name }
 
@@ -466,7 +513,7 @@ def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) -> Int
 
 </div>
 
-Iterative extended KBO comparison with subterm coefficients.
+Iterative extended KBO comparison with subterm coefficients (`KnuthBendixOrder.sml`).
 
 Returns `KBO_LESS` (-1), `KBO_EQUAL` (0), `KBO_GREATER` (1), or `KBO_INCOMPARABLE` (2).
 
@@ -480,10 +527,13 @@ def select_maximal_literals(arena: TermArena, lits: List[Literal]) -> List[Int]
 
 </div>
 
-Unsigned maximal literal selection (MetiTarski 2.4 `Clause.sml:180-183`).
+Unsigned maximal literal selection (`Clause.sml:159-194` `UnsignedLiteralOrder`).
 
-Ignores ground algebraic literals unless ALL literals in the clause are algebraic;
-among the remaining candidate literals, returns indices of KBO-maximal literals.
+- Ignores ground algebraic literals unless all non-label literals are algebraic.
+- If any negated 0-ary split label is present, forces selection of maximal negated labels.
+- Unpacks equality atoms `l = r` via `atomToTerms` into `[l, r]` while keeping non-equality
+atoms as `[atom]`, and keeps literals where at least one unpacked term is not strictly
+dominated by any term in the candidate pool.
 
 ## KBO comparison constants { #kbo-comparison-constants }
 

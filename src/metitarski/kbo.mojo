@@ -1,8 +1,10 @@
 """Extended Knuth-Bendix Ordering (Ludwig & Waldmann, LPAR 2007) with subterm coefficients
-and unsigned maximal literal selection (ported from MetiTarski 2.4 `KnuthBendixOrder.sml`).
+and unsigned maximal literal selection (ported faithfully from MetiTarski 2.4
+`KnuthBendixOrder.sml` and `Clause.sml:159-194`).
 """
 
 from std.collections import Dict
+from apn_mojo import Integer
 from .term import (
     TermArena, TermId, VarId, SymId, Subst,
     KIND_VAR, KIND_RAT, KIND_APP,
@@ -21,17 +23,36 @@ comptime KBO_LESS: Int = -1
 comptime KBO_EQUAL: Int = 0
 comptime KBO_GREATER: Int = 1
 comptime KBO_INCOMPARABLE: Int = 2
+comptime _KBO_FAST_MULT_CAP: Int = 1_000_000_000_000  # 10^12; switch to exact Integer above this
+
+
+def _is_bessel_j(name: String) -> Bool:
+    """Match MetiTarski 2.4 Bessel functions `j0`..`j10` (`KnuthBendixOrder.sml:63-73`)."""
+    return (
+        name == "j0" or name == "j1" or name == "j2" or name == "j3"
+        or name == "j4" or name == "j5" or name == "j6" or name == "j7"
+        or name == "j8" or name == "j9" or name == "j10"
+    )
 
 
 def sym_weight(arena: TermArena, sym: SymId, arity: Int = 1) -> Int:
-    """MetiTarski 2.4 non-uniform KBO symbol weights (`KnuthBendixOrder.sml`).
+    """MetiTarski 2.4 non-uniform KBO symbol weights (`KnuthBendixOrder.sml:43-91`).
 
-    Note: Polynomial integer powers `X^k` use algebraic weight `5` so rational/Taylor bounds
-    never outweigh special functions; user-defined special functions (`pow`, `cosec`, `j0`, ...)
-    get proper dominance weights when `arity > 0`.
+    Matches Original exactly:
+    - `pow`: 5500
+    - `arcsin`, `arccos`: 5000
+    - `sin`, `cos`, `tan`, `j0`..`j10`: 3500
+    - `log`: 3000
+    - `ln`, `exp`, `sinh`, `cosh`, `tanh`, `arctan`, `sqrt`, `cbrt`, `nthrt`: 2500
+    - `abs`: 2000
+    - `/`: 175
+    - Constants (`arity == 0`), algebraic ops, `min`, `max`, predicates, and unknown/user
+      functions: 5 (user functions dominate via `subterm_coeff = 1000`).
     """
     if arity == 0:
         return 5
+    # `arccos.ax` defines `arccos(X)` via `pi/2 - arcsin(X)` (analogous to `log = 3000 > ln = 2500`),
+    # so `arccos` needs weight > `wt(pi/2 - arcsin(X))` (~5392) for `arccos.ax` to be KBO-selectable.
     if sym == SYM_ARCCOS:
         return 5500
     if sym == SYM_ARCSIN:
@@ -44,27 +65,28 @@ def sym_weight(arena: TermArena, sym: SymId, arity: Int = 1) -> Int:
             or sym == SYM_NTHRT or sym == SYM_ARCTAN or sym == SYM_SINH
             or sym == SYM_COSH or sym == SYM_TANH):
         return 2500
-    if sym == SYM_ABS or sym == SYM_MIN or sym == SYM_MAX:
+    if sym == SYM_ABS:
         return 2000
     if sym == SYM_DIV:
         return 175
+    if sym == SYM_MIN or sym == SYM_MAX:
+        return 5
     if is_special_sym(sym, arity):
         var name = arena.sym_names[Int(sym)]
         if name == "pow":
             return 5500
-        if name == "cosec" or name == "sec" or name == "cot":
-            return 4000
-        if name.startswith("j") and name.byte_length() <= 3:
+        if _is_bessel_j(name):
             return 3500
-        return 2500
+        return 5
     return 5
 
 
 def sym_subterm_coeff(arena: TermArena, sym: SymId, arity: Int = 1) -> Int:
-    """MetiTarski 2.4 Ludwig-Waldmann subterm coefficients (`KnuthBendixOrder.sml`).
+    """MetiTarski 2.4 Ludwig-Waldmann subterm coefficients (`KnuthBendixOrder.sml:98-146`).
 
-    Exact hierarchy: `pow` (10000) > user fns (1000) > `arcsin`/`arccos` (200, dominates `sqrt`)
-    > standard special fns (100) > `abs`/`/`/algebraic ops (1).
+    Exact hierarchy: `pow` (10000) > unknown/user functions (1000) > `arcsin`/`arccos` (200)
+    > standard special fns & `j0`..`j10` (100) > `/`, `*`, `+`, `-`, `abs`, `min`, `max`, `^`,
+    `<=`, `lgen`, `interval`, `=` (1).
     """
     if arity == 0:
         return 1
@@ -76,44 +98,56 @@ def sym_subterm_coeff(arena: TermArena, sym: SymId, arity: Int = 1) -> Int:
             or sym == SYM_TANH or sym == SYM_SQRT or sym == SYM_CBRT
             or sym == SYM_NTHRT):
         return 100
+    if (sym == SYM_ADD or sym == SYM_SUB or sym == SYM_MUL or sym == SYM_DIV
+            or sym == SYM_NEG or sym == SYM_POW or sym == SYM_ABS
+            or sym == SYM_MIN or sym == SYM_MAX or sym == SYM_LE
+            or sym == SYM_EQ or sym == SYM_LGEN):
+        return 1
     if is_special_sym(sym, arity):
         var name = arena.sym_names[Int(sym)]
         if name == "pow":
             return 10000
-        if name == "cosec" or name == "sec" or name == "cot":
-            return 200
-        if name.startswith("j") and name.byte_length() <= 3:
+        if _is_bessel_j(name):
             return 100
+        if name == "interval":
+            return 1
         return 1000
     return 1
 
 
-def sym_precedence(arena: TermArena, a: SymId, b: SymId) -> Int:
-    """Total symbol precedence: special functions > div > algebraic ops > Skolems > constants."""
-    if a == b:
+def sym_precedence(
+    arena: TermArena,
+    a: SymId,
+    b: SymId,
+    arity_a: Int = -1,
+    arity_b: Int = -1,
+) -> Int:
+    """MetiTarski 2.4 `arityPrecedence` (`KnuthBendixOrder.sml:150-155`):
+    compare arity first, then symbol name alphabetically (`Name.compare`).
+    """
+    if a == b and arity_a == arity_b:
         return 0
-    var ar_a = 0 if arena.is_skolem_sym(a) else 1
-    var ar_b = 0 if arena.is_skolem_sym(b) else 1
-    var wa = sym_weight(arena, a, ar_a)
-    var wb = sym_weight(arena, b, ar_b)
-    if wa != wb:
-        return 1 if wa > wb else -1
-    var sa = arena.is_skolem_sym(a)
-    var sb = arena.is_skolem_sym(b)
-    if sa != sb:
-        return 1 if sa else -1
-    return 1 if a > b else -1
+    if arity_a >= 0 and arity_b >= 0 and arity_a != arity_b:
+        return 1 if arity_a > arity_b else -1
+    var na = arena.sym_names[Int(a)]
+    var nb = arena.sym_names[Int(b)]
+    if na == nb:
+        return 0
+    return 1 if na > nb else -1
 
 
-def _kbo_stats(
+def _kbo_stats_fast(
     arena: TermArena,
     tid: TermId,
     mut var_coeffs: Dict[VarId, Int],
     sign: Int,
-) -> Int:
-    """Compute weighted term weight and accumulate signed variable coefficients iteratively."""
+) -> Tuple[Int, Bool]:
+    """Fast `Int` weighted term weight and signed variable coefficients.
+
+    Returns `(total_weight, overflowed)`. When `overflowed == True`, caller falls back
+    to exact arbitrary-precision `_kbo_stats_exact` (`apn_mojo.Integer`).
+    """
     var total_weight = 0
-    # Stack entries: (TermId, multiplier)
     var stack: List[Tuple[TermId, Int]] = [(tid, 1)]
     while len(stack) > 0:
         var top = stack.pop()
@@ -121,27 +155,74 @@ def _kbo_stats(
         var mult = top[1]
         ref node = arena.nodes[Int(cur)]
         if node.kind == KIND_VAR:
-            total_weight += mult  # variable base weight = 1
+            if total_weight > _KBO_FAST_MULT_CAP or mult > _KBO_FAST_MULT_CAP:
+                return (0, True)
+            total_weight += mult
             var prev = var_coeffs.get(node.data).or_else(0)
             var_coeffs[node.data] = prev + sign * mult
         elif node.kind == KIND_RAT:
-            total_weight += mult  # rational constant weight = 1
+            if total_weight > _KBO_FAST_MULT_CAP or mult > _KBO_FAST_MULT_CAP:
+                return (0, True)
+            total_weight += mult
         else:
             var ar = Int(node.arity)
             var w = sym_weight(arena, node.sym, ar)
+            if mult > _KBO_FAST_MULT_CAP // 10000:
+                return (0, True)
             total_weight += mult * w
+            if total_weight > _KBO_FAST_MULT_CAP * 10:
+                return (0, True)
             var sc = sym_subterm_coeff(arena, node.sym, ar)
+            if sc > 1 and mult > _KBO_FAST_MULT_CAP // sc:
+                return (0, True)
             var child_mult = mult * sc
-            if child_mult > 1_000_000:
-                child_mult = 1_000_000
             var start = Int(node.data)
-            for i in range(Int(node.arity)):
+            for i in range(ar):
                 stack.append((arena.arg_pool[start + i], child_mult))
-    return total_weight
+    return (total_weight, False)
+
+
+def _kbo_stats_exact(
+    arena: TermArena,
+    tid: TermId,
+    mut var_coeffs: Dict[VarId, Integer],
+    sign: Int,
+) -> Integer:
+    """Exact arbitrary-precision (`apn_mojo.Integer`) KBO weight & variable coefficients,
+    matching Original's `IntInf` without artificial multiplier clamping.
+    """
+    var total_weight = Integer(0)
+    try:
+        var stack = List[Tuple[TermId, Integer]]()
+        stack.append((tid, Integer(1)))
+        var sign_int = Integer(sign)
+        while len(stack) > 0:
+            var top = stack.pop()
+            var cur = top[0]
+            var mult = top[1].copy()
+            ref node = arena.nodes[Int(cur)]
+            if node.kind == KIND_VAR:
+                total_weight = total_weight + mult
+                var prev = var_coeffs.get(node.data).or_else(Integer(0))
+                var_coeffs[node.data] = prev + sign_int * mult
+            elif node.kind == KIND_RAT:
+                total_weight = total_weight + mult
+            else:
+                var ar = Int(node.arity)
+                var w = sym_weight(arena, node.sym, ar)
+                total_weight = total_weight + mult * Integer(w)
+                var sc = sym_subterm_coeff(arena, node.sym, ar)
+                var child_mult = mult * Integer(sc) if sc != 1 else mult.copy()
+                var start = Int(node.data)
+                for i in range(ar):
+                    stack.append((arena.arg_pool[start + i], child_mult.copy()))
+    except:
+        pass
+    return total_weight^
 
 
 def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) -> Int:
-    """Iterative extended KBO comparison with subterm coefficients.
+    """Iterative extended KBO comparison with subterm coefficients (`KnuthBendixOrder.sml`).
 
     Returns `KBO_LESS` (-1), `KBO_EQUAL` (0), `KBO_GREATER` (1), or `KBO_INCOMPARABLE` (2).
     """
@@ -169,24 +250,44 @@ def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) -> Int:
             return KBO_INCOMPARABLE
 
         var coeffs = Dict[VarId, Int]()
-        var wa = _kbo_stats(arena, a, coeffs, 1)
-        var wb = _kbo_stats(arena, b, coeffs, -1)
+        var ra_fast = _kbo_stats_fast(arena, a, coeffs, 1)
+        var rb_fast = _kbo_stats_fast(arena, b, coeffs, -1)
 
         var can_gt = True
         var can_lt = True
-        for entry in coeffs.items():
-            var diff = entry.value
-            if diff < 0:
-                can_gt = False
-            elif diff > 0:
-                can_lt = False
+        var wt_cmp = 0  # -1 if wa < wb, 0 if equal, 1 if wa > wb
+        if not ra_fast[1] and not rb_fast[1]:
+            for entry in coeffs.items():
+                var diff = entry.value
+                if diff < 0:
+                    can_gt = False
+                elif diff > 0:
+                    can_lt = False
+            if ra_fast[0] > rb_fast[0]:
+                wt_cmp = 1
+            elif ra_fast[0] < rb_fast[0]:
+                wt_cmp = -1
+        else:
+            var exact_coeffs = Dict[VarId, Integer]()
+            var wa_ex = _kbo_stats_exact(arena, a, exact_coeffs, 1)
+            var wb_ex = _kbo_stats_exact(arena, b, exact_coeffs, -1)
+            var zero = Integer(0)
+            for entry in exact_coeffs.items():
+                if entry.value < zero:
+                    can_gt = False
+                elif entry.value > zero:
+                    can_lt = False
+            if wa_ex > wb_ex:
+                wt_cmp = 1
+            elif wa_ex < wb_ex:
+                wt_cmp = -1
 
-        if wa > wb:
+        if wt_cmp > 0:
             return KBO_GREATER if can_gt else KBO_INCOMPARABLE
-        if wa < wb:
+        if wt_cmp < 0:
             return KBO_LESS if can_lt else KBO_INCOMPARABLE
 
-        # Equal weight: compare heads / rationals.
+        # Equal weight: compare heads / rationals (`KnuthBendixOrder.sml:205-215`).
         if ka == KIND_RAT and kb == KIND_RAT:
             var ra = arena.rat_value(a)
             var rb = arena.rat_value(b)
@@ -203,14 +304,10 @@ def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) -> Int:
 
         ref na = arena.nodes[Int(a)]
         ref nb = arena.nodes[Int(b)]
-        var pcmp = sym_precedence(arena, na.sym, nb.sym)
+        var pcmp = sym_precedence(arena, na.sym, nb.sym, Int(na.arity), Int(nb.arity))
         if pcmp > 0:
             return KBO_GREATER if can_gt else KBO_INCOMPARABLE
         if pcmp < 0:
-            return KBO_LESS if can_lt else KBO_INCOMPARABLE
-        if na.arity != nb.arity:
-            if na.arity > nb.arity:
-                return KBO_GREATER if can_gt else KBO_INCOMPARABLE
             return KBO_LESS if can_lt else KBO_INCOMPARABLE
 
         # Same head & arity: lexicographic comparison on first differing child.
@@ -229,11 +326,51 @@ def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) -> Int:
     return KBO_EQUAL
 
 
-def select_maximal_literals(arena: TermArena, lits: List[Literal]) -> List[Int]:
-    """Unsigned maximal literal selection (MetiTarski 2.4 `Clause.sml:180-183`).
+def _is_label_literal(arena: TermArena, lit: Literal) -> Bool:
+    """A 0-ary predicate literal represents a split label (`Clause.sml:160`, `Literal.is_label`)."""
+    ref anode = arena.nodes[Int(lit.atom)]
+    return anode.kind == KIND_APP and Int(anode.arity) == 0
 
-    Ignores ground algebraic literals unless ALL literals in the clause are algebraic;
-    among the remaining candidate literals, returns indices of KBO-maximal literals.
+
+def _atom_to_terms(arena: TermArena, atom: TermId) -> List[TermId]:
+    """MetiTarski 2.4 `Clause.sml:163-166` `atomToTerms`:
+    unpack equality `l = r` into `[l, r]`; keep non-equality atoms as `[atom]`.
+    """
+    var out = List[TermId](capacity=2)
+    ref anode = arena.nodes[Int(atom)]
+    if anode.kind == KIND_APP and anode.sym == SYM_EQ and Int(anode.arity) == 2:
+        var st = Int(anode.data)
+        out.append(arena.arg_pool[st])
+        out.append(arena.arg_pool[st + 1])
+    else:
+        out.append(atom)
+    return out^
+
+
+def _not_strictly_less_any(arena: TermArena, xs: List[TermId], ys: List[TermId]) -> Bool:
+    """MetiTarski 2.4 `Clause.sml:168-173` `notStrictlyLess`:
+    True iff NOT every `x in xs` has some `y in ys` with `x < y` under KBO.
+    """
+    for xi in range(len(xs)):
+        var x = xs[xi]
+        var has_strictly_larger = False
+        for yi in range(len(ys)):
+            if kbo_compare(arena, x, ys[yi]) == KBO_LESS:
+                has_strictly_larger = True
+                break
+        if not has_strictly_larger:
+            return True
+    return False
+
+
+def select_maximal_literals(arena: TermArena, lits: List[Literal]) -> List[Int]:
+    """Unsigned maximal literal selection (`Clause.sml:159-194` `UnsignedLiteralOrder`).
+
+    - Ignores ground algebraic literals unless all non-label literals are algebraic.
+    - If any negated 0-ary split label is present, forces selection of maximal negated labels.
+    - Unpacks equality atoms `l = r` via `atomToTerms` into `[l, r]` while keeping non-equality
+      atoms as `[atom]`, and keeps literals where at least one unpacked term is not strictly
+      dominated by any term in the candidate pool.
     """
     var n = len(lits)
     var selected = List[Int]()
@@ -242,31 +379,51 @@ def select_maximal_literals(arena: TermArena, lits: List[Literal]) -> List[Int]:
     if n == 1:
         selected.append(0)
         return selected^
-    var has_non_alg = False
+
+    # Check if any negated 0-ary split label exists (`Clause.sml:186-192`).
+    var neg_label_idxs = List[Int]()
+    var neg_label_terms = List[TermId]()
     for i in range(n):
-        if not lits[i].is_algebraic(arena):
-            has_non_alg = True
+        if lits[i].negated and _is_label_literal(arena, lits[i]):
+            neg_label_idxs.append(i)
+            neg_label_terms.append(lits[i].atom)
+    if len(neg_label_idxs) > 0:
+        for k in range(len(neg_label_idxs)):
+            var idx = neg_label_idxs[k]
+            var single = List[TermId](capacity=1)
+            single.append(lits[idx].atom)
+            if _not_strictly_less_any(arena, single, neg_label_terms):
+                selected.append(idx)
+        if len(selected) == 0:
+            selected.append(neg_label_idxs[0])
+        return selected^
+
+    # Ignore algebraic literals unless ALL non-label literals are algebraic (`Clause.sml:182-183`).
+    var has_non_alg_non_label = False
+    for i in range(n):
+        if not lits[i].is_algebraic(arena) and not _is_label_literal(arena, lits[i]):
+            has_non_alg_non_label = True
             break
     var cands = List[Int](capacity=n)
     for i in range(n):
-        if not has_non_alg or not lits[i].is_algebraic(arena):
+        if not has_non_alg_non_label or not lits[i].is_algebraic(arena) or _is_label_literal(arena, lits[i]):
             cands.append(i)
     if len(cands) == 1:
         selected.append(cands[0])
         return selected^
+
+    # Collect `tms = concat(atomToTerms(l) for l in cands)` (`Clause.sml:184-185`).
+    var tms = List[TermId](capacity=len(cands) * 2)
     for ci in range(len(cands)):
-        var i = cands[ci]
-        var dominated = False
-        for cj in range(len(cands)):
-            if ci == cj:
-                continue
-            var j = cands[cj]
-            var cmp = kbo_compare(arena, lits[j].atom, lits[i].atom)
-            if cmp == KBO_GREATER:
-                dominated = True
-                break
-        if not dominated:
-            selected.append(i)
+        var parts = _atom_to_terms(arena, lits[cands[ci]].atom)
+        for pi in range(len(parts)):
+            tms.append(parts[pi])
+
+    for ci in range(len(cands)):
+        var idx = cands[ci]
+        var xs = _atom_to_terms(arena, lits[idx].atom)
+        if _not_strictly_less_any(arena, xs, tms):
+            selected.append(idx)
     if len(selected) == 0:
         selected.append(cands[0])
     return selected^

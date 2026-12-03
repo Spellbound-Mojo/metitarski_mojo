@@ -21,7 +21,10 @@ from metitarski.arith import (
 )
 from metitarski.rcf import RCFEngine, RCF_UNSAT, sturm_deduce_sf_bounds
 from metitarski.axioms import AxiomDef, auto_include_axioms
-from metitarski.prover import _collect_nonvar_subterms, _replace_subterm
+from metitarski.prover import (
+    _collect_nonvar_subterms, _replace_subterm,
+    _collect_nonvar_subterm_paths, _replace_at_path,
+)
 
 
 # Exact `judgment_shell.DependencyClass` codes (matching `judgment_shell/dependency_class.mojo`).
@@ -172,21 +175,27 @@ def _verify_resolve_step(
                 continue
             if arena.nodes[Int(lg.atom)].sym != arena.nodes[Int(lp.atom)].sym:
                 continue
-            var subst = Subst()
-            if not arena.unify(lg.atom, lp.atom, subst):
-                continue
-            var res = List[Literal](capacity=len(p0) + len(p1_ren) - 2)
-            for k in range(len(p0)):
-                if k != i:
-                    res.append(Literal(p0[k].negated, arena.apply_subst(p0[k].atom, subst)))
-            for k in range(len(p1_ren)):
-                if k != j:
-                    res.append(Literal(p1_ren[k].negated, arena.apply_subst(p1_ren[k].atom, subst)))
-            if _lits_key(res) == expected_key:
-                return True
-            var simp = simplify_clause_arith(arena, res)
-            if simp and _lits_key(simp.value()) == expected_key:
-                return True
+            var lp_atoms: List[TermId] = [lp.atom]
+            if arena.nodes[Int(lp.atom)].sym == SYM_EQ and Int(arena.nodes[Int(lp.atom)].arity) == 2:
+                var sym_eq = arena.mk_binary(SYM_EQ, arena.arg(lp.atom, 1), arena.arg(lp.atom, 0))
+                if sym_eq != lp.atom:
+                    lp_atoms.append(sym_eq)
+            for la_i in range(len(lp_atoms)):
+                var subst = Subst()
+                if not arena.unify(lg.atom, lp_atoms[la_i], subst):
+                    continue
+                var res = List[Literal](capacity=len(p0) + len(p1_ren) - 2)
+                for k in range(len(p0)):
+                    if k != i:
+                        res.append(Literal(p0[k].negated, arena.apply_subst(p0[k].atom, subst)))
+                for k in range(len(p1_ren)):
+                    if k != j:
+                        res.append(Literal(p1_ren[k].negated, arena.apply_subst(p1_ren[k].atom, subst)))
+                if _lits_key(res) == expected_key:
+                    return True
+                var simp = simplify_clause_arith(arena, res)
+                if simp and _lits_key(simp.value()) == expected_key:
+                    return True
     return False
 
 
@@ -196,7 +205,9 @@ def _verify_paramod_step(
     tgt_lits: List[Literal],
     expected_key: String,
 ) raises -> Bool:
-    """Independently check whether paramodulating a positive equation from `eq_lits` into `tgt_lits` yields `expected_key`."""
+    """Independently check whether paramodulating a positive equation from `eq_lits` into `tgt_lits`
+    (either at a single subterm path or across all occurrences of the unified subterm) yields `expected_key`.
+    """
     var c_eq = Clause(0, eq_lits.copy(), List[Int32](), False, 0.0, 0)
     var e_ren = rename_clause_apart(arena, c_eq)
     for ei in range(len(e_ren)):
@@ -212,31 +223,72 @@ def _verify_paramod_step(
             if arena.is_var(from_t):
                 continue
             for ti in range(len(tgt_lits)):
-                var subs = _collect_nonvar_subterms(arena, tgt_lits[ti].atom)
-                for si in range(len(subs)):
-                    var sub = subs[si]
+                var sub_paths = _collect_nonvar_subterm_paths(arena, tgt_lits[ti].atom)
+                for si in range(len(sub_paths)):
+                    ref path = sub_paths[si][0]
+                    var sub = sub_paths[si][1]
                     if arena.nodes[Int(sub)].sym != arena.nodes[Int(from_t)].sym:
                         continue
                     var subst = Subst()
                     if not arena.unify(from_t, sub, subst):
                         continue
-                    var repl = _replace_subterm(
-                        arena,
-                        arena.apply_subst(tgt_lits[ti].atom, subst),
-                        arena.apply_subst(sub, subst),
-                        arena.apply_subst(to_t, subst),
-                    )
-                    var out = List[Literal](capacity=len(e_ren) + len(tgt_lits) - 1)
-                    out.append(Literal(tgt_lits[ti].negated, repl))
-                    for k in range(len(tgt_lits)):
-                        if k != ti:
-                            out.append(Literal(tgt_lits[k].negated, arena.apply_subst(tgt_lits[k].atom, subst)))
-                    for k in range(len(e_ren)):
-                        if k != ei:
-                            out.append(Literal(e_ren[k].negated, arena.apply_subst(e_ren[k].atom, subst)))
-                    var simp = simplify_clause_arith(arena, out)
-                    if simp and _lits_key(simp.value()) == expected_key:
-                        return True
+                    var tgt_sub_atom = arena.apply_subst(tgt_lits[ti].atom, subst)
+                    var sub_inst = arena.apply_subst(sub, subst)
+                    var to_inst = arena.apply_subst(to_t, subst)
+                    var repl_variants: List[TermId] = [
+                        _replace_at_path(arena, tgt_sub_atom, path, to_inst),
+                        _replace_subterm(arena, tgt_sub_atom, sub_inst, to_inst),
+                    ]
+                    for vi in range(len(repl_variants)):
+                        var out = List[Literal](capacity=len(e_ren) + len(tgt_lits) - 1)
+                        out.append(Literal(tgt_lits[ti].negated, repl_variants[vi]))
+                        for k in range(len(tgt_lits)):
+                            if k != ti:
+                                out.append(Literal(tgt_lits[k].negated, arena.apply_subst(tgt_lits[k].atom, subst)))
+                        for k in range(len(e_ren)):
+                            if k != ei:
+                                out.append(Literal(e_ren[k].negated, arena.apply_subst(e_ren[k].atom, subst)))
+                        if _lits_key(out) == expected_key:
+                            return True
+                        var simp = simplify_clause_arith(arena, out)
+                        if simp and _lits_key(simp.value()) == expected_key:
+                            return True
+    return False
+
+
+def _verify_neq_conv_step(
+    mut arena: TermArena,
+    p0: List[Literal],
+    expected_key: String,
+) raises -> Bool:
+    """Independently check whether using an in-clause negative equality `~(l = r)` to rewrite
+    a sibling literal in `p0` yields `expected_key` (`Rewrite.sml:272-397` `mkNeqConvs`).
+    """
+    for ni in range(len(p0)):
+        ref nlit = p0[ni]
+        if not nlit.negated or not arena.is_app(nlit.atom) or arena.nodes[Int(nlit.atom)].sym != SYM_EQ:
+            continue
+        if Int(arena.nodes[Int(nlit.atom)].arity) != 2:
+            continue
+        var l = arena.arg(nlit.atom, 0)
+        var r = arena.arg(nlit.atom, 1)
+        var dirs: List[Tuple[TermId, TermId]] = [(l, r), (r, l)]
+        for d in range(2):
+            var from_t = dirs[d][0]
+            var to_t = dirs[d][1]
+            for ki in range(len(p0)):
+                if ki == ni:
+                    continue
+                var new_atom = _replace_subterm(arena, p0[ki].atom, from_t, to_t)
+                if new_atom == p0[ki].atom:
+                    continue
+                var out = p0.copy()
+                out[ki] = Literal(p0[ki].negated, new_atom)
+                if _lits_key(out) == expected_key:
+                    return True
+                var simp = simplify_clause_arith(arena, out)
+                if simp and _lits_key(simp.value()) == expected_key:
+                    return True
     return False
 
 
@@ -263,6 +315,8 @@ def _verify_factor_step(
             for k in range(len(p0)):
                 if k != j:
                     out.append(Literal(p0[k].negated, arena.apply_subst(p0[k].atom, subst)))
+            if _lits_key(out) == expected_key:
+                return True
             var simp = simplify_clause_arith(arena, out)
             if simp and _lits_key(simp.value()) == expected_key:
                 return True
@@ -387,12 +441,19 @@ def reconstruct_recipe(
             dep_flags[DEP_CORE] = True
 
         elif st.rule == INF_EQUALITY:
-            if len(st.parents) != 2:
-                return _fail_recipe(String("Step ", Int(st.id), ": INF_EQUALITY requires exactly 2 parents"))
-            var p0 = verified_lits[st.parents[0]].copy()
-            var p1 = verified_lits[st.parents[1]].copy()
-            if not _verify_paramod_step(arena, p0, p1, exp_key):
-                return _fail_recipe(String("Step ", Int(st.id), ": INF_EQUALITY paramodulation check failed"))
+            if st.note == "neq_conv":
+                if len(st.parents) != 1:
+                    return _fail_recipe(String("Step ", Int(st.id), ": INF_EQUALITY neq_conv requires 1 parent"))
+                var p0 = verified_lits[st.parents[0]].copy()
+                if not _verify_neq_conv_step(arena, p0, exp_key):
+                    return _fail_recipe(String("Step ", Int(st.id), ": INF_EQUALITY neq_conv check failed"))
+            else:
+                if len(st.parents) != 2:
+                    return _fail_recipe(String("Step ", Int(st.id), ": INF_EQUALITY requires exactly 2 parents"))
+                var p0 = verified_lits[st.parents[0]].copy()
+                var p1 = verified_lits[st.parents[1]].copy()
+                if not _verify_paramod_step(arena, p0, p1, exp_key):
+                    return _fail_recipe(String("Step ", Int(st.id), ": INF_EQUALITY paramodulation check failed"))
             ops.append(RecipeOp(OP_PARAMOD, st.id, st.parents.copy(), st.conclusion.copy(), DEP_CORE, st.note))
             dep_flags[DEP_CORE] = True
 
@@ -418,20 +479,28 @@ def reconstruct_recipe(
             if len(st.parents) != 1:
                 return _fail_recipe(String("Step ", Int(st.id), ": INF_SPLIT requires 1 parent"))
             var p0 = verified_lits[st.parents[0]].copy()
-            var branches: List[List[Literal]]
-            if st.note == "equals_split":
-                branches = equals_split_clause(arena, p0)
-            elif st.note == "square_split":
-                branches = square_split_clause(arena, p0)
-            elif st.note == "quotient_split":
-                branches = quotient_zero_split_clause(arena, p0)
-            else:
-                branches = product_split_clause(arena, p0)
             var matched = False
-            for bi in range(len(branches)):
-                var simp = simplify_clause_arith(arena, branches[bi])
-                if simp and _lits_key(simp.value()) == exp_key:
-                    matched = True
+            for li in range(len(p0)):
+                var single: List[Literal] = [p0[li]]
+                var branches: List[List[Literal]]
+                if st.note == "equals_split":
+                    branches = equals_split_clause(arena, single)
+                elif st.note == "square_split":
+                    branches = square_split_clause(arena, single)
+                elif st.note == "quotient_split":
+                    branches = quotient_zero_split_clause(arena, single)
+                else:
+                    branches = product_split_clause(arena, single)
+                for bi in range(len(branches)):
+                    var full_br = branches[bi].copy()
+                    for k in range(len(p0)):
+                        if k != li:
+                            full_br.append(p0[k])
+                    var simp = simplify_clause_arith(arena, full_br)
+                    if simp and _lits_key(simp.value()) == exp_key:
+                        matched = True
+                        break
+                if matched:
                     break
             if not matched:
                 return _fail_recipe(String("Step ", Int(st.id), ": INF_SPLIT does not match any split branch"))

@@ -6,12 +6,13 @@ from metitarski import (
     TermArena, Prover, ProverConfig, ProveResult, prove_staged, parse_tptp_file,
     STATUS_PROVED, STATUS_EXHAUSTED, STATUS_LIMIT, STATUS_COUNTEREXAMPLE,
 )
+from metitarski.tptp import format_tstp_proof, parse_smt2_file, ParsedProblem
 
 
 def main() raises:
     var args = argv()
     if len(args) < 2:
-        print("Usage: metit_bench [--time SEC] [--tlimit MS] [--tptp-root DIR] [--auto-axioms] [--parse-only] <file1.tptp> ...")
+        print("Usage: metit_bench [--time SEC] [--tlimit MS] [--tptp-root DIR] [--auto-axioms] [--parse-only] [--tstp] [--stats] [--trace] <file1.tptp|file1.smt2> ...")
         return
 
     var time_ms = 10_000
@@ -20,6 +21,7 @@ def main() raises:
     var force_auto = False
     var parse_only = False
     var show_stats = False
+    var show_tstp = False
     var trace = False
     var files = List[String]()
     var i = 1
@@ -43,6 +45,9 @@ def main() raises:
         elif a == "--stats":
             show_stats = True
             i += 1
+        elif a == "--tstp":
+            show_tstp = True
+            i += 1
         elif a == "--trace":
             trace = True
             i += 1
@@ -62,7 +67,13 @@ def main() raises:
         var t0 = perf_counter_ns()
         try:
             var arena = TermArena()
-            var parsed = parse_tptp_file(arena, path, tptp_root)
+            var parsed: ParsedProblem
+            if path.endswith(".smt2"):
+                parsed = parse_smt2_file(arena, path)
+            else:
+                parsed = parse_tptp_file(arena, path, tptp_root)
+            for wi in range(len(parsed.warnings)):
+                print("  ", parsed.warnings[wi])
             if parse_only:
                 var dt_ms = Float64(perf_counter_ns() - t0) / 1.0e6
                 print(
@@ -149,6 +160,8 @@ def main() raises:
                 "| sturm:", res.rcf_stats.sturm_unsats,
                 "| ax:", len(parsed.axioms),
             )
+            if show_tstp and res.is_proved():
+                print(format_tstp_proof(arena, parsed.name, res.proof, res.proof_root))
             if show_stats:
                 print(
                     "  STATS | gen:", res.clauses_generated,

@@ -1,18 +1,19 @@
-"""Ordered unit rewriting / demodulation (`RewriteSet`, ported from MetiTarski `Rewrite.sml`)
-and non-ground unit reduction (`UnitStore`, ported from MetiTarski `Units.sml`).
+"""Ordered & unordered unit rewriting / demodulation (`RewriteSet`, ported from MetiTarski `Rewrite.sml`),
+in-clause negative-equality rewriting (`mk_neq_convs`), and non-ground unit reduction (`UnitStore`,
+ported from MetiTarski `Units.sml`).
 
-Both structures are strictly label-subset hygienic (`labels_subset`) with `SplitStack`
-and strictly iterative (zero recursion). Every demodulation or unit-deletion step emits
-an exact `INF_EQUALITY` or `INF_RESOLVE` proof step independently checkable by `reconstruct.mojo`.
+Both structures are strictly label-hygienic with `SplitStack` and strictly iterative (zero recursion).
+Every demodulation, rule inter-reduction, `neq_conv`, or unit-deletion step emits an exact
+`INF_EQUALITY` or `INF_RESOLVE` proof step independently checkable by `reconstruct.mojo`.
 """
 
 from std.collections import Dict
 from .term import (
     TermArena, TermId, SymId, VarId, Subst,
-    KIND_VAR, KIND_APP, SYM_EQ, SYM_MUL, SYM_SQRT, SYM_ABS, is_special_sym,
+    KIND_VAR, KIND_APP, SYM_EQ, SYM_ABS, is_special_sym,
 )
-from .clause import Literal, ProofId
-from .kbo import kbo_compare, KBO_GREATER
+from .clause import Literal, ProofId, MTProof, INF_EQUALITY
+from .kbo import kbo_compare, KBO_GREATER, KBO_LESS
 from .split_stack import SplitStack, labels_subset
 
 
@@ -133,19 +134,97 @@ def _collect_subterms_preorder(arena: TermArena, root: TermId) -> List[TermId]:
     return out^
 
 
+def _collect_arg_subterms_preorder(arena: TermArena, atom: TermId) -> List[TermId]:
+    """Iterative preorder collection of distinct non-variable subterms strictly inside `atom`'s arguments."""
+    var out = List[TermId]()
+    if not arena.is_app(atom):
+        return out^
+    var seen = Dict[TermId, Bool]()
+    var stack = List[TermId]()
+    var astart = Int(arena.nodes[Int(atom)].data)
+    var aarity = Int(arena.nodes[Int(atom)].arity)
+    for i in range(aarity - 1, -1, -1):
+        stack.append(arena.arg_pool[astart + i])
+    while len(stack) > 0:
+        var cur = stack.pop()
+        if cur in seen:
+            continue
+        seen[cur] = True
+        if arena.nodes[Int(cur)].kind == KIND_APP:
+            out.append(cur)
+            var start = Int(arena.nodes[Int(cur)].data)
+            for i in range(Int(arena.nodes[Int(cur)].arity) - 1, -1, -1):
+                stack.append(arena.arg_pool[start + i])
+    return out^
+
+
+def rewrite_neq_convs_one_step(
+    mut arena: TermArena,
+    lits: List[Literal],
+) raises -> Optional[List[Literal]]:
+    """MetiTarski `Rewrite.sml:272-397` `mkNeqConvs`:
+    use an orientable negative equality `~(l = r)` within a clause to rewrite its sibling literals
+    (replacing the KBO-larger side by the KBO-smaller side). Returns `Some(new_lits)` if changed.
+    """
+    if len(lits) < 2:
+        return None
+    for ni in range(len(lits)):
+        ref nlit = lits[ni]
+        if not nlit.negated or not arena.is_app(nlit.atom) or arena.nodes[Int(nlit.atom)].sym != SYM_EQ:
+            continue
+        if Int(arena.nodes[Int(nlit.atom)].arity) != 2:
+            continue
+        var l = arena.arg(nlit.atom, 0)
+        var r = arena.arg(nlit.atom, 1)
+        if l == r:
+            continue
+        var cmp = kbo_compare(arena, l, r)
+        var from_t: TermId
+        var to_t: TermId
+        if cmp == KBO_GREATER:
+            from_t = l
+            to_t = r
+        elif cmp == KBO_LESS:
+            from_t = r
+            to_t = l
+        else:
+            continue
+        # Rewrite the first sibling literal containing `from_t`.
+        for ki in range(len(lits)):
+            if ki == ni:
+                continue
+            var orig_atom = lits[ki].atom
+            var new_atom = _replace_one_subterm(arena, orig_atom, from_t, to_t)
+            if new_atom != orig_atom:
+                var out = lits.copy()
+                out[ki] = Literal(lits[ki].negated, new_atom)
+                return out^
+    return None
+
+
 struct RewriteRule(Copyable, Movable):
     var lhs: TermId
     var rhs: TermId
     var pid: ProofId
     var labels: List[Int32]
     var is_def: Bool
+    var ordered: Bool
 
-    def __init__(out self, lhs: TermId, rhs: TermId, pid: ProofId, var labels: List[Int32], is_def: Bool):
+    def __init__(
+        out self,
+        lhs: TermId,
+        rhs: TermId,
+        pid: ProofId,
+        var labels: List[Int32],
+        is_def: Bool,
+        ordered: Bool = True,
+    ):
         self.lhs = lhs
         self.rhs = rhs
         self.pid = pid
         self.labels = labels^
         self.is_def = is_def
+        self.ordered = ordered
 
     def __init__(out self, *, copy: Self):
         self.lhs = copy.lhs
@@ -153,17 +232,40 @@ struct RewriteRule(Copyable, Movable):
         self.pid = copy.pid
         self.labels = copy.labels.copy()
         self.is_def = copy.is_def
+        self.ordered = copy.ordered
 
 
 struct RewriteSet(Movable):
-    """Indexed set of terminating unit rewrite rules (`lhs -> rhs`), label-subset hygienic."""
+    """Indexed set of terminating ordered & unordered unit rewrite rules (`lhs -> rhs`),
+    with rule inter-reduction (`Rewrite.sml:493-640`) and label-subset hygiene.
+    """
 
     var rules: List[RewriteRule]
     var by_sym: Dict[SymId, List[Int]]
+    var needs_reduce: Bool
 
     def __init__(out self):
         self.rules = List[RewriteRule]()
         self.by_sym = Dict[SymId, List[Int]]()
+        self.needs_reduce = False
+
+    def _rebuild_index(mut self, arena: TermArena) raises:
+        self.by_sym.clear()
+        for i in range(len(self.rules)):
+            var sym = arena.nodes[Int(self.rules[i].lhs)].sym
+            if sym not in self.by_sym:
+                self.by_sym[sym] = List[Int]()
+            self.by_sym[sym].append(i)
+
+    def _has_dup_rule(self, arena: TermArena, lhs: TermId, rhs: TermId, labels: List[Int32]) raises -> Bool:
+        var lsym = arena.nodes[Int(lhs)].sym
+        if lsym in self.by_sym:
+            ref bucket = self.by_sym[lsym]
+            for i in range(len(bucket)):
+                ref ex = self.rules[bucket[i]]
+                if ex.lhs == lhs and ex.rhs == rhs and labels_subset(ex.labels, labels):
+                    return True
+        return False
 
     def _insert_rule(mut self, arena: TermArena, var r: RewriteRule) raises:
         var sym = arena.nodes[Int(r.lhs)].sym
@@ -173,6 +275,49 @@ struct RewriteSet(Movable):
             self.by_sym[sym] = List[Int]()
         self.by_sym[sym].append(idx)
 
+    def _add_oriented_pair(
+        mut self,
+        arena: TermArena,
+        l: TermId,
+        r: TermId,
+        pid: ProofId,
+        labels: List[Int32],
+    ) raises -> Bool:
+        """Orient `(l, r)` via KBO (or `is_def_expansion`, or unordered both directions) and insert."""
+        if l == r:
+            return False
+        var cmp = kbo_compare(arena, l, r)
+        if cmp == KBO_GREATER and arena.is_app(l) and _vars_subset(arena, r, l):
+            if self._has_dup_rule(arena, l, r, labels):
+                return False
+            self._insert_rule(arena, RewriteRule(l, r, pid, labels.copy(), is_def_expansion(arena, l, r), ordered=True))
+            return True
+        if cmp == KBO_LESS and arena.is_app(r) and _vars_subset(arena, l, r):
+            if self._has_dup_rule(arena, r, l, labels):
+                return False
+            self._insert_rule(arena, RewriteRule(r, l, pid, labels.copy(), is_def_expansion(arena, r, l), ordered=True))
+            return True
+        if is_def_expansion(arena, l, r):
+            if self._has_dup_rule(arena, l, r, labels):
+                return False
+            self._insert_rule(arena, RewriteRule(l, r, pid, labels.copy(), True, ordered=True))
+            return True
+        if is_def_expansion(arena, r, l):
+            if self._has_dup_rule(arena, r, l, labels):
+                return False
+            self._insert_rule(arena, RewriteRule(r, l, pid, labels.copy(), True, ordered=True))
+            return True
+        # KBO-incomparable: register unordered rules in both valid directions (`Rewrite.sml:195-200`),
+        # checked dynamically per matched instance (`kbo_compare(sub, repl) == KBO_GREATER`)!
+        var added = False
+        if arena.is_app(l) and _vars_subset(arena, r, l) and not self._has_dup_rule(arena, l, r, labels):
+            self._insert_rule(arena, RewriteRule(l, r, pid, labels.copy(), False, ordered=False))
+            added = True
+        if arena.is_app(r) and _vars_subset(arena, l, r) and not self._has_dup_rule(arena, r, l, labels):
+            self._insert_rule(arena, RewriteRule(r, l, pid, labels.copy(), False, ordered=False))
+            added = True
+        return added
+
     def add_unit_eq(
         mut self,
         arena: TermArena,
@@ -180,71 +325,60 @@ struct RewriteSet(Movable):
         pid: ProofId,
         labels: List[Int32],
     ) raises -> Bool:
-        """If `lit` is a positive orientable unit equality `l = r`, register it as a rewrite rule."""
+        """If `lit` is a positive unit equality `l = r`, register it as ordered or unordered rewrite rule(s)."""
         if lit.negated or not arena.is_app(lit.atom) or arena.nodes[Int(lit.atom)].sym != SYM_EQ:
             return False
         var l = arena.arg(lit.atom, 0)
         var r = arena.arg(lit.atom, 1)
-        if l == r:
-            return False
-        # Orient via KBO first so termination is guaranteed and rules like
-        # `besselJ(1, X) = j1(X)` are never reversed; fall back to `is_def_expansion`
-        # only when KBO returns incomparable.
-        var orient_l = False
-        var orient_r = False
-        var is_def = False
-        var cmp = kbo_compare(arena, l, r)
-        if cmp == KBO_GREATER and arena.is_app(l) and _vars_subset(arena, r, l):
-            orient_l = True
-            is_def = is_def_expansion(arena, l, r)
-        elif cmp == -1 and arena.is_app(r) and _vars_subset(arena, l, r):
-            orient_r = True
-            is_def = is_def_expansion(arena, r, l)
-        elif is_def_expansion(arena, l, r):
-            orient_l = True
-            is_def = True
-        elif is_def_expansion(arena, r, l):
-            orient_r = True
-            is_def = True
-        if not orient_l and not orient_r:
-            return False
-        var lhs = l if orient_l else r
-        var rhs = r if orient_l else l
-        # Allow `lar == 0` (Skolem/const equalities like `a = 4`), definitional/special-function LHS
-        # (`besselJ(1, X) = j1(X)`, `abs(X) = ...`), and `sqrt(X) * sqrt(X) = X`; reject arbitrary
-        # polynomial sums/negations like `(-5 + ... + sin(S)) = 0` that pollute demodulation.
-        var lsym = arena.nodes[Int(lhs)].sym
-        var lar = Int(arena.nodes[Int(lhs)].arity)
-        if lar > 0 and not is_def and not is_special_sym(lsym, lar) and lsym != SYM_ABS:
-            var is_sqrt_sq = (
-                lsym == SYM_MUL and lar == 2
-                and arena.is_app(arena.arg(lhs, 0)) and arena.nodes[Int(arena.arg(lhs, 0))].sym == SYM_SQRT
-                and arena.is_app(arena.arg(lhs, 1)) and arena.nodes[Int(arena.arg(lhs, 1))].sym == SYM_SQRT
-            )
-            if not is_sqrt_sq:
-                return False
-        # Avoid trivial duplicate rules already present at a subset label.
-        if lsym in self.by_sym:
-            ref bucket = self.by_sym[lsym]
-            for i in range(len(bucket)):
-                ref ex = self.rules[bucket[i]]
-                if ex.lhs == lhs and ex.rhs == rhs and labels_subset(ex.labels, labels):
-                    return False
-        self._insert_rule(arena, RewriteRule(lhs, rhs, pid, labels.copy(), is_def))
-        return True
+        var added = self._add_oriented_pair(arena, l, r, pid, labels)
+        if added:
+            self.needs_reduce = True
+        return added
 
     def purge_deleted(mut self, arena: TermArena, splits: SplitStack) raises:
         var kept = List[RewriteRule](capacity=len(self.rules))
-        self.by_sym.clear()
         for i in range(len(self.rules)):
             if not splits.is_deleted(self.rules[i].labels):
-                var idx = len(kept)
-                var sym = arena.nodes[Int(self.rules[i].lhs)].sym
                 kept.append(self.rules[i].copy())
-                if sym not in self.by_sym:
-                    self.by_sym[sym] = List[Int]()
-                self.by_sym[sym].append(idx)
         self.rules = kept^
+        self._rebuild_index(arena)
+
+    def _rewrite_term_one_step(
+        self,
+        mut arena: TermArena,
+        root: TermId,
+        cl_labels: List[Int32],
+        skip_pid: ProofId,
+        poly_def_only: Bool = False,
+    ) raises -> Optional[Tuple[TermId, ProofId]]:
+        var subs = _collect_subterms_preorder(arena, root)
+        for si in range(len(subs)):
+            var sub = subs[si]
+            var sym = arena.nodes[Int(sub)].sym
+            if sym not in self.by_sym:
+                continue
+            ref bucket = self.by_sym[sym]
+            for bi in range(len(bucket)):
+                ref rule = self.rules[bucket[bi]]
+                if poly_def_only and (not rule.is_def or arena.has_special(rule.rhs)):
+                    continue
+                if rule.pid == skip_pid:
+                    continue
+                if not labels_subset(rule.labels, cl_labels):
+                    continue
+                var subst = Subst()
+                if not arena.match_term(rule.lhs, sub, subst):
+                    continue
+                var repl = arena.apply_subst(rule.rhs, subst)
+                if repl == sub:
+                    continue
+                # Dynamic KBO termination check for unordered rules (`Rewrite.sml:255-257`).
+                if not rule.ordered and kbo_compare(arena, sub, repl) != KBO_GREATER:
+                    continue
+                var new_root = _replace_one_subterm(arena, root, sub, repl)
+                if new_root != root:
+                    return (new_root, rule.pid)
+        return None
 
     def rewrite_one_step(
         self,
@@ -264,7 +398,7 @@ struct RewriteSet(Movable):
             return None
         for li in range(len(lits)):
             var atom = lits[li].atom
-            var subs = _collect_subterms_preorder(arena, atom)
+            var subs = _collect_arg_subterms_preorder(arena, atom)
             for si in range(len(subs)):
                 var sub = subs[si]
                 var sym = arena.nodes[Int(sub)].sym
@@ -285,6 +419,9 @@ struct RewriteSet(Movable):
                     var repl = arena.apply_subst(rule.rhs, subst)
                     if repl == sub:
                         continue
+                    # Dynamic KBO termination check for unordered rules (`Rewrite.sml:255-257`).
+                    if not rule.ordered and kbo_compare(arena, sub, repl) != KBO_GREATER:
+                        continue
                     var new_atom = _replace_one_subterm(arena, atom, sub, repl)
                     if new_atom == atom:
                         continue
@@ -292,6 +429,112 @@ struct RewriteSet(Movable):
                     new_lits[li] = Literal(lits[li].negated, new_atom)
                     return (new_lits^, rule.pid)
         return None
+
+    def is_clause_rewritable(
+        self,
+        mut arena: TermArena,
+        lits: List[Literal],
+        cl_labels: List[Int32],
+        skip_pid: ProofId,
+    ) raises -> Bool:
+        """True iff any rule in `self` can rewrite a subterm in `lits` (`Active.sml:1124`)."""
+        if len(self.rules) == 0 or len(lits) == 0:
+            return False
+        for li in range(len(lits)):
+            var subs = _collect_arg_subterms_preorder(arena, lits[li].atom)
+            for si in range(len(subs)):
+                var sub = subs[si]
+                var sym = arena.nodes[Int(sub)].sym
+                if sym not in self.by_sym:
+                    continue
+                ref bucket = self.by_sym[sym]
+                for bi in range(len(bucket)):
+                    ref rule = self.rules[bucket[bi]]
+                    if rule.pid == skip_pid:
+                        continue
+                    if not labels_subset(rule.labels, cl_labels):
+                        continue
+                    var subst = Subst()
+                    if not arena.match_term(rule.lhs, sub, subst):
+                        continue
+                    var repl = arena.apply_subst(rule.rhs, subst)
+                    if repl == sub:
+                        continue
+                    if not rule.ordered and kbo_compare(arena, sub, repl) != KBO_GREATER:
+                        continue
+                    return True
+        return False
+
+    def reduce_rules(
+        mut self,
+        mut arena: TermArena,
+        mut proof: MTProof,
+    ) raises -> List[ProofId]:
+        """Inter-reduce existing rules in `self` (`Rewrite.sml:493-640`), recording valid `INF_EQUALITY`
+        steps in `proof`. Returns the list of newly reduced rule `ProofId`s.
+        """
+        var changed_pids = List[ProofId]()
+        if not self.needs_reduce or len(self.rules) <= 1:
+            self.needs_reduce = False
+            return changed_pids^
+
+        var steps = 0
+        var max_steps = 64
+        var made_progress = True
+        while made_progress and steps < max_steps:
+            made_progress = False
+            # Deduplicate by `pid` so unordered pairs sharing a `pid` are reduced once together.
+            var seen_pids = Dict[ProofId, Bool]()
+            var eq_idx = 0
+            while eq_idx < len(self.rules) and steps < max_steps:
+                var cur_pid = self.rules[eq_idx].pid
+                if cur_pid in seen_pids:
+                    eq_idx += 1
+                    continue
+                seen_pids[cur_pid] = True
+                var cur_l = self.rules[eq_idx].lhs
+                var cur_r = self.rules[eq_idx].rhs
+                var cur_lbls = self.rules[eq_idx].labels.copy()
+
+                var new_l = cur_l
+                var new_r = cur_r
+                var rw_pid: ProofId = 0
+                var did_rw = False
+                var step_r = self._rewrite_term_one_step(arena, cur_r, cur_lbls, cur_pid)
+                if case .Some(sr) = step_r:
+                    new_r = sr[0]
+                    rw_pid = sr[1]
+                    did_rw = True
+                else:
+                    var step_l = self._rewrite_term_one_step(arena, cur_l, cur_lbls, cur_pid)
+                    if case .Some(sl) = step_l:
+                        new_l = sl[0]
+                        rw_pid = sl[1]
+                        did_rw = True
+
+                if did_rw:
+                    steps += 1
+                    made_progress = True
+                    # Remove all existing entries for `cur_pid`.
+                    var kept = List[RewriteRule](capacity=len(self.rules))
+                    for k in range(len(self.rules)):
+                        if self.rules[k].pid != cur_pid:
+                            kept.append(self.rules[k].copy())
+                    self.rules = kept^
+                    self._rebuild_index(arena)
+
+                    if new_l != new_r:
+                        var new_lits: List[Literal] = [Literal(False, arena.mk_binary(SYM_EQ, new_l, new_r))]
+                        var rp: List[ProofId] = [rw_pid, cur_pid]
+                        var new_pid = proof.record(INF_EQUALITY, new_lits, rp^, "rw_reduce")
+                        if self._add_oriented_pair(arena, new_l, new_r, new_pid, cur_lbls):
+                            changed_pids.append(new_pid)
+                    # Restart scan safely after rebuilding `self.rules`.
+                    break
+                eq_idx += 1
+
+        self.needs_reduce = False
+        return changed_pids^
 
 
 struct UnitEntry(Copyable, Movable):
@@ -314,7 +557,9 @@ struct UnitEntry(Copyable, Movable):
 
 
 struct UnitStore(Movable):
-    """MetiTarski `Units.sml`: indexed ground + non-ground unit store for subsumption & literal deletion."""
+    """MetiTarski `Units.sml`: indexed ground + non-ground unit store for subsumption & literal deletion,
+    with full equality symmetry (`l = r` <-> `r = l`, `l != r` <-> `r != l`).
+    """
 
     var entries: List[UnitEntry]
     var by_key: Dict[Int, List[Int]]
@@ -327,7 +572,7 @@ struct UnitStore(Movable):
         var sym = Int(arena.nodes[Int(lit.atom)].sym) if arena.is_app(lit.atom) else -1
         return (sym << 1) | (1 if lit.negated else 0)
 
-    def add(mut self, arena: TermArena, lit: Literal, pid: ProofId, labels: List[Int32]) raises:
+    def _insert_one(mut self, arena: TermArena, lit: Literal, pid: ProofId, labels: List[Int32]) raises:
         var key = self._bucket_key(arena, lit)
         if key in self.by_key:
             ref b = self.by_key[key]
@@ -341,6 +586,16 @@ struct UnitStore(Movable):
         if key not in self.by_key:
             self.by_key[key] = List[Int]()
         self.by_key[key].append(idx)
+
+    def add(mut self, mut arena: TermArena, lit: Literal, pid: ProofId, labels: List[Int32]) raises:
+        """Register unit `lit` and (if `=`/`!=`) its symmetric counterpart (`Units.sml:40-48`)."""
+        self._insert_one(arena, lit, pid, labels)
+        if arena.is_app(lit.atom) and arena.nodes[Int(lit.atom)].sym == SYM_EQ and Int(arena.nodes[Int(lit.atom)].arity) == 2:
+            var l = arena.arg(lit.atom, 0)
+            var r = arena.arg(lit.atom, 1)
+            if l != r:
+                var sym_lit = Literal(lit.negated, arena.mk_binary(SYM_EQ, r, l))
+                self._insert_one(arena, sym_lit, pid, labels)
 
     def purge_deleted(mut self, arena: TermArena, splits: SplitStack) raises:
         var kept = List[UnitEntry](capacity=len(self.entries))
@@ -396,3 +651,45 @@ struct UnitStore(Movable):
                     if arena.match_term(u.lit.atom, lit.atom, subst):
                         return (UInt8(2), u.pid)
         return (UInt8(0), ProofId(0))
+
+    def check_literal_cross_level(
+        self,
+        arena: TermArena,
+        lit: Literal,
+        cl_labels: List[Int32],
+        splits: SplitStack,
+    ) raises -> Tuple[UInt8, ProofId, List[Int32]]:
+        """Check `lit` against deeper split-level active units (`not labels_subset(u.labels, cl_labels)`).
+
+        Returns `(0, 0, [])` = no match, `(1, pid, u.labels)` = subsumed by deeper unit,
+        `(2, pid, u.labels)` = falsified by deeper ~unit.
+        """
+        var pos_key = self._bucket_key(arena, lit)
+        if pos_key in self.by_key:
+            ref b = self.by_key[pos_key]
+            for i in range(len(b)):
+                ref u = self.entries[b[i]]
+                if labels_subset(u.labels, cl_labels) or splits.is_deleted(u.labels):
+                    continue
+                if u.is_ground:
+                    if u.lit.atom == lit.atom:
+                        return (UInt8(1), u.pid, u.labels.copy())
+                else:
+                    var subst = Subst()
+                    if arena.match_term(u.lit.atom, lit.atom, subst):
+                        return (UInt8(1), u.pid, u.labels.copy())
+        var neg_key = self._bucket_key(arena, lit.negate())
+        if neg_key in self.by_key:
+            ref b = self.by_key[neg_key]
+            for i in range(len(b)):
+                ref u = self.entries[b[i]]
+                if labels_subset(u.labels, cl_labels) or splits.is_deleted(u.labels):
+                    continue
+                if u.is_ground:
+                    if u.lit.atom == lit.atom:
+                        return (UInt8(2), u.pid, u.labels.copy())
+                else:
+                    var subst = Subst()
+                    if arena.match_term(u.lit.atom, lit.atom, subst):
+                        return (UInt8(2), u.pid, u.labels.copy())
+        return (UInt8(0), ProofId(0), List[Int32]())

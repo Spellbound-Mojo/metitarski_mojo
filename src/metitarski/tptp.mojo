@@ -17,6 +17,7 @@ from std.collections import Dict
 from apn_mojo import Integer, Rational
 from .term import (
     TermArena, TermId, SymId,
+    KIND_VAR, KIND_RAT, KIND_APP,
     SYM_ADD, SYM_SUB, SYM_MUL, SYM_DIV, SYM_NEG, SYM_POW,
     SYM_LE, SYM_EQ, SYM_LGEN,
     SYM_EXP, SYM_LN, SYM_LOG, SYM_SIN, SYM_COS, SYM_TAN,
@@ -24,7 +25,11 @@ from .term import (
     SYM_SINH, SYM_COSH, SYM_TANH,
     SYM_SQRT, SYM_CBRT, SYM_NTHRT, SYM_ABS, SYM_MIN, SYM_MAX, SYM_PI,
 )
-from .clause import Literal
+from .clause import (
+    Literal, MTProof, ProofId, NO_PROOF,
+    INF_AXIOM, INF_ASSUME, INF_ARITH, INF_DECISION,
+    INF_SPLIT, INF_CASE_SPLIT, INF_SUBST, INF_RESOLVE, INF_REFL, INF_EQUALITY,
+)
 from .axioms import AxiomDef
 
 
@@ -67,12 +72,13 @@ struct _Token(Copyable, Movable):
 
 
 struct ParsedProblem(Copyable, Movable):
-    """Complete parsed MetiTarski TPTP problem including included `.ax` & inline `cnf` axioms."""
+    """Complete parsed MetiTarski TPTP/SMT-LIB2 problem including included `.ax` axioms and warnings."""
 
     var name: String
     var goal_clauses: List[List[Literal]]
     var axioms: List[AxiomDef]
     var has_explicit_axioms: Bool
+    var warnings: List[String]
 
     def __init__(
         out self,
@@ -80,17 +86,20 @@ struct ParsedProblem(Copyable, Movable):
         var goal_clauses: List[List[Literal]],
         var axioms: List[AxiomDef],
         has_explicit_axioms: Bool,
+        var warnings: List[String] = List[String](),
     ):
         self.name = name
         self.goal_clauses = goal_clauses^
         self.axioms = axioms^
         self.has_explicit_axioms = has_explicit_axioms
+        self.warnings = warnings^
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
         self.goal_clauses = copy.goal_clauses.copy()
         self.axioms = copy.axioms.copy()
         self.has_explicit_axioms = copy.has_explicit_axioms
+        self.warnings = copy.warnings.copy()
 
 
 def _is_alpha(c: UInt8) -> Bool:
@@ -414,6 +423,7 @@ def _parse_term(
     mut pos: Int,
     bindings: Dict[String, TermId],
     free_upper_as_var: Bool = False,
+    reject_free_upper: Bool = False,
 ) raises -> TermId:
     """Iterative Shunting-yard parser for a single TPTP arithmetic term."""
     var vals = List[TermId]()
@@ -455,8 +465,20 @@ def _parse_term(
                         vals.append(arena.mk_const(SYM_PI))
                     elif name in bindings:
                         vals.append(bindings[name])
-                    elif free_upper_as_var and name.byte_length() > 0 and _is_upper(name.as_bytes()[0]):
-                        vals.append(arena.mk_var_named(String("AX_", name)))
+                    elif name.byte_length() > 0 and _is_upper(name.as_bytes()[0]):
+                        if reject_free_upper:
+                            raise Error(
+                                String(
+                                    "TPTP FOF free variable '",
+                                    name,
+                                    "': free variables are not allowed in FOF, please explicitly quantify them.",
+                                )
+                            )
+                        if free_upper_as_var:
+                            vals.append(arena.mk_var_named(String("AX_", name)))
+                        else:
+                            var s = arena.intern_sym(name, is_skolem=True)
+                            vals.append(arena.mk_const(s))
                     else:
                         var s = arena.intern_sym(name, is_skolem=True)
                         vals.append(arena.mk_const(s))
@@ -611,6 +633,8 @@ def _parse_formula(
     mut nodes: List[_FNode],
     is_conjecture: Bool = True,
     free_upper_as_var: Bool = False,
+    reject_free_upper: Bool = False,
+    expand_interval: Bool = True,
 ) raises -> Int:
     """Iterative parser for a TPTP FOF/CNF formula (quantifiers, intervals, connectives, comparisons, lgen)."""
     var vals = List[Int]()
@@ -668,7 +692,7 @@ def _parse_formula(
                 continue
             # Predicate calls like `lgen(R, A, B)` or `interval(...)`!
             if k == TOK_IDENT and (toks[pos].text == "lgen" or toks[pos].text == "interval") and pos + 1 < len(toks) and toks[pos + 1].kind == TOK_LPAREN:
-                var pred_term = _parse_term(arena, toks, pos, bindings, free_upper_as_var)
+                var pred_term = _parse_term(arena, toks, pos, bindings, free_upper_as_var, reject_free_upper)
                 nodes.append(_FNode(FM_LIT, -1, -1, Literal(False, pred_term)))
                 vals.append(len(nodes) - 1)
                 expect_operand = False
@@ -680,7 +704,7 @@ def _parse_formula(
                 continue
 
             # Parse an atomic comparison `lhs CMP rhs` OR MetiTarski interval `lhs : (= a, b =)`!
-            var lhs = _parse_term(arena, toks, pos, bindings, free_upper_as_var)
+            var lhs = _parse_term(arena, toks, pos, bindings, free_upper_as_var, reject_free_upper)
             if pos >= len(toks) or not _is_cmp_tok(toks[pos].kind):
                 raise Error(String("TPTP parser: expected comparison operator, got '", toks[pos].text, "'"))
             var cmp = toks[pos].kind
@@ -695,11 +719,11 @@ def _parse_formula(
                 if pos < len(toks) and toks[pos].kind == TOK_EQ:
                     lo_closed = True
                     pos += 1
-                var lo_t = _parse_term(arena, toks, pos, bindings, free_upper_as_var)
+                var lo_t = _parse_term(arena, toks, pos, bindings, free_upper_as_var, reject_free_upper)
                 if pos >= len(toks) or toks[pos].kind != TOK_COMMA:
                     raise Error("TPTP parser: expected ',' inside interval")
                 pos += 1
-                var hi_t = _parse_term(arena, toks, pos, bindings, free_upper_as_var)
+                var hi_t = _parse_term(arena, toks, pos, bindings, free_upper_as_var, reject_free_upper)
                 var hi_closed = False
                 if pos < len(toks) and toks[pos].kind == TOK_EQ:
                     hi_closed = True
@@ -707,18 +731,27 @@ def _parse_formula(
                 if pos >= len(toks) or toks[pos].kind != TOK_RPAREN:
                     raise Error("TPTP parser: expected ')' closing interval")
                 pos += 1
-                var lo_lit = Literal(False, arena.mk_binary(SYM_LE, lo_t, lhs)) if lo_closed else Literal(True, arena.mk_binary(SYM_LE, lhs, lo_t))
-                var hi_lit = Literal(False, arena.mk_binary(SYM_LE, lhs, hi_t)) if hi_closed else Literal(True, arena.mk_binary(SYM_LE, hi_t, lhs))
-                nodes.append(_FNode(FM_LIT, -1, -1, lo_lit))
-                var lo_nid = len(nodes) - 1
-                nodes.append(_FNode(FM_LIT, -1, -1, hi_lit))
-                var hi_nid = len(nodes) - 1
-                nodes.append(_FNode(FM_AND, lo_nid, hi_nid, dummy))
-                vals.append(len(nodes) - 1)
+                if expand_interval:
+                    var lo_lit = Literal(False, arena.mk_binary(SYM_LE, lo_t, lhs)) if lo_closed else Literal(True, arena.mk_binary(SYM_LE, lhs, lo_t))
+                    var hi_lit = Literal(False, arena.mk_binary(SYM_LE, lhs, hi_t)) if hi_closed else Literal(True, arena.mk_binary(SYM_LE, hi_t, lhs))
+                    nodes.append(_FNode(FM_LIT, -1, -1, lo_lit))
+                    var lo_nid = len(nodes) - 1
+                    nodes.append(_FNode(FM_LIT, -1, -1, hi_lit))
+                    var hi_nid = len(nodes) - 1
+                    nodes.append(_FNode(FM_AND, lo_nid, hi_nid, dummy))
+                    vals.append(len(nodes) - 1)
+                else:
+                    # Faithful first-class `interval(r1, lo, r2, hi, x)` predicate (`general.ax`).
+                    var r1 = arena.mk_int(0 if lo_closed else 1)
+                    var r2 = arena.mk_int(0 if hi_closed else 1)
+                    var iv_sym = arena.intern_sym("interval")
+                    var iv_args: List[TermId] = [r1, lo_t, r2, hi_t, lhs]
+                    nodes.append(_FNode(FM_LIT, -1, -1, Literal(False, arena.mk_app(iv_sym, iv_args))))
+                    vals.append(len(nodes) - 1)
                 expect_operand = False
                 continue
 
-            var rhs = _parse_term(arena, toks, pos, bindings, free_upper_as_var)
+            var rhs = _parse_term(arena, toks, pos, bindings, free_upper_as_var, reject_free_upper)
             var lit: Literal
             if cmp == TOK_LE:
                 lit = Literal(False, arena.mk_binary(SYM_LE, lhs, rhs))
@@ -965,17 +998,69 @@ def _dirname(path: String) -> String:
     return _slice_str(b, 0, last)
 
 
+def _check_missing_includes(
+    arena: TermArena,
+    goal_clauses: List[List[Literal]],
+    included_paths: List[String],
+) -> List[String]:
+    """MetiTarski 2.4 `metis.sml:1114` `warnOnMissingIncludes`: warn if special functions
+    used in the conjecture lack corresponding `include('Axioms/...')` files.
+    """
+    var warnings = List[String]()
+    if len(included_paths) == 0:
+        return warnings^
+    var used = Dict[SymId, Bool]()
+    for ci in range(len(goal_clauses)):
+        for li in range(len(goal_clauses[ci])):
+            arena.collect_special_syms(goal_clauses[ci][li].atom, used)
+    var pairs: List[Tuple[SymId, String]] = [
+        (SYM_EXP, "exp"),
+        (SYM_LN, "ln"),
+        (SYM_LOG, "log"),
+        (SYM_SIN, "sin"),
+        (SYM_COS, "cos"),
+        (SYM_TAN, "tan"),
+        (SYM_ARCSIN, "arcsin"),
+        (SYM_ARCCOS, "arccos"),
+        (SYM_ARCTAN, "arctan"),
+        (SYM_SINH, "sinh"),
+        (SYM_COSH, "cosh"),
+        (SYM_TANH, "tanh"),
+        (SYM_SQRT, "sqrt"),
+        (SYM_CBRT, "cbrt"),
+        (SYM_ABS, "abs"),
+        (SYM_PI, "pi"),
+    ]
+    for pi in range(len(pairs)):
+        var sym = pairs[pi][0]
+        var key = pairs[pi][1]
+        if sym not in used:
+            continue
+        var covered = False
+        for ii in range(len(included_paths)):
+            if key in included_paths[ii]:
+                covered = True
+                break
+        if not covered:
+            warnings.append(String("Warning: conjecture uses '", key, "' but no matching Axiom file was included."))
+    return warnings^
+
+
 def _parse_tptp_stream(
     mut arena: TermArena,
     src: String,
     tptp_root: String,
     mut loaded_files: Dict[String, Bool],
+    mut included_paths: List[String],
     mut goal_clauses: List[List[Literal]],
     mut axioms: List[AxiomDef],
     mut prob_name: String,
     mut found_conj: Bool,
     mut has_explicit_axioms: Bool,
     load_includes: Bool,
+    reject_free_fof_vars: Bool = True,
+    expand_lgen: Bool = True,
+    is_included_file: Bool = False,
 ) raises:
     var toks = _tokenize(src)
     var pos = 0
@@ -992,6 +1077,7 @@ def _parse_tptp_stream(
                 pos += 1
             if pos < len(toks):
                 pos += 1
+            included_paths.append(rel_path)
             if load_includes and tptp_root.byte_length() > 0:
                 var full = String(tptp_root, "/", rel_path)
                 if full not in loaded_files:
@@ -1001,12 +1087,14 @@ def _parse_tptp_stream(
                     with open(full, "r") as f:
                         ax_src = f.read()
                     _parse_tptp_stream(
-                        arena, ax_src, tptp_root, loaded_files,
-                        goal_clauses, axioms, prob_name, found_conj, has_explicit_axioms, False,
+                        arena, ax_src, tptp_root, loaded_files, included_paths,
+                        goal_clauses, axioms, prob_name, found_conj, has_explicit_axioms,
+                        False, reject_free_fof_vars, expand_lgen, True,
                     )
             continue
 
         if toks[pos].kind == TOK_IDENT and (toks[pos].text == "fof" or toks[pos].text == "cnf"):
+            var is_fof = (toks[pos].text == "fof")
             pos += 1
             if toks[pos].kind != TOK_LPAREN:
                 raise Error("TPTP parser: expected '(' after 'fof'/'cnf'")
@@ -1029,7 +1117,9 @@ def _parse_tptp_stream(
             var root = _parse_formula(
                 arena, toks, pos, bindings, nodes,
                 is_conjecture=is_conj,
-                free_upper_as_var=(not is_conj and not is_neg_conj),
+                free_upper_as_var=(not is_conj and not is_neg_conj and (not is_fof or is_included_file)),
+                reject_free_upper=(is_fof and not is_included_file and reject_free_fof_vars),
+                expand_interval=expand_lgen,
             )
             if toks[pos].kind != TOK_RPAREN:
                 raise Error(String("TPTP parser: expected ')' after formula, got '", toks[pos].text, "'"))
@@ -1056,8 +1146,10 @@ def _parse_tptp_stream(
                                 break
                     if is_ground_hyp:
                         goal_clauses.append(cnf[i].copy())
-                    else:
+                    elif expand_lgen:
                         _expand_lgen_clause(arena, name, cnf[i], axioms)
+                    else:
+                        axioms.append(AxiomDef(name, cnf[i].copy()))
             continue
 
         raise Error(String("TPTP parser: unexpected top-level token '", toks[pos].text, "'"))
@@ -1066,15 +1158,21 @@ def _parse_tptp_stream(
 def parse_tptp_conjecture(
     mut arena: TermArena,
     src: String,
+    reject_free_fof_vars: Bool = True,
+    expand_lgen: Bool = True,
 ) raises -> Tuple[String, List[List[Literal]]]:
-    """Parse an in-memory MetiTarski TPTP conjecture string (backward-compatible helper)."""
+    """Parse an in-memory MetiTarski TPTP conjecture string (rejects free FOF variables by default)."""
     var loaded = Dict[String, Bool]()
+    var included_paths = List[String]()
     var goal_clauses = List[List[Literal]]()
     var axioms = List[AxiomDef]()
     var prob_name = String("unnamed")
     var found_conj = False
     var has_ax = False
-    _parse_tptp_stream(arena, src, "", loaded, goal_clauses, axioms, prob_name, found_conj, has_ax, False)
+    _parse_tptp_stream(
+        arena, src, "", loaded, included_paths, goal_clauses, axioms,
+        prob_name, found_conj, has_ax, False, reject_free_fof_vars, expand_lgen,
+    )
     if not found_conj:
         raise Error("TPTP parser: no conjecture found in source")
     return (prob_name, goal_clauses^)
@@ -1084,6 +1182,8 @@ def parse_tptp_file(
     mut arena: TermArena,
     path: String,
     tptp_root: String = "",
+    reject_free_fof_vars: Bool = True,
+    expand_lgen: Bool = True,
 ) raises -> ParsedProblem:
     """Faithfully parse a MetiTarski `.tptp` file along with all its `include('Axioms/...')` & inline `cnf` axioms."""
     var root = tptp_root
@@ -1095,12 +1195,537 @@ def parse_tptp_file(
         src = f.read()
     var loaded = Dict[String, Bool]()
     loaded[path] = True
+    var included_paths = List[String]()
     var goal_clauses = List[List[Literal]]()
     var axioms = List[AxiomDef]()
     var prob_name = String("unnamed")
     var found_conj = False
     var has_ax = False
-    _parse_tptp_stream(arena, src, root, loaded, goal_clauses, axioms, prob_name, found_conj, has_ax, True)
+    _parse_tptp_stream(
+        arena, src, root, loaded, included_paths, goal_clauses, axioms,
+        prob_name, found_conj, has_ax, True, reject_free_fof_vars, expand_lgen,
+    )
     if not found_conj:
         raise Error("TPTP parser: no conjecture found in file")
-    return ParsedProblem(prob_name, goal_clauses^, axioms^, has_ax)
+    var warns = _check_missing_includes(arena, goal_clauses, included_paths)
+    return ParsedProblem(prob_name, goal_clauses^, axioms^, has_ax, warns^)
+
+
+# ---------------------------------------------------------------------------
+# Standard TSTP CNFRefutation formatter (`metis.sml` `--tstp`)
+# ---------------------------------------------------------------------------
+
+
+def _tstp_rule_name(rule: UInt8) -> String:
+    if rule == INF_AXIOM:
+        return "axiom"
+    if rule == INF_ASSUME:
+        return "negated_conjecture"
+    if rule == INF_ARITH:
+        return "arithmetic"
+    if rule == INF_DECISION:
+        return "decision"
+    if rule == INF_SPLIT:
+        return "split"
+    if rule == INF_CASE_SPLIT:
+        return "case_split"
+    if rule == INF_SUBST:
+        return "factor"
+    if rule == INF_RESOLVE:
+        return "resolve"
+    if rule == INF_REFL:
+        return "refl"
+    if rule == INF_EQUALITY:
+        return "paramodulate"
+    return "inference"
+
+
+def _format_tstp_literal(arena: TermArena, lit: Literal) -> String:
+    var s = arena.format_term(lit.atom)
+    if lit.negated:
+        return String("~ (", s, ")")
+    return s
+
+
+def format_tstp_proof(
+    arena: TermArena,
+    problem_name: String,
+    proof: MTProof,
+    proof_root: ProofId,
+) -> String:
+    """Format an `MTProof` refutation cone in standard TSTP CNFRefutation syntax (`--tstp`)."""
+    if proof_root == NO_PROOF:
+        return String("% SZS status GaveUp for ", problem_name, "\n")
+    var cone = proof.extract_cone(proof_root)
+    var out = String(
+        "% SZS status Theorem for ", problem_name, "\n",
+        "% SZS output start CNFRefutation for ", problem_name, "\n",
+    )
+    for i in range(len(cone)):
+        ref st = cone[i]
+        var role = "plain"
+        if st.rule == INF_AXIOM:
+            role = "axiom"
+        elif st.rule == INF_ASSUME:
+            role = "negated_conjecture"
+        var body = String("$false")
+        if len(st.conclusion) > 0:
+            body = String("(")
+            for li in range(len(st.conclusion)):
+                if li > 0:
+                    body += " | "
+                body += _format_tstp_literal(arena, st.conclusion[li])
+            body += ")"
+        var step_name = String("step_", Int(st.id))
+        if len(st.parents) == 0:
+            var src_tag = st.note if st.note.byte_length() > 0 else problem_name
+            out += String("cnf(", step_name, ", ", role, ", ", body, ", file('", src_tag, "')).\n")
+        else:
+            var pstr = String("[")
+            for pi in range(len(st.parents)):
+                if pi > 0:
+                    pstr += ", "
+                pstr += String("step_", Int(st.parents[pi]))
+            pstr += "]"
+            var rname = _tstp_rule_name(st.rule)
+            out += String(
+                "cnf(", step_name, ", ", role, ", ", body,
+                ", inference(", rname, ", [status(thm)], ", pstr, ")).\n",
+            )
+    out += String("% SZS output end CNFRefutation for ", problem_name, "\n")
+    return out^
+
+
+# ---------------------------------------------------------------------------
+# Basic SMT-LIB2 (`.smt2`) reader & writer for real inequalities (`SMTLIB.sml`)
+# ---------------------------------------------------------------------------
+
+
+def _smt2_tokenize(src: String) -> List[String]:
+    """Tokenize SMT-LIB2 S-expressions (`; ...` comments, `(`, `)`, atoms)."""
+    var b = src.as_bytes()
+    var n = len(b)
+    var out = List[String]()
+    var i = 0
+    while i < n:
+        var c = b[i]
+        if _is_space(c):
+            i += 1
+            continue
+        if c == UInt8(ord(";")):
+            while i < n and b[i] != UInt8(ord("\n")):
+                i += 1
+            continue
+        if c == UInt8(ord("(")):
+            out.append("(")
+            i += 1
+            continue
+        if c == UInt8(ord(")")):
+            out.append(")")
+            i += 1
+            continue
+        var st = i
+        while i < n and not _is_space(b[i]) and b[i] != UInt8(ord("(")) and b[i] != UInt8(ord(")")) and b[i] != UInt8(ord(";")):
+            i += 1
+        out.append(_slice_str(b, st, i))
+    return out^
+
+
+def _smt2_skip_sexpr(toks: List[String], mut pos: Int) raises:
+    if pos >= len(toks):
+        return
+    if toks[pos] != "(":
+        pos += 1
+        return
+    var depth = 0
+    while pos < len(toks):
+        if toks[pos] == "(":
+            depth += 1
+        elif toks[pos] == ")":
+            depth -= 1
+            if depth == 0:
+                pos += 1
+                return
+        pos += 1
+    raise Error("SMT-LIB2 parser: unbalanced '('")
+
+
+def _smt2_is_number(s: String) -> Bool:
+    var b = s.as_bytes()
+    if len(b) == 0:
+        return False
+    return _is_digit(b[0]) or (b[0] == UInt8(ord(".")) and len(b) > 1 and _is_digit(b[1]))
+
+
+def _smt2_parse_term(
+    mut arena: TermArena,
+    toks: List[String],
+    mut pos: Int,
+    bindings: Dict[String, TermId],
+) raises -> TermId:
+    """Strictly iterative SMT-LIB2 term parser."""
+    var frame_heads = List[String]()
+    var frame_arg_starts = List[Int]()
+    var vals = List[TermId]()
+
+    while True:
+        if pos >= len(toks):
+            raise Error("SMT-LIB2 parser: unexpected EOF in term")
+        var tok = toks[pos]
+        if tok == ")":
+            if len(frame_heads) == 0:
+                raise Error("SMT-LIB2 parser: unexpected ')' in term")
+            pos += 1
+            var head = frame_heads.pop()
+            var start = frame_arg_starts.pop()
+            var n_args = len(vals) - start
+            var args = List[TermId](capacity=n_args)
+            for i in range(n_args):
+                args.append(vals[start + i])
+            for _ in range(n_args):
+                _ = vals.pop()
+            var res: TermId
+            if head == "+":
+                if len(args) == 0:
+                    res = arena.mk_int(0)
+                else:
+                    var acc = args[0]
+                    for i in range(1, len(args)):
+                        acc = arena.mk_binary(SYM_ADD, acc, args[i])
+                    res = acc
+            elif head == "-":
+                if len(args) == 1:
+                    res = arena.mk_unary(SYM_NEG, args[0])
+                elif len(args) >= 2:
+                    var acc = args[0]
+                    for i in range(1, len(args)):
+                        acc = arena.mk_binary(SYM_SUB, acc, args[i])
+                    res = acc
+                else:
+                    raise Error("SMT-LIB2 parser: '-' requires >= 1 argument")
+            elif head == "*":
+                if len(args) == 0:
+                    res = arena.mk_int(1)
+                else:
+                    var acc = args[0]
+                    for i in range(1, len(args)):
+                        acc = arena.mk_binary(SYM_MUL, acc, args[i])
+                    res = acc
+            elif head == "/" and len(args) == 2:
+                res = arena.mk_binary(SYM_DIV, args[0], args[1])
+            elif head == "^" and len(args) == 2:
+                res = arena.mk_binary(SYM_POW, args[0], args[1])
+            else:
+                var sym_opt = _lookup_fn_sym(head)
+                var sym = sym_opt.value() if sym_opt else arena.intern_sym(head)
+                res = arena.mk_app(sym, args)
+            vals.append(res)
+            if len(frame_heads) == 0:
+                return vals.pop()
+            continue
+
+        if tok == "(":
+            pos += 1
+            if pos >= len(toks):
+                raise Error("SMT-LIB2 parser: empty S-expression in term")
+            frame_heads.append(toks[pos])
+            frame_arg_starts.append(len(vals))
+            pos += 1
+            continue
+
+        pos += 1
+        var atom_tid: TermId
+        if tok == "pi":
+            atom_tid = arena.mk_const(SYM_PI)
+        elif _smt2_is_number(tok):
+            atom_tid = arena.mk_rat(_parse_rational(tok))
+        elif tok in bindings:
+            atom_tid = bindings[tok]
+        else:
+            var s = arena.intern_sym(tok, is_skolem=True)
+            atom_tid = arena.mk_const(s)
+        vals.append(atom_tid)
+        if len(frame_heads) == 0:
+            return vals.pop()
+
+
+def _smt2_parse_formula(
+    mut arena: TermArena,
+    toks: List[String],
+    mut pos: Int,
+    mut bindings: Dict[String, TermId],
+    mut nodes: List[_FNode],
+) raises -> Int:
+    """Strictly iterative SMT-LIB2 formula parser."""
+    var dummy = Literal(False, 0)
+    var frame_heads = List[String]()
+    var frame_starts = List[Int]()
+    var vals = List[Int]()
+
+    while True:
+        if pos >= len(toks):
+            raise Error("SMT-LIB2 parser: unexpected EOF in formula")
+        var tok = toks[pos]
+        if tok == ")":
+            if len(frame_heads) == 0:
+                raise Error("SMT-LIB2 parser: unexpected ')' in formula")
+            pos += 1
+            var head = frame_heads.pop()
+            var start = frame_starts.pop()
+            var n_sub = len(vals) - start
+            var items = List[Int](capacity=n_sub)
+            for i in range(n_sub):
+                items.append(vals[start + i])
+            for _ in range(n_sub):
+                _ = vals.pop()
+
+            var nid: Int
+            if head == "not":
+                if len(items) != 1:
+                    raise Error("SMT-LIB2 parser: 'not' requires 1 operand")
+                nodes.append(_FNode(FM_NOT, items[0], -1, dummy))
+                nid = len(nodes) - 1
+            elif head == "and" or head == "or":
+                var kind = FM_AND if head == "and" else FM_OR
+                if len(items) == 0:
+                    nodes.append(_FNode(FM_TRUE if head == "and" else FM_FALSE, -1, -1, dummy))
+                    nid = len(nodes) - 1
+                else:
+                    var acc = items[0]
+                    for i in range(1, len(items)):
+                        nodes.append(_FNode(kind, acc, items[i], dummy))
+                        acc = len(nodes) - 1
+                    nid = acc
+            elif head == "=>" or head == "iff":
+                if len(items) != 2:
+                    raise Error("SMT-LIB2 parser: '=>'/iff requires 2 operands")
+                nodes.append(_FNode(FM_IMP if head == "=>" else FM_IFF, items[0], items[1], dummy))
+                nid = len(nodes) - 1
+            elif head == "forall" or head == "exists":
+                if len(items) != 1:
+                    raise Error("SMT-LIB2 parser: quantifier requires 1 body")
+                nid = items[0]
+            else:
+                raise Error(String("SMT-LIB2 parser: unsupported operator '", head, "'"))
+            vals.append(nid)
+            if len(frame_heads) == 0:
+                return vals.pop()
+            continue
+
+        if tok != "(":
+            pos += 1
+            if tok == "true":
+                nodes.append(_FNode(FM_TRUE, -1, -1, dummy))
+            elif tok == "false":
+                nodes.append(_FNode(FM_FALSE, -1, -1, dummy))
+            else:
+                raise Error(String("SMT-LIB2 parser: unexpected atomic formula '", tok, "'"))
+            vals.append(len(nodes) - 1)
+            if len(frame_heads) == 0:
+                return vals.pop()
+            continue
+
+        pos += 1  # consume `(`
+        if pos >= len(toks):
+            raise Error("SMT-LIB2 parser: empty S-expression in formula")
+        var head = toks[pos]
+        pos += 1
+        if head == "not" or head == "and" or head == "or" or head == "=>" or head == "iff":
+            frame_heads.append(head)
+            frame_starts.append(len(vals))
+            continue
+        if head == "forall" or head == "exists":
+            if pos >= len(toks) or toks[pos] != "(":
+                raise Error("SMT-LIB2 parser: expected '(' binder list")
+            pos += 1
+            while pos < len(toks) and toks[pos] != ")":
+                if toks[pos] != "(":
+                    raise Error("SMT-LIB2 parser: expected '(' in binder")
+                pos += 1
+                var vname = toks[pos]
+                pos += 1
+                _smt2_skip_sexpr(toks, pos)
+                if pos >= len(toks) or toks[pos] != ")":
+                    raise Error("SMT-LIB2 parser: expected ')' in binder")
+                pos += 1
+                if head == "exists":
+                    bindings[vname] = arena.fresh_skolem(vname)
+                else:
+                    bindings[vname] = arena.mk_var_named(String("Q_", vname))
+            pos += 1  # consume `)` of binder list
+            frame_heads.append(head)
+            frame_starts.append(len(vals))
+            continue
+
+        # Atomic comparison: <=, <, >=, >, =
+        var lhs = _smt2_parse_term(arena, toks, pos, bindings)
+        var rhs = _smt2_parse_term(arena, toks, pos, bindings)
+        if pos >= len(toks) or toks[pos] != ")":
+            raise Error(String("SMT-LIB2 parser: expected ')' after comparison '", head, "'"))
+        pos += 1
+        var lit: Literal
+        if head == "<=":
+            lit = Literal(False, arena.mk_binary(SYM_LE, lhs, rhs))
+        elif head == ">=":
+            lit = Literal(False, arena.mk_binary(SYM_LE, rhs, lhs))
+        elif head == "<":
+            lit = Literal(True, arena.mk_binary(SYM_LE, rhs, lhs))
+        elif head == ">":
+            lit = Literal(True, arena.mk_binary(SYM_LE, lhs, rhs))
+        elif head == "=":
+            lit = Literal(False, arena.mk_binary(SYM_EQ, lhs, rhs))
+        else:
+            raise Error(String("SMT-LIB2 parser: unsupported predicate '", head, "'"))
+        nodes.append(_FNode(FM_LIT, -1, -1, lit))
+        vals.append(len(nodes) - 1)
+        if len(frame_heads) == 0:
+            return vals.pop()
+
+
+def parse_smt2_conjecture(
+    mut arena: TermArena,
+    src: String,
+    name: String = "smt2_problem",
+) raises -> ParsedProblem:
+    """Parse an SMT-LIB2 (`.smt2`) real-arithmetic problem into negated-goal CNF clauses."""
+    var toks = _smt2_tokenize(src)
+    var pos = 0
+    var bindings = Dict[String, TermId]()
+    var goal_clauses = List[List[Literal]]()
+
+    while pos < len(toks):
+        if toks[pos] != "(":
+            raise Error(String("SMT-LIB2 parser: expected '(' at top level, got '", toks[pos], "'"))
+        pos += 1
+        if pos >= len(toks):
+            break
+        var cmd = toks[pos]
+        pos += 1
+        if cmd == "declare-fun" or cmd == "declare-const":
+            var vname = toks[pos]
+            pos += 1
+            if cmd == "declare-fun":
+                _smt2_skip_sexpr(toks, pos)  # arg sorts `()`
+            _smt2_skip_sexpr(toks, pos)      # return sort `Real`
+            if pos < len(toks) and toks[pos] == ")":
+                pos += 1
+            var sk_sym = arena.intern_sym(vname, is_skolem=True)
+            bindings[vname] = arena.mk_const(sk_sym)
+        elif cmd == "assert":
+            var nodes = List[_FNode]()
+            var root = _smt2_parse_formula(arena, toks, pos, bindings, nodes)
+            if pos >= len(toks) or toks[pos] != ")":
+                raise Error("SMT-LIB2 parser: expected ')' closing assert")
+            pos += 1
+            var cnf = _formula_to_cnf(nodes, root, False)
+            for i in range(len(cnf)):
+                goal_clauses.append(cnf[i].copy())
+        else:
+            # Skip `set-logic`, `set-info`, `check-sat`, `exit`, etc.
+            var depth = 1
+            while pos < len(toks) and depth > 0:
+                if toks[pos] == "(":
+                    depth += 1
+                elif toks[pos] == ")":
+                    depth -= 1
+                pos += 1
+
+    if len(goal_clauses) == 0:
+        raise Error("SMT-LIB2 parser: no assertions found")
+    return ParsedProblem(name, goal_clauses^, List[AxiomDef](), False)
+
+
+def parse_smt2_file(mut arena: TermArena, path: String) raises -> ParsedProblem:
+    """Read and parse an SMT-LIB2 `.smt2` file into a `ParsedProblem`."""
+    var src: String
+    with open(path, "r") as f:
+        src = f.read()
+    return parse_smt2_conjecture(arena, src, path)
+
+
+def _format_smt2_term(arena: TermArena, root_tid: TermId) -> String:
+    """Strictly iterative SMT-LIB2 term formatter."""
+    var work: List[Tuple[TermId, Bool]] = [(root_tid, False)]
+    var results = List[String]()
+    while len(work) > 0:
+        var item = work.pop()
+        var tid = item[0]
+        var done = item[1]
+        ref nd = arena.nodes[Int(tid)]
+        if nd.kind == KIND_RAT:
+            var r = arena.rat_value(tid)
+            if r.denominator() == Integer(1):
+                if r.sign() < 0:
+                    results.append(String("(- ", String(-r.numerator()), ")"))
+                else:
+                    results.append(String(r.numerator()))
+            else:
+                if r.sign() < 0:
+                    results.append(String("(- (/ ", String(-r.numerator()), " ", String(r.denominator()), "))"))
+                else:
+                    results.append(String("(/ ", String(r.numerator()), " ", String(r.denominator()), ")"))
+        elif nd.kind == KIND_VAR:
+            results.append(String("v_", Int(nd.data)))
+        else:
+            var sname = arena.sym_names[Int(nd.sym)]
+            var ar = Int(nd.arity)
+            if ar == 0:
+                results.append(sname)
+            elif not done:
+                work.append((tid, True))
+                var st = Int(nd.data)
+                for i in range(ar - 1, -1, -1):
+                    work.append((arena.arg_pool[st + i], False))
+            else:
+                var base = len(results) - ar
+                var out = String("(", sname)
+                for i in range(ar):
+                    out += String(" ", results[base + i])
+                for _ in range(ar):
+                    _ = results.pop()
+                out += ")"
+                results.append(out^)
+    return results.pop()
+
+
+def format_smt2_clauses(arena: TermArena, clauses: List[List[Literal]]) -> String:
+    """Serialize CNF clauses (negated conjecture) into an SMT-LIB2 `.smt2` script."""
+    var sks = Dict[SymId, Bool]()
+    var sk_list = List[SymId]()
+    for ci in range(len(clauses)):
+        for li in range(len(clauses[ci])):
+            var stack: List[TermId] = [clauses[ci][li].atom]
+            while len(stack) > 0:
+                var cur = stack.pop()
+                ref nd = arena.nodes[Int(cur)]
+                if nd.kind == KIND_APP:
+                    if Int(nd.arity) == 0 and arena.is_skolem_sym(nd.sym) and nd.sym not in sks:
+                        sks[nd.sym] = True
+                        sk_list.append(nd.sym)
+                    var st = Int(nd.data)
+                    for i in range(Int(nd.arity)):
+                        stack.append(arena.arg_pool[st + i])
+    var out = String("(set-logic QF_NRA)\n")
+    for i in range(len(sk_list)):
+        out += String("(declare-fun ", arena.sym_names[Int(sk_list[i])], " () Real)\n")
+    for ci in range(len(clauses)):
+        ref cl = clauses[ci]
+        if len(cl) == 0:
+            out += "(assert false)\n"
+        elif len(cl) == 1:
+            var l = _format_smt2_term(arena, cl[0].atom)
+            if cl[0].negated:
+                out += String("(assert (not ", l, "))\n")
+            else:
+                out += String("(assert ", l, ")\n")
+        else:
+            out += "(assert (or"
+            for li in range(len(cl)):
+                var l = _format_smt2_term(arena, cl[li].atom)
+                if cl[li].negated:
+                    out += String(" (not ", l, ")")
+                else:
+                    out += String(" ", l)
+            out += "))\n"
+    out += "(check-sat)\n"
+    return out^

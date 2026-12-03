@@ -21,7 +21,7 @@ from .term import (
     is_special_sym,
 )
 from .clause import Literal, Clause, sort_and_dedup_lits
-from .kbo import kbo_compare, KBO_GREATER
+from .kbo import kbo_compare, KBO_GREATER, KBO_LESS, select_maximal_literals
 
 
 @fieldwise_init
@@ -599,8 +599,56 @@ def spoly_pow(base: SPoly, exp: Int, max_terms: Int = 1024) raises -> Optional[S
     return result^
 
 
-def spoly_to_term(mut arena: TermArena, p: SPoly) raises -> TermId:
-    """Reify canonical `SPoly` back into a clean `TermId`."""
+def _horner_priority_gt(arena: TermArena, a: TermId, b: TermId) -> Bool:
+    """MetiTarski 2.4 `Poly.sml:55-69` `priority`:
+    quotients (`SYM_DIV`) strictly outweigh unary functions; otherwise KBO with `TermId` tie-break.
+    """
+    if a == b:
+        return False
+    var a_div = arena.is_app(a) and arena.nodes[Int(a)].sym == SYM_DIV and Int(arena.nodes[Int(a)].arity) == 2
+    var b_div = arena.is_app(b) and arena.nodes[Int(b)].sym == SYM_DIV and Int(arena.nodes[Int(b)].arity) == 2
+    var a_unary = arena.is_app(a) and Int(arena.nodes[Int(a)].arity) == 1
+    var b_unary = arena.is_app(b) and Int(arena.nodes[Int(b)].arity) == 1
+    if a_div and b_unary:
+        return True
+    if a_unary and b_div:
+        return False
+    var cmp = kbo_compare(arena, a, b)
+    if cmp == KBO_GREATER:
+        return True
+    if cmp == KBO_LESS:
+        return False
+    return a > b
+
+
+def _spoly_split_by_atom(p: SPoly, atom: TermId) -> Tuple[SPoly, SPoly]:
+    """Split `p` into `(c, q)` such that `p = c + atom * q`, where `c` is free of `atom`."""
+    var c_terms = List[SPolyTerm]()
+    var q_terms = List[SPolyTerm]()
+    for i in range(len(p.terms)):
+        ref t = p.terms[i]
+        var found_idx = -1
+        for j in range(len(t.mono.factors)):
+            if t.mono.factors[j].atom == atom:
+                found_idx = j
+                break
+        if found_idx < 0:
+            c_terms.append(t.copy())
+        else:
+            var new_facs = List[MonoFactor](capacity=len(t.mono.factors))
+            for j in range(len(t.mono.factors)):
+                ref fac = t.mono.factors[j]
+                if j == found_idx:
+                    if fac.exp > 1:
+                        new_facs.append(MonoFactor(fac.atom, fac.exp - 1))
+                else:
+                    new_facs.append(fac.copy())
+            q_terms.append(SPolyTerm(Monomial(new_facs^), t.coeff))
+    return (SPoly(c_terms^), SPoly(q_terms^))
+
+
+def _spoly_to_term_flat(mut arena: TermArena, p: SPoly) raises -> TermId:
+    """Fallback flat monomial reifier for very high degree (>12) or wide (>16 atoms) polynomials."""
     if len(p.terms) == 0:
         return arena.mk_int(0)
     var zero = arena.mk_int(0)
@@ -614,8 +662,6 @@ def spoly_to_term(mut arena: TermArena, p: SPoly) raises -> TermId:
             if f.exp > 1:
                 if (f.exp <= 8 and arena.is_app(f.atom)
                         and arena.nodes[Int(f.atom)].sym == SYM_SQRT):
-                    # Emit `sqrt(t) * sqrt(t)` (like MetiTarski `Poly.sml`) so `sqrt_squared`
-                    # (`sqrt(X) * sqrt(X) = X`) matches directly!
                     var sq = arena.mk_binary(SYM_MUL, f.atom, f.atom)
                     var rem = f.exp - 2
                     ft = sq
@@ -647,6 +693,152 @@ def spoly_to_term(mut arena: TermArena, p: SPoly) raises -> TermId:
         else:
             acc = term_i
     return acc.or_else(zero)
+
+
+def _spoly_to_horner_iter(
+    mut arena: TermArena,
+    root_p: SPoly,
+    atoms: List[TermId],
+) raises -> TermId:
+    """Strictly iterative Horner reifier (`c + x * q`) matching MetiTarski 2.4 `Poly.sml:71-159`."""
+    # Explicit postorder stack:
+    # phase 0: expand (poly, atom_idx)
+    # phase 1: combine `q_term` -> `prod = a * q_term` (and if `has_c`, push phase 2)
+    # phase 2: combine `c_term` + `prod_term` -> `c_term + prod_term`
+    var work_phase = List[UInt8]()
+    var work_poly = List[SPoly]()
+    var work_idx = List[Int]()
+    var work_atom = List[TermId]()
+    var results = List[TermId]()
+
+    work_phase.append(0)
+    work_poly.append(root_p.copy())
+    work_idx.append(0)
+    work_atom.append(0)
+
+    while len(work_phase) > 0:
+        var ph = work_phase.pop()
+        var p = work_poly.pop()
+        var idx = work_idx.pop()
+        var atom = work_atom.pop()
+
+        if ph == 0:
+            if len(p.terms) == 0:
+                results.append(arena.mk_int(0))
+                continue
+            if p.is_const():
+                results.append(arena.mk_rat(p.const_val()))
+                continue
+            var found = False
+            while idx < len(atoms):
+                var a = atoms[idx]
+                var has_a = False
+                for i in range(len(p.terms)):
+                    ref facs = p.terms[i].mono.factors
+                    for j in range(len(facs)):
+                        if facs[j].atom == a:
+                            has_a = True
+                            break
+                    if has_a:
+                        break
+                if has_a:
+                    found = True
+                    var split = _spoly_split_by_atom(p, a)
+                    var c = split[0].copy()
+                    var q = split[1].copy()
+                    var c_non_zero = not c.is_zero()
+                    if q.is_const():
+                        var qv = q.const_val()
+                        var prod: TermId
+                        if qv == Rational(1):
+                            prod = a
+                        elif qv == Rational(-1):
+                            prod = arena.mk_unary(SYM_NEG, a)
+                        else:
+                            prod = arena.mk_binary(SYM_MUL, a, arena.mk_rat(qv))
+                        if not c_non_zero:
+                            results.append(prod)
+                        else:
+                            # Evaluate `c` then emit `c_term + prod`
+                            results.append(prod)
+                            work_phase.append(2)
+                            work_poly.append(SPoly.zero())
+                            work_idx.append(0)
+                            work_atom.append(0)
+
+                            work_phase.append(0)
+                            work_poly.append(c^)
+                            work_idx.append(idx + 1)
+                            work_atom.append(0)
+                    else:
+                        if c_non_zero:
+                            work_phase.append(2)
+                            work_poly.append(SPoly.zero())
+                            work_idx.append(0)
+                            work_atom.append(0)
+
+                            work_phase.append(0)
+                            work_poly.append(c^)
+                            work_idx.append(idx + 1)
+                            work_atom.append(0)
+
+                        work_phase.append(1)
+                        work_poly.append(SPoly.zero())
+                        work_idx.append(0)
+                        work_atom.append(a)
+
+                        work_phase.append(0)
+                        work_poly.append(q^)
+                        work_idx.append(idx)
+                        work_atom.append(0)
+                    break
+                idx += 1
+            if not found:
+                results.append(_spoly_to_term_flat(arena, p))
+        elif ph == 1:
+            var qt = results.pop()
+            results.append(arena.mk_binary(SYM_MUL, atom, qt))
+        else:
+            var ct = results.pop()
+            var prod = results.pop()
+            results.append(arena.mk_binary(SYM_ADD, ct, prod))
+    return results.pop()
+
+
+def spoly_to_term(mut arena: TermArena, p: SPoly) raises -> TermId:
+    """Reify canonical `SPoly` in MetiTarski 2.4 Horner form (`Poly.sml:60-159`):
+    dominant atoms (quotients > unary special functions > KBO-largest atoms) sit outermost as
+    `c + x * q` without `SYM_POW` bloat (falling back to flat form if degree > 12 or > 16 atoms).
+    """
+    if len(p.terms) == 0:
+        return arena.mk_int(0)
+    if p.is_const():
+        return arena.mk_rat(p.const_val())
+
+    var atoms = List[TermId]()
+    var seen = Dict[TermId, Bool]()
+    var max_deg = 0
+    for i in range(len(p.terms)):
+        ref facs = p.terms[i].mono.factors
+        for j in range(len(facs)):
+            if facs[j].exp > max_deg:
+                max_deg = facs[j].exp
+            var a = facs[j].atom
+            if a not in seen:
+                seen[a] = True
+                atoms.append(a)
+    if max_deg > 12 or len(atoms) > 16:
+        return _spoly_to_term_flat(arena, p)
+
+    # Sort atoms descending by `Poly.sml` `priority` (dominant atom outermost).
+    for i in range(1, len(atoms)):
+        var key = atoms[i]
+        var j = i - 1
+        while j >= 0 and _horner_priority_gt(arena, key, atoms[j]):
+            atoms[j + 1] = atoms[j]
+            j -= 1
+        atoms[j + 1] = key
+    return _spoly_to_horner_iter(arena, p, atoms)
 
 
 struct RFrac(Copyable, Movable):
@@ -1123,16 +1315,28 @@ def lower_rfrac(
                 var num = spoly_add(s0, s1) if sym == SYM_ADD else spoly_sub(s0, s1)
                 memo[cur] = RFrac(num^, one_poly.copy(), g^)
             else:
-                var cf_den = _spoly_common_factor(f0.den, f1.den)
-                var d0_q = f0.den.copy()
-                var d1_q = f1.den.copy()
+                # `Poly.sml:277-288` `nontrivRat`: absorb any constant rational denominator
+                # into its own numerator rather than cross-multiplying the other term by it.
+                var n0 = f0.num.copy()
+                var d0 = f0.den.copy()
+                var n1 = f1.num.copy()
+                var d1 = f1.den.copy()
+                if d0.is_const() and d0.const_val().sign() != 0 and d0.const_val() != Rational(1):
+                    n0 = spoly_scale(n0, Rational(1) / d0.const_val())
+                    d0 = one_poly.copy()
+                if d1.is_const() and d1.const_val().sign() != 0 and d1.const_val() != Rational(1):
+                    n1 = spoly_scale(n1, Rational(1) / d1.const_val())
+                    d1 = one_poly.copy()
+                var cf_den = _spoly_common_factor(d0, d1)
+                var d0_q = d0.copy()
+                var d1_q = d1.copy()
                 if cf_den:
                     var cfv = cf_den.take()
                     d0_q = cfv[1].copy()
                     d1_q = cfv[2].copy()
-                var p1 = spoly_mul(f0.num, d1_q, max_terms)
-                var p2 = spoly_mul(f1.num, d0_q, max_terms)
-                var dn = spoly_mul(f0.den, d1_q, max_terms)
+                var p1 = spoly_mul(n0, d1_q, max_terms)
+                var p2 = spoly_mul(n1, d0_q, max_terms)
+                var dn = spoly_mul(d0, d1_q, max_terms)
                 if not p1 or not p2 or not dn:
                     memo[cur] = None
                     continue
@@ -1700,7 +1904,10 @@ def _simp_rel_zero(
             extra.append(Literal(False, arena.mk_binary(SYM_LE, arg0, zero)))
             return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_EQ, arg0, one)))
         if fsym == SYM_SQRT:
-            return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, arg0, zero)))
+            # Domain guard: `sqrt(t)` is only real when `0 <= t`; emit `~(0 <= t)` so
+            # negative arguments cannot be falsely simplified over R.
+            extra.append(Literal(True, arena.mk_binary(SYM_LE, zero, arg0)))
+            return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_EQ, arg0, zero)))
         if (fsym == SYM_ABS or fsym == SYM_ARCSIN or fsym == SYM_ARCTAN
                 or fsym == SYM_SINH or fsym == SYM_TANH or fsym == SYM_CBRT):
             return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_EQ, arg0, zero)))
@@ -1718,8 +1925,11 @@ def _simp_rel_zero(
         if fsym == SYM_LN:
             extra.append(Literal(False, arena.mk_binary(SYM_LE, arg0, zero)))
             return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, arg0, one)))
+        if fsym == SYM_SQRT:
+            extra.append(Literal(True, arena.mk_binary(SYM_LE, zero, arg0)))
+            return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, arg0, zero)))
         if (fsym == SYM_ARCSIN or fsym == SYM_ARCTAN or fsym == SYM_SINH
-                or fsym == SYM_TANH or fsym == SYM_SQRT or fsym == SYM_CBRT):
+                or fsym == SYM_TANH or fsym == SYM_CBRT):
             return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, arg0, zero)))
         return None
     else:
@@ -1728,8 +1938,13 @@ def _simp_rel_zero(
             return None
         var fsym = arena.nodes[Int(rhs)].sym
         var arg0 = arena.arg(rhs, 0)
-        if fsym == SYM_EXP or fsym == SYM_COSH or fsym == SYM_SQRT:
+        if fsym == SYM_EXP or fsym == SYM_COSH:
             return (LIT_FALSE if lit.negated else LIT_TRUE, lit.copy())
+        if fsym == SYM_SQRT:
+            if not lit.negated:
+                return (LIT_TRUE, lit.copy())
+            # Negated `~(0 <= sqrt(t))` is only contradictory when `0 <= t`; rewrite to `~(0 <= t)`.
+            return (LIT_KEEP, Literal(True, arena.mk_binary(SYM_LE, zero, arg0)))
         if fsym == SYM_LN:
             extra.append(Literal(False, arena.mk_binary(SYM_LE, arg0, zero)))
             return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, one, arg0)))
@@ -1796,7 +2011,20 @@ def simplify_literal_arith(
         and not arena.has_div(arena.arg(lhs, 1))
     )
 
-    # First try rational-preserving special-function isolation on `lhs` and `rhs` separately
+    var diff_term = arena.mk_binary(SYM_SUB, lhs, rhs)
+    # MetiTarski `Poly.sml:60-69`: quotients outrank unary special functions in Horner isolation,
+    # unless one side is ALREADY an isolated bare special function (`sf <= P/Q` or `P/Q <= sf`).
+    var lhs_bare_sf = _is_bare_special(arena, lhs)
+    var rhs_bare_sf = _is_bare_special(arena, rhs)
+    if (arena.has_div(lhs) or arena.has_div(rhs)) and not lhs_bare_sf and not rhs_bare_sf:
+        var q_iso_first = _try_isolate_quotient(arena, sym, lit.negated, diff_term)
+        if case .Some(qres) = q_iso_first:
+            if not already_single_quo:
+                for i in range(len(qres[1])):
+                    extra.append(Literal(False, arena.mk_binary(SYM_EQ, qres[1][i], zero)))
+            return (LIT_KEEP, qres[0], extra^)
+
+    # Next try rational-preserving special-function isolation on `lhs` and `rhs` separately
     # so `sf <= P/Q` and `P/Q <= sf` keep `sf` isolated without multiplying by `Q`!
     var rf_l_opt = lower_rfrac(arena, lhs)
     var rf_r_opt = lower_rfrac(arena, rhs)
@@ -1819,9 +2047,8 @@ def simplify_literal_arith(
                 return (sub2[0], sub2[1], extra^)
             return (LIT_KEEP, iso_lit, extra^)
 
-    var diff_term = arena.mk_binary(SYM_SUB, lhs, rhs)
-    # MetiTarski `Poly.sml:60-158`: try quotient-preserving isolation before cross-multiplying!
-    if arena.has_div(lhs) or arena.has_div(rhs):
+    # Fallback quotient-preserving isolation when `lhs` or `rhs` was a bare special function.
+    if (arena.has_div(lhs) or arena.has_div(rhs)) and (lhs_bare_sf or rhs_bare_sf):
         var q_iso = _try_isolate_quotient(arena, sym, lit.negated, diff_term)
         if case .Some(qres) = q_iso:
             if not already_single_quo:
@@ -2223,18 +2450,47 @@ def _is_elem_prod(arena: TermArena, tid: TermId) -> Bool:
     )
 
 
-def product_split_clause(mut arena: TermArena, lits: List[Literal]) raises -> List[List[Literal]]:
+def _lit_index_in(idx: Int, allowed: List[Int]) -> Bool:
+    for i in range(len(allowed)):
+        if allowed[i] == idx:
+            return True
+    return False
+
+
+def _has_skolem_const(arena: TermArena, tid: TermId) -> Bool:
+    """True iff `tid` contains at least one 0-ary Skolem constant (`Active.sml:117`)."""
+    var stack: List[TermId] = [tid]
+    while len(stack) > 0:
+        var cur = stack.pop()
+        ref node = arena.nodes[Int(cur)]
+        if node.kind == KIND_APP:
+            if Int(node.arity) == 0 and arena.is_skolem_sym(node.sym):
+                return True
+            var start = Int(node.data)
+            for i in range(Int(node.arity)):
+                stack.append(arena.arg_pool[start + i])
+    return False
+
+
+def product_split_clause(
+    mut arena: TermArena,
+    lits: List[Literal],
+    only_maximal: Bool = True,
+) raises -> List[List[Literal]]:
     """MetiTarski product-splitting rule (`Active.sml:51-108` `quotient_split_clause`):
-    if a literal has `(f(t) * u) <= v` or `v <= (f(t) * u)` (oriented via `-u * f(t) <= -v`),
-    return 3 sign-case clauses:
+    inspects `largestLiterals` (when `only_maximal=True`); if a literal has `(f(t) * u) <= v`
+    or `v <= (f(t) * u)`, returns 3 sign-case clauses:
       1. `f(t) <= v / u | u <= 0 | C`
       2. `v / u <= f(t) | 0 <= u | C`
       3. `0 <= v | ~(u <= 0) | ~(0 <= u) | C`   (i.e. `u = 0 => 0 <= v`)
     """
     var out = List[List[Literal]]()
+    var max_idxs = select_maximal_literals(arena, lits) if only_maximal else List[Int]()
     var target_idx = -1
     var best_atom: TermId = 0
     for i in range(len(lits)):
+        if only_maximal and not _lit_index_in(i, max_idxs):
+            continue
         var atom = lits[i].atom
         if not arena.is_app(atom) or arena.nodes[Int(atom)].sym != SYM_LE:
             continue
@@ -2410,18 +2666,29 @@ def _has_piecewise_sym(arena: TermArena, tid: TermId) -> Bool:
     return False
 
 
-def equals_split_clause(mut arena: TermArena, lits: List[Literal]) -> List[List[Literal]]:
-    """MetiTarski `Active.sml` `equals_split_clause`: split a ground positive non-algebraic
-    equality `t = u | C` into `t <= u | C` and `u <= t | C`.
+def equals_split_clause(
+    mut arena: TermArena,
+    lits: List[Literal],
+    only_maximal: Bool = True,
+    require_skolem: Bool = True,
+) -> List[List[Literal]]:
+    """MetiTarski `Active.sml:117-143` `equals_split_clause`: split a maximal ground positive
+    non-algebraic equality `t = u | C` (containing a Skolem constant when `require_skolem=True`)
+    into `t <= u | C` and `u <= t | C`.
     """
     var out = List[List[Literal]]()
+    var max_idxs = select_maximal_literals(arena, lits) if only_maximal else List[Int]()
     var target_idx = -1
     var best_atom: TermId = 0
     for i in range(len(lits)):
+        if only_maximal and not _lit_index_in(i, max_idxs):
+            continue
         ref lit = lits[i]
         if lit.negated or not arena.is_app(lit.atom) or arena.nodes[Int(lit.atom)].sym != SYM_EQ:
             continue
         if not arena.is_ground(lit.atom):
+            continue
+        if require_skolem and not _has_skolem_const(arena, lit.atom):
             continue
         if not arena.has_special(lit.atom) and not arena.has_div(lit.atom):
             continue
@@ -2513,15 +2780,23 @@ def _find_non_alg_square(mut arena: TermArena, t: TermId) raises -> Optional[Tup
     return None
 
 
-def square_split_clause(mut arena: TermArena, lits: List[Literal]) raises -> List[List[Literal]]:
+def square_split_clause(
+    mut arena: TermArena,
+    lits: List[Literal],
+    only_maximal: Bool = True,
+) raises -> List[List[Literal]]:
     """MetiTarski `Active.sml:145-241` `square_split_clause`:
+      - inspects `largestLiterals` (when `only_maximal=True`)
       - `t^2 * u <= 0 | C` -> `t = 0 | u <= 0 | C`  (and symmetric `0 <= t^2 * u`, and negated splits)
       - `t * u = 0 | C`    -> `t = 0 | u = 0 | C`   (and `t^2 = 0 | C` -> `t = 0 | C`)
       - `~(t * u = 0) | C` -> `~(t = 0) | C` and `~(u = 0) | C`
     """
     var out = List[List[Literal]]()
+    var max_idxs = select_maximal_literals(arena, lits) if only_maximal else List[Int]()
     var zero = arena.mk_int(0)
     for idx in range(len(lits)):
+        if only_maximal and not _lit_index_in(idx, max_idxs):
+            continue
         ref lit = lits[idx]
         if not arena.is_app(lit.atom):
             continue

@@ -80,24 +80,31 @@ def _clause_typed_symbols_and_vars(arena: TermArena, c: Clause) -> Tuple[Int, In
     return (total, len(clause_vars))
 
 
-def clause_priority_weight(arena: TermArena, c: Clause) -> Float64:
-    """MetiTarski 2.4 `Waiting.sml` multiplicative clause weight (smaller = popped earlier):
-      `dist * (typedSymbols / 100) * (numVars + 1)^0.4 * (numLits)^0.1 + ln(id + 2) / 10`
-      multiplied by `2.0` if not in SOS.
+comptime DEFAULT_MAX_WEIGHT: Float64 = 2000.0
+comptime DEFAULT_SOS_WEIGHT_FACTOR: Float64 = 2.0
+
+
+def clause_priority_weight(
+    arena: TermArena,
+    c: Clause,
+    sos_weight_factor: Float64 = DEFAULT_SOS_WEIGHT_FACTOR,
+) -> Float64:
+    """MetiTarski 2.4 `Waiting.sml:141-199` multiplicative clause weight (smaller = popped earlier):
+      `dist * (typedSymbols / 100) * (numVars + 1)^0.4 * (numLits)^0.1 + ln(id) / 10`
+      multiplied by `sos_weight_factor` (default `2.0`) when not in SOS.
     """
     if len(c.lits) == 0:
         return -1.0e9
     var sv = _clause_typed_symbols_and_vars(arena, c)
     var sym_w = Float64(sv[0]) / 100.0
-    if sym_w < 0.05:
-        sym_w = 0.05
     var var_w = Float64(sv[1] + 1) ** 0.4
     var lit_w = Float64(len(c.lits)) ** 0.1
-    var dist = c.distance if c.distance >= 1.0 else 1.0
-    var prio = log(Float64(Int(c.id) + 2)) / 10.0
+    var dist = c.distance if c.distance > 0.0 else 1.0
+    var cid = Int(c.id)
+    var prio = log(Float64(cid if cid >= 1 else 1)) / 10.0
     var total = dist * sym_w * var_w * lit_w + prio
     if not c.is_sos:
-        total *= 2.0
+        total *= sos_weight_factor
     return total
 
 
@@ -114,19 +121,25 @@ struct _HeapEntry(Copyable, Movable):
 
 struct WaitingQueue(Movable):
     """Binary min-heap of passive clauses with immediate `empty_clause` and `priority_clauses` slots
-    (matching MetiTarski 2.4 `Waiting.sml:57-58`).
+    (matching MetiTarski 2.4 `Waiting.sml:57-58, 209`).
     """
 
     var heap: List[_HeapEntry]
     var priority_clauses: List[Clause]
     var empty_clause: Optional[Clause]
     var max_weight: Float64
+    var sos_weight_factor: Float64
 
-    def __init__(out self, max_weight: Float64 = 0.0):
+    def __init__(
+        out self,
+        max_weight: Float64 = DEFAULT_MAX_WEIGHT,
+        sos_weight_factor: Float64 = DEFAULT_SOS_WEIGHT_FACTOR,
+    ):
         self.heap = List[_HeapEntry]()
         self.priority_clauses = List[Clause]()
         self.empty_clause = None
         self.max_weight = max_weight
+        self.sos_weight_factor = sos_weight_factor
 
     def is_empty(self) -> Bool:
         return (not self.empty_clause) and len(self.priority_clauses) == 0 and len(self.heap) == 0
@@ -147,7 +160,7 @@ struct WaitingQueue(Movable):
             if not self.empty_clause or len(c.labels) < len(self.empty_clause.value().labels):
                 self.empty_clause = c^
             return
-        var w = clause_priority_weight(arena, c)
+        var w = clause_priority_weight(arena, c, self.sos_weight_factor)
         if not bypass_max_weight and self.max_weight > 0.0 and w > self.max_weight:
             return
         self.heap.append(_HeapEntry(w, c^))

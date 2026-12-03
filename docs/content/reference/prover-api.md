@@ -32,12 +32,18 @@ Tuning options for `Prover` (clause limits, RCF timeouts, axiom tier, splitting,
 | `use_splitting` | `Bool` | Enable case splitting on ground clauses with 2+ non-algebraic literals |
 | `use_algebraic_subsumption` | `Bool` | Drop clauses algebraically implied by active polynomial facts |
 | `use_preflight_refute` | `Bool` | Run fast numerical counterexample sampling before saturation |
-| `optimize_proof` | `Bool` | Minimize unsat-core premises to keep proof cones compact |
+| `optimize_proof` | `Bool` | Minimize unsat-core premises post-hoc to keep proof cones compact |
 | `trace` | `Bool` | Print diagnostic trace lines during saturation (default `False`) |
+| `use_sos` | `Bool` | Hard-enforce set-of-support restriction (`False` = soft 2× weight penalty, matching Original MetiTarski) |
+| `max_run_outside_sos` | `Int` | Maximum consecutive non-SOS given clauses before switching focus (default `150`) |
+| `rerun_high_max_alg` | `Bool` | Retry in-place with `max_alg_clause_syms = 1001` preserving level-0 clauses on exhaustion |
+| `quick_alg_simp` | `Bool` | Use fast bounded RCF queries during algebraic literal deletion and subsumption |
+| `use_quotient_zero_split` | `Bool` | Enable direct ground quotient sign-splitting rule |
+| `use_sturm_deduce` | `Bool` | Enable Sturm-based special-function bound deduction on nonlinear literals |
 
 | Method | Signature | Description |
 |---|---|---|
-| `__init__` | `__init__(max_given: Int = 500, max_clauses: Int = 4000, max_alg_clause_syms: Int = 120, rcf_rlimit: Int = 100_000, rcf_tlimit_ms: Int = 250, time_limit_ms: Int = 0, axiom_tier: Int = 0, max_split_depth: Int = 10, use_splitting: Bool = True, use_algebraic_subsumption: Bool = True, use_preflight_refute: Bool = True, optimize_proof: Bool = True, trace: Bool = False)` | Construct a prover configuration with explicit or default limits. |
+| `__init__` | `__init__(max_given: Int = 500, max_clauses: Int = 4000, max_alg_clause_syms: Int = 120, rcf_rlimit: Int = 100_000, rcf_tlimit_ms: Int = 250, time_limit_ms: Int = 0, axiom_tier: Int = 0, max_split_depth: Int = 100, use_splitting: Bool = True, use_algebraic_subsumption: Bool = True, use_preflight_refute: Bool = True, optimize_proof: Bool = True, trace: Bool = False, use_sos: Bool = False, max_run_outside_sos: Int = 150, rerun_high_max_alg: Bool = True, quick_alg_simp: Bool = True, use_quotient_zero_split: Bool = True, use_sturm_deduce: Bool = True)` | Construct a prover configuration with explicit or default limits. |
 
 ### `ProveResult` { #proveresult .api-name }
 
@@ -119,7 +125,7 @@ Two-stage MetiTarski search: fast Tier-0 pass followed by extended Tier-1 + Spli
 
 ### `ParsedProblem` { #parsedproblem .api-name }
 
-Complete parsed MetiTarski TPTP problem including included `.ax` & inline `cnf` axioms.
+Complete parsed MetiTarski TPTP/SMT-LIB2 problem including included `.ax` axioms and warnings.
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -127,6 +133,7 @@ Complete parsed MetiTarski TPTP problem including included `.ax` & inline `cnf` 
 | `goal_clauses` | `List[List[Literal]]` | Negated conjecture lowered into CNF clauses |
 | `axioms` | `List[AxiomDef]` | Axioms loaded from `include('Axioms/...')` and inline `cnf`/`fof` axioms |
 | `has_explicit_axioms` | `Bool` | `True` when the file included or defined explicit axioms |
+| `warnings` | `List[String]` | Non-fatal parser warnings (e.g. missing axiom `include(...)` files) |
 
 ### `parse_tptp_conjecture` { #parse_tptp_conjecture .api-name }
 
@@ -136,12 +143,14 @@ Complete parsed MetiTarski TPTP problem including included `.ax` & inline `cnf` 
 def parse_tptp_conjecture(
     mut arena: TermArena,
     src: String,
+    reject_free_fof_vars: Bool = True,
+    expand_lgen: Bool = True,
 ) raises -> Tuple[String, List[List[Literal]]]
 ```
 
 </div>
 
-Parse an in-memory MetiTarski TPTP conjecture string (backward-compatible helper).
+Parse an in-memory MetiTarski TPTP conjecture string (rejects free FOF variables by default).
 
 ### `parse_tptp_file` { #parse_tptp_file .api-name }
 
@@ -152,12 +161,71 @@ def parse_tptp_file(
     mut arena: TermArena,
     path: String,
     tptp_root: String = "",
+    reject_free_fof_vars: Bool = True,
+    expand_lgen: Bool = True,
 ) raises -> ParsedProblem
 ```
 
 </div>
 
 Faithfully parse a MetiTarski `.tptp` file along with all its `include('Axioms/...')` & inline `cnf` axioms.
+
+### `format_tstp_proof` { #format_tstp_proof .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def format_tstp_proof(
+    arena: TermArena,
+    problem_name: String,
+    proof: MTProof,
+    proof_root: ProofId,
+) -> String
+```
+
+</div>
+
+Format an `MTProof` refutation cone in standard TSTP CNFRefutation syntax (`--tstp`).
+
+### `parse_smt2_conjecture` { #parse_smt2_conjecture .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def parse_smt2_conjecture(
+    mut arena: TermArena,
+    src: String,
+    name: String = "smt2_problem",
+) raises -> ParsedProblem
+```
+
+</div>
+
+Parse an SMT-LIB2 (`.smt2`) real-arithmetic problem into negated-goal CNF clauses.
+
+### `parse_smt2_file` { #parse_smt2_file .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def parse_smt2_file(mut arena: TermArena, path: String) raises -> ParsedProblem
+```
+
+</div>
+
+Read and parse an SMT-LIB2 `.smt2` file into a `ParsedProblem`.
+
+### `format_smt2_clauses` { #format_smt2_clauses .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def format_smt2_clauses(arena: TermArena, clauses: List[List[Literal]]) -> String
+```
+
+</div>
+
+Serialize CNF clauses (negated conjecture) into an SMT-LIB2 `.smt2` script.
 
 ## Term arena & symbols { #term-arena-and-symbols }
 

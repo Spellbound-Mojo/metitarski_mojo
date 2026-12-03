@@ -2,10 +2,12 @@
 
 <div class="hero" markdown="1">
 
-An automatic theorem prover in Mojo 1.2 for real-valued inequalities involving
-special functions (`exp`, `ln`, `sin`, `cos`, `arctan`, `sqrt`, `abs`, and
-more). Everything runs in memory using exact rational arithmetic, 1D root
-isolation (`poly_mojo`), and Z3 (`libz3`).
+A native Mojo 1.2 implementation of
+[MetiTarski](https://www.cl.cam.ac.uk/~lp15/papers/Arith/) — an automatic
+theorem prover for real-valued inequalities involving special functions (`exp`,
+`ln`, `sin`, `cos`, `arctan`, `sqrt`, `abs`, and more). Everything runs in
+memory using exact rational arithmetic, 1D root isolation (`poly_mojo`), and Z3
+(`libz3`).
 
 ```sh
 pixi run mojo run -I src -I ../z3_mojo/src docs/examples/quickstart.mojo
