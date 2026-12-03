@@ -1101,15 +1101,18 @@ def _parse_tptp_stream(
     while pos < len(toks) and toks[pos].kind != TOK_EOF:
         if toks[pos].kind == TOK_IDENT and toks[pos].text == "include":
             pos += 1
-            if toks[pos].kind != TOK_LPAREN:
+            if pos >= len(toks) or toks[pos].kind != TOK_LPAREN:
                 raise Error("TPTP parser: expected '(' after 'include'")
             pos += 1
+            if pos >= len(toks) or toks[pos].kind == TOK_EOF or toks[pos].kind == TOK_RPAREN or toks[pos].kind == TOK_DOT:
+                raise Error("TPTP parser: expected include path after 'include('")
             var rel_path = toks[pos].text
             pos += 1
-            while pos < len(toks) and toks[pos].kind != TOK_DOT:
+            while pos < len(toks) and toks[pos].kind != TOK_DOT and toks[pos].kind != TOK_EOF:
                 pos += 1
-            if pos < len(toks):
-                pos += 1
+            if pos >= len(toks) or toks[pos].kind != TOK_DOT:
+                raise Error("TPTP parser: expected '.' closing include")
+            pos += 1
             included_paths.append(rel_path)
             if load_includes and tptp_root.byte_length() > 0:
                 var full = String(tptp_root, "/", rel_path)
@@ -1130,17 +1133,21 @@ def _parse_tptp_stream(
         if toks[pos].kind == TOK_IDENT and (toks[pos].text == "fof" or toks[pos].text == "cnf"):
             var is_fof = (toks[pos].text == "fof")
             pos += 1
-            if toks[pos].kind != TOK_LPAREN:
+            if pos >= len(toks) or toks[pos].kind != TOK_LPAREN:
                 raise Error("TPTP parser: expected '(' after 'fof'/'cnf'")
             pos += 1
+            if pos >= len(toks) or toks[pos].kind == TOK_EOF:
+                raise Error("TPTP parser: unexpected EOF expecting formula name")
             var name = toks[pos].text
             pos += 1
-            if toks[pos].kind != TOK_COMMA:
+            if pos >= len(toks) or toks[pos].kind != TOK_COMMA:
                 raise Error("TPTP parser: expected ',' after name")
             pos += 1
+            if pos >= len(toks) or toks[pos].kind == TOK_EOF:
+                raise Error("TPTP parser: unexpected EOF expecting formula role")
             var role = toks[pos].text
             pos += 1
-            if toks[pos].kind != TOK_COMMA:
+            if pos >= len(toks) or toks[pos].kind != TOK_COMMA:
                 raise Error("TPTP parser: expected ',' after role")
             pos += 1
 

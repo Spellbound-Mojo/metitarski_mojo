@@ -422,6 +422,8 @@ def _simp_rel_zero(
             var t = pair[0]
             var r = pair[1]
             if r.sign() == 0:
+                if arena.has_div(t):
+                    return None
                 return (LIT_FALSE if lit.negated else LIT_TRUE, lit.copy())
             return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_EQ, t, zero)))
         if not arena.is_app(target) or Int(arena.nodes[Int(target)].arity) != 1:
@@ -429,6 +431,8 @@ def _simp_rel_zero(
         var fsym = arena.nodes[Int(target)].sym
         var arg0 = arena.arg(target, 0)
         if fsym == SYM_EXP or fsym == SYM_COSH:
+            if arena.has_div(arg0):
+                return None
             return (LIT_TRUE if lit.negated else LIT_FALSE, lit.copy())
         if fsym == SYM_LN:
             extra.append(Literal(False, arena.mk_binary(SYM_LE, arg0, zero)))
@@ -456,6 +460,8 @@ def _simp_rel_zero(
             var t = pair[0]
             var r = pair[1]
             if r.sign() == 0:
+                if arena.has_div(t):
+                    return None
                 return (LIT_FALSE if lit.negated else LIT_TRUE, lit.copy())
             if r.sign() > 0:
                 return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, t, zero)))
@@ -465,6 +471,8 @@ def _simp_rel_zero(
         var fsym = arena.nodes[Int(lhs)].sym
         var arg0 = arena.arg(lhs, 0)
         if fsym == SYM_EXP or fsym == SYM_COSH:
+            if arena.has_div(arg0):
+                return None
             return (LIT_TRUE if lit.negated else LIT_FALSE, lit.copy())
         if fsym == SYM_LN:
             extra.append(Literal(False, arena.mk_binary(SYM_LE, arg0, zero)))
@@ -487,6 +495,8 @@ def _simp_rel_zero(
             var t = pair[0]
             var r = pair[1]
             if r.sign() == 0:
+                if arena.has_div(t):
+                    return None
                 return (LIT_FALSE if lit.negated else LIT_TRUE, lit.copy())
             if r.sign() > 0:
                 return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, zero, t)))
@@ -496,6 +506,8 @@ def _simp_rel_zero(
         var fsym = arena.nodes[Int(rhs)].sym
         var arg0 = arena.arg(rhs, 0)
         if fsym == SYM_EXP or fsym == SYM_COSH:
+            if arena.has_div(arg0):
+                return None
             return (LIT_FALSE if lit.negated else LIT_TRUE, lit.copy())
         if fsym == SYM_SQRT:
             if not lit.negated:
@@ -1442,16 +1454,22 @@ def quotient_zero_split_clause(mut arena: TermArena, lits: List[Literal]) raises
 
 
 def _has_piecewise_sym(arena: TermArena, tid: TermId) -> Bool:
+    var seen = Dict[TermId, Bool]()
     var stack: List[TermId] = [tid]
     while len(stack) > 0:
         var cur = stack.pop()
+        if cur in seen:
+            continue
+        seen[cur] = True
         ref node = arena.nodes[Int(cur)]
         if node.kind == KIND_APP:
             if node.sym == SYM_ABS or node.sym == SYM_MIN or node.sym == SYM_MAX:
                 return True
             var start = Int(node.data)
             for i in range(Int(node.arity)):
-                stack.append(arena.arg_pool[start + i])
+                var ch = arena.arg_pool[start + i]
+                if ch not in seen:
+                    stack.append(ch)
     return False
 
 
@@ -1513,9 +1531,12 @@ def equals_split_clause(
 
 def _collect_mul_factors(mut arena: TermArena, root: TermId) raises -> List[TermId]:
     """Iteratively flatten `a * b`, `-a`, and `a^k` (small integer `k >= 2`) into multiplicative factors."""
+    comptime MAX_MUL_FACTORS: Int = 64
     var out = List[TermId]()
     var stack: List[TermId] = [root]
     while len(stack) > 0:
+        if len(out) + len(stack) > MAX_MUL_FACTORS:
+            return List[TermId]()
         var cur = stack.pop()
         if arena.is_app(cur):
             var sym = arena.nodes[Int(cur)].sym
@@ -1537,6 +1558,8 @@ def _collect_mul_factors(mut arena: TermArena, root: TermId) raises -> List[Term
                         try:
                             var ei = Int(er.numerator())
                             if ei >= 2 and ei <= 8:
+                                if len(out) + len(stack) + ei > MAX_MUL_FACTORS:
+                                    return List[TermId]()
                                 for _ in range(ei):
                                     stack.append(base)
                                 continue
@@ -1614,6 +1637,9 @@ def square_split_clause(
             continue
         var expr = u if t_zero else t
         if not arena.has_special(expr) and not arena.has_div(expr):
+            continue
+        # Scalar safety: never split apart a negated literal containing unlowered divisions (`1/0`, `0^0`).
+        if lit.negated and arena.has_div(expr):
             continue
 
         var cand_kind: UInt8 = 0

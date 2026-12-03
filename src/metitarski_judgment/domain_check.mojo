@@ -168,6 +168,11 @@ def _find_constant_domain_violation(
     var zero_r = Rational(0)
     var one_r = Rational(1)
     var neg_one_r = Rational(-1)
+    var pi_lo_r = Rational(31415926)
+    var pi_scale_r = Rational(10000000)
+    var neg_pi_scale_r = Rational(-10000000)
+    var pow_min_r = Rational(-64)
+    var pow_max_r = Rational(64)
     var one_i = Integer(1)
     var two_i = Integer(2)
 
@@ -234,6 +239,8 @@ def _find_constant_domain_violation(
                     return "Domain refusal: constant division by zero"
                 if v0.kind == _CVAL_RAT and v1.kind == _CVAL_RAT:
                     out = _ConstVal(_CVAL_RAT, v0.rat / v1.rat)
+                elif v0.kind == _CVAL_RAT and v0.rat.sign() == 0 and v1.kind == _CVAL_PI_MUL and v1.rat.sign() != 0:
+                    out = _ConstVal(_CVAL_RAT, zero_r)
                 elif v0.kind == _CVAL_PI_MUL and v1.kind == _CVAL_RAT:
                     out = _ConstVal(_CVAL_PI_MUL, v0.rat / v1.rat)
                 elif v0.kind == _CVAL_PI_MUL and v1.kind == _CVAL_PI_MUL and v1.rat.sign() != 0:
@@ -244,30 +251,47 @@ def _find_constant_domain_violation(
                         return "Domain refusal: zero raised to non-positive constant power"
                     if v0.rat.sign() < 0 and v1.rat.denominator() != one_i:
                         return "Domain refusal: negative constant raised to non-integer power"
-                    if v1.rat.denominator() == one_i:
+                    if v0.rat.sign() == 0 and v1.rat.sign() > 0:
+                        out = _ConstVal(_CVAL_RAT, zero_r)
+                    elif v1.rat.denominator() == one_i and v1.rat >= pow_min_r and v1.rat <= pow_max_r:
                         var ei = Int(v1.rat.numerator())
-                        if ei >= -64 and ei <= 64:
-                            var acc = one_r
-                            var ae = ei if ei >= 0 else -ei
-                            var b = v0.rat
-                            while ae > 0:
-                                if (ae & 1) != 0:
-                                    acc = acc * b
-                                ae >>= 1
-                                if ae > 0:
-                                    b = b * b
-                            if ei < 0:
-                                acc = one_r / acc
-                            out = _ConstVal(_CVAL_RAT, acc)
+                        var acc = one_r
+                        var ae = ei if ei >= 0 else -ei
+                        var b = v0.rat
+                        while ae > 0:
+                            if (ae & 1) != 0:
+                                acc = acc * b
+                            ae >>= 1
+                            if ae > 0:
+                                b = b * b
+                        if ei < 0:
+                            acc = one_r / acc
+                        out = _ConstVal(_CVAL_RAT, acc)
+                elif v0.kind == _CVAL_PI_MUL and v0.rat.sign() < 0 and v1.kind == _CVAL_RAT and v1.rat.denominator() != one_i:
+                    return "Domain refusal: negative constant raised to non-integer power"
+                elif v0.kind == _CVAL_RAT and v0.rat.sign() == 0 and v1.kind == _CVAL_PI_MUL:
+                    if v1.rat.sign() <= 0:
+                        return "Domain refusal: zero raised to non-positive constant power"
+                    out = _ConstVal(_CVAL_RAT, zero_r)
+                elif (v0.kind == _CVAL_RAT or v0.kind == _CVAL_PI_MUL) and v0.rat.sign() < 0 and v1.kind == _CVAL_PI_MUL and v1.rat.sign() != 0:
+                    return "Domain refusal: negative constant raised to non-integer power"
             elif sym == SYM_SQRT and ar == 1:
-                if v0.kind == _CVAL_RAT and v0.rat.sign() < 0:
+                if (v0.kind == _CVAL_RAT or v0.kind == _CVAL_PI_MUL) and v0.rat.sign() < 0:
                     return "Domain refusal: sqrt applied to negative constant"
+                if v0.kind == _CVAL_RAT and v0.rat.sign() == 0:
+                    out = _ConstVal(_CVAL_RAT, zero_r)
             elif (sym == SYM_LN or sym == SYM_LOG) and ar == 1:
-                if v0.kind == _CVAL_RAT and v0.rat.sign() <= 0:
+                if (v0.kind == _CVAL_RAT or v0.kind == _CVAL_PI_MUL) and v0.rat.sign() <= 0:
                     return "Domain refusal: logarithm applied to non-positive constant"
+                if v0.kind == _CVAL_RAT and v0.rat == one_r:
+                    out = _ConstVal(_CVAL_RAT, zero_r)
             elif (sym == SYM_ARCSIN or sym == SYM_ARCCOS) and ar == 1:
                 if v0.kind == _CVAL_RAT and (v0.rat < neg_one_r or v0.rat > one_r):
                     return "Domain refusal: arcsin/arccos applied to constant outside [-1, 1]"
+                if v0.kind == _CVAL_PI_MUL:
+                    var scaled = v0.rat * pi_lo_r
+                    if scaled >= pi_scale_r or scaled <= neg_pi_scale_r:
+                        return "Domain refusal: arcsin/arccos applied to constant outside [-1, 1]"
             elif sym == SYM_NTHRT and ar == 2:
                 if v0.kind == _CVAL_RAT:
                     if v0.rat.sign() == 0:
@@ -275,6 +299,11 @@ def _find_constant_domain_violation(
                     if v1.kind == _CVAL_RAT:
                         if v0.rat.sign() < 0 and v1.rat.sign() == 0:
                             return "Domain refusal: negative root of zero"
+                        if v0.rat.denominator() == one_i and (v0.rat.numerator() % two_i == Integer(0)) and v1.rat.sign() < 0:
+                            return "Domain refusal: even root of negative constant"
+                        if v0.rat.sign() > 0 and v1.rat.sign() == 0:
+                            out = _ConstVal(_CVAL_RAT, zero_r)
+                    elif v1.kind == _CVAL_PI_MUL:
                         if v0.rat.denominator() == one_i and (v0.rat.numerator() % two_i == Integer(0)) and v1.rat.sign() < 0:
                             return "Domain refusal: even root of negative constant"
             elif sym == SYM_TAN and ar == 1:

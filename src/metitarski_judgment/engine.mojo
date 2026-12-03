@@ -17,7 +17,7 @@ from metitarski.prover import (
     STATUS_PROVED, STATUS_EXHAUSTED, STATUS_LIMIT, STATUS_COUNTEREXAMPLE,
 )
 from metitarski.api import Expr, Formula, Solver, build_goal_clauses
-from .domain_check import DomainContext, DomainCheckResult, classify_scalar_domain
+from .domain_check import DomainContext, DomainCheckResult, classify_scalar_domain, DOMAIN_EMPTY_GOAL
 from .reconstruct import JudgmentRecipe, reconstruct_recipe, EVIDENCE_UNCHECKED
 
 
@@ -104,6 +104,10 @@ struct MetiTarskiEngine(Copyable, Movable):
         extra_axioms: List[AxiomDef] = List[AxiomDef](),
     ) raises -> EngineOutcome:
         """Run full domain-guarded, independently verified MetiTarski proof pipeline."""
+        if len(negated_goal_clauses) == 0:
+            var dchk_empty = DomainCheckResult(DOMAIN_EMPTY_GOAL, List[String](), "Empty negated goal")
+            return EngineOutcome(ENGINE_REFUSED_DOMAIN, dchk_empty^, None, None, "Empty negated goal")
+
         # 1. Scalar domain safety check (Gate MT-G5), covering both goal clauses and any user `extra_axioms`.
         var domain_clauses = negated_goal_clauses.copy()
         for ai in range(len(extra_axioms)):

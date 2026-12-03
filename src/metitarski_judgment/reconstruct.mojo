@@ -134,47 +134,6 @@ def _lits_key(lits: List[Literal]) -> String:
     return out^
 
 
-def _sorted_clause_keys(clauses: List[List[Literal]]) -> List[String]:
-    """Return sorted deduplicated canonical clause keys for subset-cache provenance matching."""
-    var keys = List[String](capacity=len(clauses))
-    for i in range(len(clauses)):
-        keys.append(_lits_key(clauses[i]))
-    for i in range(1, len(keys)):
-        var k = keys[i]
-        var j = i - 1
-        while j >= 0 and k < keys[j]:
-            keys[j + 1] = keys[j]
-            j -= 1
-        keys[j + 1] = k
-    var uniq = List[String](capacity=len(keys))
-    for i in range(len(keys)):
-        if i == 0 or keys[i] != keys[i - 1]:
-            uniq.append(keys[i])
-    return uniq^
-
-
-def _is_subset_sorted_keys(core: List[String], query: List[String]) -> Bool:
-    """True iff sorted key list `core` is a subset of sorted key list `query`."""
-    var ci = 0
-    var qi = 0
-    while ci < len(core) and qi < len(query):
-        if core[ci] == query[qi]:
-            ci += 1
-            qi += 1
-        elif core[ci] > query[qi]:
-            qi += 1
-        else:
-            return False
-    return ci == len(core)
-
-
-def _has_ext_core_subset(ext_cores: List[List[String]], qkeys: List[String]) -> Bool:
-    for i in range(len(ext_cores)):
-        if _is_subset_sorted_keys(ext_cores[i], qkeys):
-            return True
-    return False
-
-
 def _has_proof_cycle(proof: MTProof, root: ProofId) raises -> Bool:
     """Iterative 3-color cycle & `step.id == index` check on `proof` reachable from `root`."""
     if Int(root) < 0 or Int(root) >= len(proof.steps):
@@ -308,32 +267,8 @@ def _terms_alpha_match(
     return True
 
 
-def _lits_alpha_match(
-    arena: TermArena,
-    l1: Literal,
-    l2: Literal,
-    mut fwd: Dict[VarId, VarId],
-    mut rev: Dict[VarId, VarId],
-) raises -> Bool:
-    """True iff `l1` and `l2` match under a consistent bijective variable renaming (modulo `=` symmetry)."""
-    if l1.negated != l2.negated:
-        return False
-    var f1 = fwd.copy()
-    var r1 = rev.copy()
-    if _terms_alpha_match(arena, l1.atom, l2.atom, f1, r1):
-        fwd = f1^
-        rev = r1^
-        return True
-    if (arena.is_app(l1.atom) and arena.nodes[Int(l1.atom)].sym == SYM_EQ and Int(arena.nodes[Int(l1.atom)].arity) == 2
-            and arena.is_app(l2.atom) and arena.nodes[Int(l2.atom)].sym == SYM_EQ and Int(arena.nodes[Int(l2.atom)].arity) == 2):
-        var f2 = fwd.copy()
-        var r2 = rev.copy()
-        if (_terms_alpha_match(arena, arena.arg(l1.atom, 0), arena.arg(l2.atom, 1), f2, r2)
-                and _terms_alpha_match(arena, arena.arg(l1.atom, 1), arena.arg(l2.atom, 0), f2, r2)):
-            fwd = f2^
-            rev = r2^
-            return True
-    return False
+def _is_binary_eq(arena: TermArena, t: TermId) -> Bool:
+    return arena.is_app(t) and arena.nodes[Int(t)].sym == SYM_EQ and Int(arena.nodes[Int(t)].arity) == 2
 
 
 struct _AlphaState(Copyable, Movable):
@@ -391,21 +326,33 @@ def _clauses_alpha_equiv(
     var stack = List[_AlphaState]()
     stack.append(_AlphaState(0, init_used^, Dict[VarId, VarId](), Dict[VarId, VarId]()))
     var steps = 0
-    while len(stack) > 0 and steps < 256:
+    while len(stack) > 0 and steps < 512:
         steps += 1
         var st = stack.pop()
         if st.idx == n:
             return True
         ref la = a[st.idx]
+        var la_eq = _is_binary_eq(arena, la.atom)
         for j in range(n):
             if st.used[j]:
                 continue
-            var nf = st.fwd.copy()
-            var nr = st.rev.copy()
-            if _lits_alpha_match(arena, la, b[j], nf, nr):
-                var nu = st.used.copy()
-                nu[j] = True
-                stack.append(_AlphaState(st.idx + 1, nu^, nf^, nr^))
+            ref lb = b[j]
+            if la.negated != lb.negated:
+                continue
+            var nf1 = st.fwd.copy()
+            var nr1 = st.rev.copy()
+            if _terms_alpha_match(arena, la.atom, lb.atom, nf1, nr1):
+                var nu1 = st.used.copy()
+                nu1[j] = True
+                stack.append(_AlphaState(st.idx + 1, nu1^, nf1^, nr1^))
+            if la_eq and _is_binary_eq(arena, lb.atom):
+                var nf2 = st.fwd.copy()
+                var nr2 = st.rev.copy()
+                if (_terms_alpha_match(arena, arena.arg(la.atom, 0), arena.arg(lb.atom, 1), nf2, nr2)
+                        and _terms_alpha_match(arena, arena.arg(la.atom, 1), arena.arg(lb.atom, 0), nf2, nr2)):
+                    var nu2 = st.used.copy()
+                    nu2[j] = True
+                    stack.append(_AlphaState(st.idx + 1, nu2^, nf2^, nr2^))
     return False
 
 
@@ -716,7 +663,6 @@ def reconstruct_recipe(
     var dep_flags = Dict[UInt8, Bool]()
     var ext_claims = List[ExternalClaimRecord]()
     var checker_rcf = RCFEngine(rlimit=200_000, tlimit_ms=1000)
-    var ext_unsat_cores = List[List[String]]()
 
     for ci in range(len(cone)):
         ref st = cone[ci]
@@ -959,14 +905,9 @@ def reconstruct_recipe(
                         if st.conclusion[si].is_algebraic(arena, ground_only=False):
                             var neg_u: List[Literal] = [st.conclusion[si].negate()]
                             q.append(neg_u^)
-                    var qkeys = _sorted_clause_keys(q)
-                    var smt_before = checker_rcf.stats.smt_calls
                     if checker_rcf.check_sat_with_vars(arena, q) != RCF_UNSAT:
                         return _fail_recipe(String("Step ", Int(st.id), ": alg_lit_del deleted literal is NOT RCF-unsat"))
-                    if checker_rcf.stats.smt_calls > smt_before:
-                        ext_unsat_cores.append(qkeys^)
-                        used_ext = True
-                    elif _has_ext_core_subset(ext_unsat_cores, qkeys):
+                    if checker_rcf.last_unsat_used_smt:
                         used_ext = True
                 if used_ext:
                     ops.append(RecipeOp(OP_RCF_EXTERNAL_CLAIM, st.id, st.parents.copy(), st.conclusion.copy(), DEP_EXTERNAL, st.note))
@@ -988,16 +929,9 @@ def reconstruct_recipe(
                         if not pl[li].is_algebraic(arena, ground_only=True):
                             return _fail_recipe(String("Step ", Int(st.id), ": rcf_contradiction premise contains non-ground or non-algebraic literal"))
                     q.append(pl^)
-                var qkeys = _sorted_clause_keys(q)
-                var smt_before = checker_rcf.stats.smt_calls
                 if checker_rcf.check_sat(arena, q) != RCF_UNSAT:
                     return _fail_recipe(String("Step ", Int(st.id), ": rcf_contradiction premises are NOT RCF-unsat"))
-                var used_ext = False
-                if checker_rcf.stats.smt_calls > smt_before:
-                    ext_unsat_cores.append(qkeys^)
-                    used_ext = True
-                elif _has_ext_core_subset(ext_unsat_cores, qkeys):
-                    used_ext = True
+                var used_ext = checker_rcf.last_unsat_used_smt
                 if used_ext:
                     ops.append(RecipeOp(OP_RCF_EXTERNAL_CLAIM, st.id, st.parents.copy(), st.conclusion.copy(), DEP_EXTERNAL, st.note))
                     dep_flags[DEP_EXTERNAL] = True

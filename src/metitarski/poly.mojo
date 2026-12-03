@@ -207,7 +207,7 @@ def _is_pow_fn(arena: TermArena, sym: SymId, ar: Int) -> Bool:
 
 def _is_atom_strictly_pos(arena: TermArena, tid: TermId) raises -> Bool:
     """True iff atom `tid` is provably `> 0` for all real assignments."""
-    if not arena.is_app(tid):
+    if not arena.is_app(tid) or arena.has_div(tid):
         return False
     ref nd = arena.nodes[Int(tid)]
     var s = nd.sym
@@ -229,6 +229,8 @@ def _is_atom_strictly_pos(arena: TermArena, tid: TermId) raises -> Bool:
 
 def _is_atom_nonneg(arena: TermArena, tid: TermId, exp: Int) raises -> Bool:
     """True iff `tid^exp >= 0` for all real assignments."""
+    if arena.has_div(tid):
+        return False
     if exp % 2 == 0 or _is_atom_strictly_pos(arena, tid):
         return True
     if not arena.is_app(tid):
@@ -1002,6 +1004,8 @@ def _try_fold_special_poly(arena: TermArena, sym: SymId, p: SPoly) raises -> Opt
 
 
 def _is_provably_nonzero_atom(arena: TermArena, tid: TermId) -> Bool:
+    if arena.has_div(tid):
+        return False
     if arena.is_rat(tid):
         return arena.rat_value(tid).sign() != 0
     if arena.is_app(tid):
