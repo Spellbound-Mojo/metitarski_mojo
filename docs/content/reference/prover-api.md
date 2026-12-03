@@ -263,7 +263,7 @@ def format_smt2_clauses(arena: TermArena, clauses: List[List[Literal]]) -> Strin
 
 </div>
 
-Serialize CNF clauses (negated conjecture) into an SMT-LIB2 `.smt2` script.
+Serialize CNF clauses (negated conjecture) into a round-trippable SMT-LIB2 `.smt2` script.
 
 ## Term arena & symbols { #term-arena-and-symbols }
 

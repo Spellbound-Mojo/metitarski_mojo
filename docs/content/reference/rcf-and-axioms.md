@@ -239,6 +239,7 @@ A valid clause popped during backjumping or deleted by a deeper split level to r
 | `proof_id` | `ProofId` | Proof step ID in `MTProof` |
 | `distance` | `Float64` | Search priority distance |
 | `is_sos` | `Bool` | `True` if the clause belongs to the set of support |
+| `origin_name` | `String` | — |
 
 ### `DeletedClauseEntry` { #deletedclauseentry .api-name }
 
@@ -264,6 +265,7 @@ One active case-split frame on `SplitStack` (odd = left branch, even = right bra
 | `parent_proof_id` | `ProofId` | Proof step ID of the parent clause |
 | `parent_distance` | `Float64` | Search priority distance of the parent clause |
 | `parent_is_sos` | `Bool` | `True` if the parent clause belonged to the set of support |
+| `parent_origin_name` | `String` | — |
 | `leaf_marker_proof_id` | `ProofId` | Proof step ID that closed the paired left branch (for `rightCollapse`) |
 | `leaf_marker_labels` | `List[Int32]` | Split labels of the left-branch refutation |
 
@@ -309,7 +311,7 @@ Iterative case-splitting & backjumping stack mirroring MetiTarski 2.4 `SplitStac
 | `has_active_left_lit` | `has_active_left_lit(lit: Literal) -> Bool` | Return `True` if `lit` is already assumed on an active left branch. |
 | `save_deleted_clause` | `save_deleted_clause(deleting_labels: List[Int32], var cl: RestoredClause)` | Record a lower-level clause deleted/simplified by a clause with `deleting_labels` (`SplitStack.sml:647-698`), so backtracking restores it if any level in `deleting_labels` is popped. |
 | `save_clause_for_level` | `save_clause_for_level(lvl: Int32, var cl: RestoredClause)` | Register a lower-level clause to be restored into `waiting` when split `lvl` is popped. |
-| `push_split` | `push_split(left_lit: Literal, var right_lits: List[Literal], parent_lits: List[Literal], parent_labels: List[Int32], parent_proof_id: ProofId, parent_distance: Float64, parent_is_sos: Bool) -> Tuple[Int32, List[Int32]]` | Push a new odd-level left split frame (`SplitStack.sml:714`) and return `(level, left_labels)`. |
+| `push_split` | `push_split(left_lit: Literal, var right_lits: List[Literal], parent_lits: List[Literal], parent_labels: List[Int32], parent_proof_id: ProofId, parent_distance: Float64, parent_is_sos: Bool, parent_origin_name: String = "") -> Tuple[Int32, List[Int32]]` | Push a new odd-level left split frame (`SplitStack.sml:714`) and return `(level, left_labels)`. |
 | `handle_empty_clause` | `handle_empty_clause(empty_labels: List[Int32], empty_proof_id: ProofId = NO_PROOF) -> BacktrackResult` | Process a derived empty clause without recording `right_collapse` nodes in an `MTProof`. *(+1 overload)* |
 | `unforced_backtrack` | `unforced_backtrack() -> UnforcedBacktrackResult` | MetiTarski `SplitStack.sml:1110-1134` `unforcedBacktrack`: when `waiting` empties while inside an active split branch, pop the top split frame, restore its parent and any deleted clauses unlocked by popping it, and keep searching. |
 | `collect_level0_restored` | `collect_level0_restored() -> List[RestoredClause]` | Collect all level-0 clauses preserved in active frame parents or `deleted_clauses` for in-place `maxalg = 1001` retry (`Resolution.sml:282-289`). |

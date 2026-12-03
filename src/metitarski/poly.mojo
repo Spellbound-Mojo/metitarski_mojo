@@ -412,6 +412,14 @@ def _divide_spoly_by_factors(p: SPoly, common: List[MonoFactor]) -> SPoly:
             else:
                 new_fs.append(mfs[mi].copy())
         out.append(SPolyTerm(Monomial(new_fs^), p.terms[ti].coeff))
+    # Re-sort by canonical `mono_lt`: dividing `a*b + a^2` by `a` yields `[b, a]`, which can invert `mono_lt`!
+    for i in range(1, len(out)):
+        var key = out[i].copy()
+        var j = i - 1
+        while j >= 0 and mono_lt(key.mono, out[j].mono):
+            out[j + 1] = out[j].copy()
+            j -= 1
+        out[j + 1] = key^
     return SPoly(out^)
 
 
@@ -1075,7 +1083,7 @@ def _cancel_common_rfrac(
     return (_divide_spoly_by_factors(num, gcd_fs), _divide_spoly_by_factors(den, gcd_fs))
 
 
-def _spoly_univar_coeffs(p: SPoly) -> Optional[Tuple[TermId, List[Rational]]]:
+def _spoly_univar_coeffs(p: SPoly) raises -> Optional[Tuple[TermId, List[Rational]]]:
     """If `p` is a non-constant univariate polynomial in a single atom `x` with `deg <= 64`,
     return `(x, [c_0, c_1, ..., c_d])` with `c_d != 0`.
     """
@@ -1105,7 +1113,7 @@ def _spoly_univar_coeffs(p: SPoly) -> Optional[Tuple[TermId, List[Rational]]]:
     for i in range(len(p.terms)):
         ref fs = p.terms[i].mono.factors
         var deg = 0 if len(fs) == 0 else fs[0].exp
-        coeffs[deg] = p.terms[i].coeff
+        coeffs[deg] = coeffs[deg] + p.terms[i].coeff
     return (atom, coeffs^)
 
 
@@ -1489,23 +1497,22 @@ def lower_rfrac(
             ref f0 = memo[c0].value()
             ref f1 = memo[c1].value()
             var g = merge_guards(f0.guards, f1.guards)
-            # Evaluate exponent `f1` if constant integer in [-4096, 4096] (handles `exp-362-60*`, `100c`, `nthrt`!).
+            # Evaluate integer exponent in [-4096, 4096]; keep only total positive integer powers `> 4096`
+            # atomic so `ei < -4096`, fractional, and symbolic powers cannot bypass Scalar `has_div` guards!
             if not (f1.num.is_const() and f1.den.is_const()) or f1.den.const_val().sign() == 0:
-                memo[cur] = RFrac(SPoly.from_atom(cur), one_poly.copy(), g^)
+                memo[cur] = None
                 continue
             var er = f1.num.const_val() / f1.den.const_val()
             if er.denominator() != Integer(1):
+                memo[cur] = None
+                continue
+            if er > Rational(4096):
                 memo[cur] = RFrac(SPoly.from_atom(cur), one_poly.copy(), g^)
                 continue
-            var ei: Int
-            try:
-                ei = Int(er.numerator())
-            except:
-                memo[cur] = RFrac(SPoly.from_atom(cur), one_poly.copy(), g^)
+            if er < Rational(-4096):
+                memo[cur] = None
                 continue
-            if ei < -4096 or ei > 4096:
-                memo[cur] = RFrac(SPoly.from_atom(cur), one_poly.copy(), g^)
-                continue
+            var ei = Int(er.numerator())
             if ei == 0:
                 if f0.num.is_zero():
                     memo[cur] = None

@@ -619,6 +619,8 @@ def _simplify_literal_arith_once(
     if sym >= SYM_FIRST_USER and ar == 1:
         var sname = arena.sym_names[Int(sym)]
         if sname == "$real":
+            if arena.has_div(arena.arg(atom, 0)):
+                return (LIT_KEEP, lit.copy())
             return (LIT_FALSE if lit.negated else LIT_TRUE, lit.copy())
         if sname == "$rat":
             var orig_a0 = arena.arg(atom, 0)
@@ -1305,6 +1307,7 @@ def product_split_clause(
     var max_idxs = select_maximal_literals(arena, lits, ground_only) if only_maximal else List[Int]()
     var target_idx = -1
     var best_atom: TermId = 0
+    var best_f_guards = List[TermId]()
     for i in range(len(lits)):
         if only_maximal and not _lit_index_in(i, max_idxs):
             continue
@@ -1322,12 +1325,18 @@ def product_split_clause(
             has_prod = True
             prod_f = arena.arg(rhs, 0)
         if has_prod:
-            # Scalar soundness (MT-G5): Branch 3 (`u = 0`) drops `f`; never split negated `~(f * u <= v)` if `has_div(f)`.
-            if lits[i].negated and arena.has_div(prod_f):
-                continue
+            # Scalar soundness (MT-G5): Branch 3 (`u = 0`) drops `f` for BOTH polarities.
+            # If `has_div(f)`, extract exact Scalar denominator guards via `lower_rfrac`; skip if unlowerable (`1/0`, `0^0`).
+            var f_guards = List[TermId]()
+            if arena.has_div(prod_f):
+                var rf_f = lower_rfrac(arena, prod_f)
+                if not rf_f:
+                    continue
+                f_guards = rf_f.value().guards.copy()
             if target_idx < 0 or kbo_compare(arena, atom, best_atom) == KBO_GREATER:
                 target_idx = i
                 best_atom = atom
+                best_f_guards = f_guards^
     if target_idx < 0:
         return out^
 
@@ -1367,11 +1376,13 @@ def product_split_clause(
     b2.append(Literal(False, arena.mk_binary(SYM_LE, zero, u)))
     out.append(b2^)
 
-    # Branch 3: u = 0  ->  0 <= v (with polarity `pol`) | ~(u <= 0) | ~(0 <= u) | rest
+    # Branch 3: u = 0  ->  0 <= v (with polarity `pol`) | ~(u <= 0) | ~(0 <= u) | f_guards=0 | rest
     var b3 = rest.copy()
     b3.append(Literal(pol, arena.mk_binary(SYM_LE, zero, v)))
     b3.append(Literal(True, arena.mk_binary(SYM_LE, u, zero)))
     b3.append(Literal(True, arena.mk_binary(SYM_LE, zero, u)))
+    for gi in range(len(best_f_guards)):
+        b3.append(Literal(False, arena.mk_binary(SYM_EQ, best_f_guards[gi], zero)))
     out.append(b3^)
 
     return out^
