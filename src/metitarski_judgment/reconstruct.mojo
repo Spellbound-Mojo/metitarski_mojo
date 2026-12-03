@@ -13,7 +13,7 @@ from metitarski.clause import (
     Literal, Clause, ProofId, ProofStep, MTProof,
     INF_AXIOM, INF_ASSUME, INF_ARITH, INF_DECISION, INF_SPLIT, INF_CASE_SPLIT,
     INF_SUBST, INF_RESOLVE, INF_REFL, INF_EQUALITY,
-    sort_and_dedup_lits, rename_clause_apart,
+    sort_and_dedup_lits, simplify_clause_eq_rules, rename_clause_apart,
 )
 from metitarski.arith import (
     simplify_clause_arith, product_split_clause, equals_split_clause,
@@ -285,6 +285,9 @@ def _verify_neq_conv_step(
                 var simp = simplify_clause_arith(arena, out)
                 if simp and _lits_key(simp.value()) == expected_key:
                     return True
+                var simp_g = simplify_clause_arith(arena, out, ground_only=True)
+                if simp_g and _lits_key(simp_g.value()) == expected_key:
+                    return True
     return False
 
 
@@ -293,29 +296,47 @@ def _verify_factor_step(
     p0: List[Literal],
     expected_key: String,
 ) raises -> Bool:
-    """Independently check whether unifying two same-sign literals of `p0` yields `expected_key`."""
+    """Independently check whether unifying two same-sign literals of `p0` (including symmetric
+    `SYM_EQ` orientation, `Rule.sml:702`) yields `expected_key`.
+    """
     for i in range(len(p0)):
         ref li = p0[i]
         if not arena.is_app(li.atom):
             continue
+        var sym_i = arena.nodes[Int(li.atom)].sym
+        var is_eq = (sym_i == SYM_EQ and Int(arena.nodes[Int(li.atom)].arity) == 2)
         for j in range(i + 1, len(p0)):
             ref lj = p0[j]
             if li.negated != lj.negated or not arena.is_app(lj.atom):
                 continue
-            if arena.nodes[Int(li.atom)].sym != arena.nodes[Int(lj.atom)].sym:
+            if sym_i != arena.nodes[Int(lj.atom)].sym:
                 continue
-            var subst = Subst()
-            if not arena.unify(li.atom, lj.atom, subst):
-                continue
-            var out = List[Literal](capacity=len(p0) - 1)
-            for k in range(len(p0)):
-                if k != j:
-                    out.append(Literal(p0[k].negated, arena.apply_subst(p0[k].atom, subst)))
-            if _lits_key(out) == expected_key:
-                return True
-            var simp = simplify_clause_arith(arena, out)
-            if simp and _lits_key(simp.value()) == expected_key:
-                return True
+            var n_orient = 2 if (is_eq and Int(arena.nodes[Int(lj.atom)].arity) == 2) else 1
+            for ori in range(n_orient):
+                var subst = Subst()
+                var ok: Bool
+                if ori == 0:
+                    ok = arena.unify(li.atom, lj.atom, subst)
+                else:
+                    var l1 = arena.arg(li.atom, 0)
+                    var r1 = arena.arg(li.atom, 1)
+                    var l2 = arena.arg(lj.atom, 0)
+                    var r2 = arena.arg(lj.atom, 1)
+                    ok = (l2 != r2) and arena.unify(l1, r2, subst) and arena.unify(r1, l2, subst)
+                if not ok:
+                    continue
+                var out = List[Literal](capacity=len(p0) - 1)
+                for k in range(len(p0)):
+                    if k != j:
+                        out.append(Literal(p0[k].negated, arena.apply_subst(p0[k].atom, subst)))
+                if _lits_key(out) == expected_key:
+                    return True
+                var simp = simplify_clause_arith(arena, out)
+                if simp and _lits_key(simp.value()) == expected_key:
+                    return True
+                var simp_g = simplify_clause_arith(arena, out, ground_only=True)
+                if simp_g and _lits_key(simp_g.value()) == expected_key:
+                    return True
     return False
 
 
@@ -324,7 +345,9 @@ def _verify_refl_resolve_step(
     p0: List[Literal],
     expected_key: String,
 ) raises -> Bool:
-    """Independently check whether unifying `lhs = rhs` in a negative equality literal yields `expected_key`."""
+    """Independently check whether unifying `lhs = rhs` in a negative equality literal yields `expected_key`
+    (covers both reflexivity resolution and `Rule.expandAbbrevs`).
+    """
     for i in range(len(p0)):
         ref lit = p0[i]
         if not lit.negated or not arena.is_app(lit.atom) or arena.nodes[Int(lit.atom)].sym != SYM_EQ:
@@ -338,8 +361,13 @@ def _verify_refl_resolve_step(
         for k in range(len(p0)):
             if k != i:
                 out.append(Literal(p0[k].negated, arena.apply_subst(p0[k].atom, subst)))
+        if _lits_key(out) == expected_key:
+            return True
         var simp = simplify_clause_arith(arena, out)
         if simp and _lits_key(simp.value()) == expected_key:
+            return True
+        var simp_g = simplify_clause_arith(arena, out, ground_only=True)
+        if simp_g and _lits_key(simp_g.value()) == expected_key:
             return True
     return False
 
@@ -382,6 +410,9 @@ def reconstruct_recipe(
         var simp = simplify_clause_arith(arena, negated_goal_clauses[i])
         if simp:
             goal_keys[_lits_key(simp.value())] = True
+        var simp_g = simplify_clause_arith(arena, negated_goal_clauses[i], ground_only=True)
+        if simp_g:
+            goal_keys[_lits_key(simp_g.value())] = True
 
     # 2. Build registered audited axiom table (Tier 0 + Tier 1 + any explicit extra axioms).
     var reg_axioms = auto_include_axioms(arena, negated_goal_clauses, tier=1)
@@ -389,7 +420,7 @@ def reconstruct_recipe(
         reg_axioms.append(extra_axioms[i].copy())
     var axiom_key_to_name = Dict[String, String]()
     for i in range(len(reg_axioms)):
-        var cleaned = sort_and_dedup_lits(reg_axioms[i].lits.copy())
+        var cleaned = simplify_clause_eq_rules(arena, reg_axioms[i].lits.copy())
         if not cleaned[1]:
             axiom_key_to_name[_lits_key(cleaned[0])] = reg_axioms[i].name
 

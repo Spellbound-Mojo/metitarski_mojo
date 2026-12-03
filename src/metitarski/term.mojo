@@ -541,7 +541,7 @@ struct TermArena(Movable):
                         return False
                 else:
                     subst.bind(vp, t)
-            elif p == t:
+            elif p == t and self.is_ground(p):
                 continue
             elif kp == KIND_APP and self.nodes[Int(t)].kind == KIND_APP:
                 ref np = self.nodes[Int(p)]

@@ -12,7 +12,7 @@ from std.testing import assert_true, assert_false, assert_equal
 from apn_mojo import Rational
 from metitarski import (
     TermArena, Literal, Clause, MTProof, NO_PROOF,
-    SYM_ADD, SYM_MUL, SYM_DIV, SYM_POW, SYM_LE, SYM_EQ,
+    SYM_ADD, SYM_MUL, SYM_DIV, SYM_NEG, SYM_POW, SYM_LE, SYM_EQ,
     SYM_EXP, SYM_LN, SYM_SIN, SYM_COS, SYM_ARCCOS, SYM_ARCSIN,
     SYM_SQRT, SYM_MIN, SYM_MAX, SYM_ABS,
     KBO_LESS, KBO_EQUAL, KBO_GREATER, KBO_INCOMPARABLE,
@@ -22,8 +22,9 @@ from metitarski import (
     parse_tptp_conjecture,
     Context, Real, sqrt, exp, prove,
 )
+from metitarski.clause import simplify_clause_eq_rules, expand_abbrevs_one_step
 from metitarski.kbo import sym_weight, sym_subterm_coeff, sym_precedence
-from metitarski.arith import lower_rfrac, spoly_to_term, LIT_KEEP, LIT_TRUE, LIT_FALSE
+from metitarski.arith import lower_rfrac, spoly_to_term, _is_elem_prod, LIT_KEEP, LIT_TRUE, LIT_FALSE
 from metitarski.formula import (
     FNode, FM_LIT, FM_AND, FM_OR, FM_IFF, FM_FORALL,
     skolemize_and_cnf, split_goal_formula,
@@ -442,6 +443,100 @@ def test_round3_power_flags_split_goal_miniscoping_and_parsers() raises:
     print("  [PASS] Round-3 #1, #5, #7-arith, #8: Power flags, splitGoal, pred arg simp, miniscoping, TPTP & SMT2 connectives/let")
 
 
+def test_round4_rule_simplify_arith_and_include_warnings() raises:
+    # 1. Item #1 (`Rule.sml:498-569`): `simplify_clause_eq_rules` & `expand_abbrevs_one_step`
+    var a1 = TermArena()
+    var x = a1.fresh_skolem("x")
+    var y = a1.fresh_skolem("y")
+    var vX = a1.mk_var_named("X")
+    var p_sym = a1.intern_sym("p_pred")
+    # Reflexive tautology `x = x` -> tautology
+    var eq_xx = Literal(False, a1.mk_binary(SYM_EQ, x, x))
+    assert_true(simplify_clause_eq_rules(a1, [eq_xx])[1])
+    # Irreflexive `~(x = x) | p(x)` -> `[p(x)]`
+    var neq_xx = Literal(True, a1.mk_binary(SYM_EQ, x, x))
+    var px = Literal(False, a1.mk_unary(p_sym, x))
+    var r_irrefl = simplify_clause_eq_rules(a1, [neq_xx, px])
+    assert_false(r_irrefl[1])
+    assert_equal(len(r_irrefl[0]), 1)
+    assert_true(r_irrefl[0][0] == px)
+    # Symmetric duplicate `x = y | y = x` -> 1 literal
+    var eq_xy = Literal(False, a1.mk_binary(SYM_EQ, x, y))
+    var eq_yx = Literal(False, a1.mk_binary(SYM_EQ, y, x))
+    var r_sym_dup = simplify_clause_eq_rules(a1, [eq_xy, eq_yx])
+    assert_false(r_sym_dup[1])
+    assert_equal(len(r_sym_dup[0]), 1)
+    # Symmetric tautology `x = y | ~(y = x)` -> tautology
+    var neq_yx = Literal(True, a1.mk_binary(SYM_EQ, y, x))
+    assert_true(simplify_clause_eq_rules(a1, [eq_xy, neq_yx])[1])
+    # `expand_abbrevs_one_step`: `~(X = sin(x)) | p(X)` -> `[p(sin(x))]`
+    var sin_x = a1.mk_unary(SYM_SIN, x)
+    var neq_ab = Literal(True, a1.mk_binary(SYM_EQ, vX, sin_x))
+    var pX = Literal(False, a1.mk_unary(p_sym, vX))
+    var exp_res = expand_abbrevs_one_step(a1, [neq_ab, pX])
+    assert_true(Bool(exp_res))
+    assert_equal(len(exp_res.value()), 1)
+    assert_equal(exp_res.value()[0].atom, a1.mk_unary(p_sym, sin_x))
+    # Occurs check rejects `~(X = sin(X)) | p(X)`
+    var neq_occ = Literal(True, a1.mk_binary(SYM_EQ, vX, a1.mk_unary(SYM_SIN, vX)))
+    assert_false(Bool(expand_abbrevs_one_step(a1, [neq_occ, pX])))
+
+    # 2. Item #4a (`Active.sml:20-27`): `_is_elem_prod` excludes `abs(x) * y`
+    var abs_prod = a1.mk_binary(SYM_MUL, a1.mk_unary(SYM_ABS, x), y)
+    var exp_prod = a1.mk_binary(SYM_MUL, a1.mk_unary(SYM_EXP, x), y)
+    assert_false(_is_elem_prod(a1, abs_prod))
+    assert_true(_is_elem_prod(a1, exp_prod))
+
+    # 3. Item #4b (`Active.sml:238`): `square_split_clause` selects KBO-maximal splittable literal
+    # `sin(x)^2 * y <= 0` vs `exp(x)^2 * y <= 0` (`exp` weight 2500 < `sin` weight 3500, so `sin` is KBO-greater!)
+    var l_exp_sq = Literal(False, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_MUL, a1.mk_binary(SYM_POW, a1.mk_unary(SYM_EXP, x), a1.mk_int(2)), y), a1.mk_int(0)))
+    var l_sin_sq = Literal(False, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_MUL, a1.mk_binary(SYM_POW, sin_x, a1.mk_int(2)), y), a1.mk_int(0)))
+    # Put smaller `exp` literal FIRST and larger `sin` literal SECOND (`only_maximal=False`)
+    var sq_out = square_split_clause(a1, [l_exp_sq, l_sin_sq], only_maximal=False)
+    assert_equal(len(sq_out), 1)
+    # The split must have targeted `sin(x)^2 * y <= 0`, leaving `l_exp_sq` untouched and emitting `sin(x) = 0`!
+    var saw_sin_zero = False
+    for li in range(len(sq_out[0])):
+        if sq_out[0][li].atom == a1.mk_binary(SYM_EQ, sin_x, a1.mk_int(0)):
+            saw_sin_zero = True
+    assert_true(saw_sin_zero)
+
+    # 4. Item #4c (`Poly.sml:367`): non-ground `(-X) <= (-Y)` flips to `Y <= X` under `ground_only=True`
+    var vY = a1.mk_var_named("Y")
+    var neg_x = a1.mk_unary(SYM_NEG, vX)
+    var neg_y = a1.mk_unary(SYM_NEG, vY)
+    var neg_le = Literal(False, a1.mk_binary(SYM_LE, neg_x, neg_y))
+    var s_neg_le = simplify_literal_arith(a1, neg_le, ground_only=True)
+    assert_equal(s_neg_le[0], LIT_KEEP)
+    assert_equal(a1.arg(s_neg_le[1].atom, 0), vY)
+    assert_equal(a1.arg(s_neg_le[1].atom, 1), vX)
+
+    # 5. Item #5 (`metis.sml:939-993`): missing `general.ax`, transitive deps (`log -> ln`),
+    #    order-sensitive `includeToFn` (`arccos` does not cover `cos`), and `warn_on_functions` (`atan`)!
+    var a5 = TermArena()
+    var p_log = parse_tptp_conjecture(a5, "fof(c_log, conjecture, ! [X] : (0 < X => log(X) <= X)).")
+    var w_log = _check_missing_includes(a5, p_log[1], ["Axioms/log.ax"])
+    var saw_gen = False
+    var saw_ln_dep = False
+    for wi in range(len(w_log)):
+        if "general.ax" in w_log[wi]:
+            saw_gen = True
+        if "'ln'" in w_log[wi] and "'log'" in w_log[wi]:
+            saw_ln_dep = True
+    assert_true(saw_gen)
+    assert_true(saw_ln_dep)
+
+    var a6 = TermArena()
+    var p_atan = parse_tptp_conjecture(a6, "fof(c_atan, conjecture, ! [X] : (atan(X) <= 2)).")
+    var w_atan = _check_missing_includes(a6, p_atan[1], ["Axioms/general.ax"])
+    var saw_unrec = False
+    for wi in range(len(w_atan)):
+        if "Unrecognized Special Functions" in w_atan[wi] and "atan" in w_atan[wi]:
+            saw_unrec = True
+    assert_true(saw_unrec)
+    print("  [PASS] Round-4 #1, #4, #5: Rule.simplify eq/abbrevs, arith splits/neg-flip, include & unknown-fn warnings")
+
+
 def main() raises:
     print("=== MetiTarski Track A Faithfulness Tests ===")
     test_item2_kbo_and_atom_to_terms()
@@ -451,4 +546,5 @@ def main() raises:
     test_round2_skolem_definitional_cnf_and_transitive_includes()
     test_round2_arith_ground_policy_and_type_preds()
     test_round3_power_flags_split_goal_miniscoping_and_parsers()
+    test_round4_rule_simplify_arith_and_include_warnings()
     print("=== ALL TRACK A FAITHFULNESS TESTS PASSED ===")

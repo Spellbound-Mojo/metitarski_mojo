@@ -17,7 +17,7 @@ from .term import (
     SYM_FIRST_USER,
     is_special_sym,
 )
-from .clause import Literal, Clause, sort_and_dedup_lits
+from .clause import Literal, Clause, sort_and_dedup_lits, simplify_clause_eq_rules
 from .kbo import kbo_compare, KBO_GREATER, select_maximal_literals
 from .poly import (
     MonoFactor, Monomial, SPolyTerm, SPoly, RFrac,
@@ -598,6 +598,13 @@ def _simplify_literal_arith_once(
             if lit.negated:
                 holds = not holds
             return (LIT_TRUE if holds else LIT_FALSE, lit.copy())
+        # MetiTarski `Poly.sml:367`: flip `(-s) <= (-t)` -> `t <= s` and `(-s) = (-t)` -> `t = s`.
+        if (arena.is_app(nl) and arena.nodes[Int(nl)].sym == SYM_NEG and Int(arena.nodes[Int(nl)].arity) == 1
+                and arena.is_app(nr) and arena.nodes[Int(nr)].sym == SYM_NEG and Int(arena.nodes[Int(nr)].arity) == 1):
+            var s_inner = arena.arg(nl, 0)
+            var t_inner = arena.arg(nr, 0)
+            nl = t_inner
+            nr = s_inner
         var cand = Literal(lit.negated, arena.mk_binary(sym, nl, nr))
         var z_ng = _simp_rel_zero(arena, cand, extra)
         if case .Some(zng) = z_ng:
@@ -1050,7 +1057,7 @@ def simplify_clause_arith(
                 return None
             elif gres[0] == LIT_KEEP:
                 out.append(gres[1])
-    var cleaned = sort_and_dedup_lits(out^)
+    var cleaned = simplify_clause_eq_rules(arena, out^)
     if cleaned[1]:
         return None
     if is_arith_tautology(arena, cleaned[0]):
@@ -1060,13 +1067,15 @@ def simplify_clause_arith(
 
 
 def _is_elem_prod(arena: TermArena, tid: TermId) -> Bool:
-    """MetiTarski `Active.sml:25-27` `is_elem_prod`: `f(t) * u` where `f(t)` is special and `u` is non-constant."""
+    """MetiTarski `Active.sml:20-27` `is_elem_prod`: `f(t) * u` where `f(t)` is a special function
+    (excluding `abs`, per `Poly.is_special_function`) and `u` is non-constant."""
     if not arena.is_app(tid) or arena.nodes[Int(tid)].sym != SYM_MUL or arena.nodes[Int(tid)].arity != 2:
         return False
     var f = arena.arg(tid, 0)
     var u = arena.arg(tid, 1)
     return (
         arena.is_app(f)
+        and arena.nodes[Int(f)].sym != SYM_ABS
         and is_special_sym(arena.nodes[Int(f)].sym, Int(arena.nodes[Int(f)].arity))
         and not arena.is_rat(u)
     )
@@ -1405,6 +1414,14 @@ def square_split_clause(
     var out = List[List[Literal]]()
     var max_idxs = select_maximal_literals(arena, lits, ground_only) if only_maximal else List[Int]()
     var zero = arena.mk_int(0)
+    # MetiTarski `Active.sml:238`: pick the KBO-maximal splittable literal (`find_max`), not the first match.
+    var target_idx = -1
+    var best_atom: TermId = 0
+    var best_kind: UInt8 = 0  # 1 = EQ square, 2 = EQ mul, 3 = LE square
+    var best_x: TermId = 0
+    var best_y: TermId = 0
+    var best_t_zero = False
+
     for idx in range(len(lits)):
         if only_maximal and not _lit_index_in(idx, max_idxs):
             continue
@@ -1426,71 +1443,87 @@ def square_split_clause(
         if not arena.has_special(expr) and not arena.has_div(expr):
             continue
 
-        var rest = List[Literal](capacity=len(lits) - 1)
-        for k in range(len(lits)):
-            if k != idx:
-                rest.append(lits[k])
-
+        var cand_kind: UInt8 = 0
+        var cand_x: TermId = 0
+        var cand_y: TermId = 0
         if rel == SYM_EQ:
             var sq = _find_non_alg_square(arena, expr)
             if case .Some(pair) = sq:
-                var x = pair[0]
-                var y = pair[1]
-                var y_one = arena.is_rat(y) and arena.rat_value(y) == Rational(1)
-                if not lit.negated:
-                    var b = rest.copy()
-                    b.append(Literal(False, arena.mk_binary(SYM_EQ, x, zero)))
-                    if not y_one:
-                        b.append(Literal(False, arena.mk_binary(SYM_EQ, y, zero)))
-                    out.append(b^)
-                    return out^
-                else:
-                    var b1 = rest.copy()
-                    b1.append(Literal(True, arena.mk_binary(SYM_EQ, x, zero)))
-                    out.append(b1^)
-                    if not y_one:
-                        var b2 = rest.copy()
-                        b2.append(Literal(True, arena.mk_binary(SYM_EQ, y, zero)))
-                        out.append(b2^)
-                    return out^
-            if arena.is_app(expr) and arena.nodes[Int(expr)].sym == SYM_MUL and Int(arena.nodes[Int(expr)].arity) == 2:
-                var f0 = arena.arg(expr, 0)
-                var f1 = arena.arg(expr, 1)
-                if not lit.negated:
-                    var b = rest.copy()
-                    b.append(Literal(False, arena.mk_binary(SYM_EQ, f0, zero)))
-                    if f1 != f0:
-                        b.append(Literal(False, arena.mk_binary(SYM_EQ, f1, zero)))
-                    out.append(b^)
-                    return out^
-                else:
-                    var b1 = rest.copy()
-                    b1.append(Literal(True, arena.mk_binary(SYM_EQ, f0, zero)))
-                    out.append(b1^)
-                    if f1 != f0:
-                        var b2 = rest.copy()
-                        b2.append(Literal(True, arena.mk_binary(SYM_EQ, f1, zero)))
-                        out.append(b2^)
-                    return out^
+                cand_kind = 1
+                cand_x = pair[0]
+                cand_y = pair[1]
+            elif arena.is_app(expr) and arena.nodes[Int(expr)].sym == SYM_MUL and Int(arena.nodes[Int(expr)].arity) == 2:
+                cand_kind = 2
+                cand_x = arena.arg(expr, 0)
+                cand_y = arena.arg(expr, 1)
         else:
-            # rel == SYM_LE
             var sq = _find_non_alg_square(arena, expr)
             if case .Some(pair) = sq:
-                var x = pair[0]
-                var y = pair[1]
-                var y_le = arena.mk_binary(SYM_LE, zero, y) if t_zero else arena.mk_binary(SYM_LE, y, zero)
-                if not lit.negated:
-                    var b = rest.copy()
-                    b.append(Literal(False, arena.mk_binary(SYM_EQ, x, zero)))
-                    b.append(Literal(False, y_le))
-                    out.append(b^)
-                    return out^
-                else:
-                    var b1 = rest.copy()
-                    b1.append(Literal(True, arena.mk_binary(SYM_EQ, x, zero)))
-                    out.append(b1^)
-                    var b2 = rest.copy()
-                    b2.append(Literal(True, y_le))
-                    out.append(b2^)
-                    return out^
+                cand_kind = 3
+                cand_x = pair[0]
+                cand_y = pair[1]
+
+        if cand_kind != 0:
+            if target_idx < 0 or kbo_compare(arena, lit.atom, best_atom) == KBO_GREATER:
+                target_idx = idx
+                best_atom = lit.atom
+                best_kind = cand_kind
+                best_x = cand_x
+                best_y = cand_y
+                best_t_zero = t_zero
+
+    if target_idx < 0:
+        return out^
+
+    var target_neg = lits[target_idx].negated
+    var rest = List[Literal](capacity=len(lits) - 1)
+    for k in range(len(lits)):
+        if k != target_idx:
+            rest.append(lits[k])
+
+    if best_kind == 1:
+        var y_one = arena.is_rat(best_y) and arena.rat_value(best_y) == Rational(1)
+        if not target_neg:
+            var b = rest.copy()
+            b.append(Literal(False, arena.mk_binary(SYM_EQ, best_x, zero)))
+            if not y_one:
+                b.append(Literal(False, arena.mk_binary(SYM_EQ, best_y, zero)))
+            out.append(b^)
+        else:
+            var b1 = rest.copy()
+            b1.append(Literal(True, arena.mk_binary(SYM_EQ, best_x, zero)))
+            out.append(b1^)
+            if not y_one:
+                var b2 = rest.copy()
+                b2.append(Literal(True, arena.mk_binary(SYM_EQ, best_y, zero)))
+                out.append(b2^)
+    elif best_kind == 2:
+        if not target_neg:
+            var b = rest.copy()
+            b.append(Literal(False, arena.mk_binary(SYM_EQ, best_x, zero)))
+            if best_y != best_x:
+                b.append(Literal(False, arena.mk_binary(SYM_EQ, best_y, zero)))
+            out.append(b^)
+        else:
+            var b1 = rest.copy()
+            b1.append(Literal(True, arena.mk_binary(SYM_EQ, best_x, zero)))
+            out.append(b1^)
+            if best_y != best_x:
+                var b2 = rest.copy()
+                b2.append(Literal(True, arena.mk_binary(SYM_EQ, best_y, zero)))
+                out.append(b2^)
+    else:
+        var y_le = arena.mk_binary(SYM_LE, zero, best_y) if best_t_zero else arena.mk_binary(SYM_LE, best_y, zero)
+        if not target_neg:
+            var b = rest.copy()
+            b.append(Literal(False, arena.mk_binary(SYM_EQ, best_x, zero)))
+            b.append(Literal(False, y_le))
+            out.append(b^)
+        else:
+            var b1 = rest.copy()
+            b1.append(Literal(True, arena.mk_binary(SYM_EQ, best_x, zero)))
+            out.append(b1^)
+            var b2 = rest.copy()
+            b2.append(Literal(True, y_le))
+            out.append(b2^)
     return out^

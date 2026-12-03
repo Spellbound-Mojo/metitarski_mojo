@@ -133,6 +133,81 @@ def sort_and_dedup_lits(var lits: List[Literal]) -> Tuple[List[Literal], Bool]:
     return (out^, taut)
 
 
+def simplify_clause_eq_rules(arena: TermArena, var lits: List[Literal]) -> Tuple[List[Literal], Bool]:
+    """MetiTarski `Rule.sml:498-528, 560-569` `isTautology` + `removeIrrefl` + `removeSym`:
+    - Detects reflexive tautology `t = t | C` and symmetric tautology `x = y | ~(y = x) | C`.
+    - Removes irreflexive literals `~(t = t)`.
+    - Collapses symmetric equality duplicates `x = y | y = x` and `~(x = y) | ~(y = x)`.
+    - Returns `(sorted_deduped_lits, is_tautology)`.
+    """
+    var filtered = List[Literal](capacity=len(lits))
+    var seen_pos_eq = Dict[String, Bool]()
+    var seen_neg_eq = Dict[String, Bool]()
+    for i in range(len(lits)):
+        var lit = lits[i]
+        if arena.is_app(lit.atom) and arena.nodes[Int(lit.atom)].sym == SYM_EQ and Int(arena.nodes[Int(lit.atom)].arity) == 2:
+            var l = arena.arg(lit.atom, 0)
+            var r = arena.arg(lit.atom, 1)
+            if l == r:
+                if not lit.negated:
+                    # Positive `t = t`: reflexive tautology!
+                    return (List[Literal](), True)
+                # Negative `~(t = t)`: irreflexive literal, delete (`removeIrrefl`)!
+                continue
+            var lo = l if l < r else r
+            var hi = r if l < r else l
+            var pair_key = String(Int(lo), ":", Int(hi))
+            if not lit.negated:
+                if pair_key in seen_neg_eq:
+                    # `x = y | ~(y = x)`: symmetric tautology!
+                    return (List[Literal](), True)
+                if pair_key in seen_pos_eq:
+                    # Duplicate `y = x` when `x = y` already present (`removeSym`)!
+                    continue
+                seen_pos_eq[pair_key] = True
+            else:
+                if pair_key in seen_pos_eq:
+                    # `~(x = y) | y = x`: symmetric tautology!
+                    return (List[Literal](), True)
+                if pair_key in seen_neg_eq:
+                    # Duplicate `~(y = x)` when `~(x = y)` already present (`removeSym`)!
+                    continue
+                seen_neg_eq[pair_key] = True
+        filtered.append(lit)
+    return sort_and_dedup_lits(filtered^)
+
+
+def expand_abbrevs_one_step(
+    mut arena: TermArena,
+    lits: List[Literal],
+) -> Optional[List[Literal]]:
+    """MetiTarski `Rule.sml:531-554` `expandAbbrevs`:
+    if `lits` contains `~(V = t)` or `~(t = V)` where `V` is a variable not occurring in `t`,
+    substitute `V -> t` across the clause and drop `~(V = t)`.
+    """
+    for i in range(len(lits)):
+        ref lit = lits[i]
+        if not lit.negated or not arena.is_app(lit.atom):
+            continue
+        if arena.nodes[Int(lit.atom)].sym != SYM_EQ or Int(arena.nodes[Int(lit.atom)].arity) != 2:
+            continue
+        var x = arena.arg(lit.atom, 0)
+        var y = arena.arg(lit.atom, 1)
+        if x == y:
+            continue
+        if not arena.is_var(x) and not arena.is_var(y):
+            continue
+        var subst = Subst()
+        if not arena.unify(x, y, subst):
+            continue
+        var out = List[Literal](capacity=len(lits) - 1)
+        for k in range(len(lits)):
+            if k != i:
+                out.append(Literal(lits[k].negated, arena.apply_subst(lits[k].atom, subst)))
+        return out^
+    return None
+
+
 struct Clause(Copyable, Movable):
     """A disjunction of literals with split labels, SOS flag, and proof reference."""
 
@@ -263,32 +338,76 @@ def rename_clause_apart(mut arena: TermArena, c: Clause) -> List[Literal]:
     return out^
 
 
+def _match_lit_direct_or_sym(
+    arena: TermArena,
+    sl: Literal,
+    tl: Literal,
+    swapped: Bool,
+    mut subst: Subst,
+) -> Bool:
+    if sl.negated != tl.negated:
+        return False
+    if not swapped:
+        return arena.match_term(sl.atom, tl.atom, subst)
+    if (not arena.is_app(sl.atom) or not arena.is_app(tl.atom)
+            or arena.nodes[Int(sl.atom)].sym != SYM_EQ
+            or arena.nodes[Int(tl.atom)].sym != SYM_EQ
+            or Int(arena.nodes[Int(sl.atom)].arity) != 2
+            or Int(arena.nodes[Int(tl.atom)].arity) != 2):
+        return False
+    var l1 = arena.arg(sl.atom, 0)
+    var r1 = arena.arg(sl.atom, 1)
+    var l2 = arena.arg(tl.atom, 0)
+    var r2 = arena.arg(tl.atom, 1)
+    if l2 == r2:
+        return False
+    return arena.match_term(l1, r2, subst) and arena.match_term(r1, l2, subst)
+
+
 def clause_subsumes(arena: TermArena, subsumer: Clause, target: Clause) -> Bool:
-    """Iterative syntactic subsumption: does `subsumer` subsume `target` (ignoring labels)?"""
+    """Iterative syntactic subsumption with equality symmetry (`Subsume.sml:28-35` `clauseSym`):
+    does `subsumer` subsume `target` (ignoring labels)?
+    """
     if len(subsumer.lits) > len(target.lits):
         return False
     if len(subsumer.lits) == 0:
         return True
-    # Explicit backtracking stack: (sub_idx, target_start_idx, subst_snapshot)
-    var stack: List[Tuple[Int, Int, Subst]] = [(0, 0, Subst())]
+    # Explicit backtracking stack: (sub_idx, target_start_idx, start_swapped, subst_snapshot)
+    var stack: List[Tuple[Int, Int, Bool, Subst]] = [(0, 0, False, Subst())]
     var steps = 0
     while len(stack) > 0 and steps < 4096:
         steps += 1
         var top = stack.pop()
         var si = top[0]
         var start_ti = top[1]
-        var base_subst = top[2].copy()
+        var start_sw = top[2]
+        var base_subst = top[3].copy()
         if si == len(subsumer.lits):
             return True
         var sl = subsumer.lits[si].copy()
+        var sl_is_eq = (
+            arena.is_app(sl.atom)
+            and arena.nodes[Int(sl.atom)].sym == SYM_EQ
+            and Int(arena.nodes[Int(sl.atom)].arity) == 2
+        )
+        var matched = False
         for ti in range(start_ti, len(target.lits)):
             if target.lits[ti].negated != sl.negated:
                 continue
-            var next_subst = base_subst.copy()
-            if arena.match_term(sl.atom, target.lits[ti].atom, next_subst):
-                if ti + 1 < len(target.lits):
-                    stack.append((si, ti + 1, base_subst.copy()))
-                stack.append((si + 1, 0, next_subst^))
+            var sw_lo = 1 if (ti == start_ti and start_sw) else 0
+            var sw_hi = 2 if sl_is_eq else 1
+            for sw_i in range(sw_lo, sw_hi):
+                var is_sw = (sw_i == 1)
+                var next_subst = base_subst.copy()
+                if _match_lit_direct_or_sym(arena, sl, target.lits[ti], is_sw, next_subst):
+                    if not is_sw and sl_is_eq:
+                        stack.append((si, ti, True, base_subst.copy()))
+                    elif ti + 1 < len(target.lits):
+                        stack.append((si, ti + 1, False, base_subst.copy()))
+                    stack.append((si + 1, 0, False, next_subst^))
+                    matched = True
+                    break
+            if matched:
                 break
     return False
 

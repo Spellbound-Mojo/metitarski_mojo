@@ -23,6 +23,7 @@ from metitarski import (
     Prover, ProverConfig, AxiomDef, parse_tptp_conjecture,
     STATUS_PROVED, STATUS_EXHAUSTED,
 )
+from metitarski.clause import clause_subsumes
 from metitarski.split_stack import RestoredClause, labels_contains
 from metitarski.rewrite import rewrite_neq_convs_one_step
 from metitarski.waiting import DEFAULT_MAX_WEIGHT
@@ -616,6 +617,116 @@ def test_round3_nonground_rcf_eq_net_factor_only_shortest_label_and_abs() raises
     assert_false(pr4._is_special_split_lit(a5, abs_lit))
     assert_true(pr4._is_special_split_lit(a5, exp_lit))
     print("  [PASS] Round-3 #2, #3, #4, #6, #7-abs: Non-ground RCF, eq-net, factorOnly, shortest-label empty, abs split verified")
+
+
+def test_round4_expand_abbrev_eq_symmetry_and_popped_active_simplify() raises:
+    """Round-4 #1 (prover + reconstruct_recipe), #2 (eq symmetry in subsumption & factoring),
+    and #3 (popped-given cross-level unit deletion + forward syntactic subsumption).
+    """
+    # 1. Item #1 end-to-end: `~(X = sin(a)) | exp(a) <= 0` where `~(X = sin(a))` is eliminated
+    #    by `expandAbbrevs` (`INF_REFL` "expand_abbrev"), leading to proof + `reconstruct_recipe`!
+    var a1 = TermArena()
+    var sa = a1.fresh_skolem("a")
+    var vX = a1.mk_var_named("X")
+    var sin_a = a1.mk_unary(SYM_SIN, sa)
+    var exp_a = a1.mk_unary(SYM_EXP, sa)
+    var c_abbrev: List[Literal] = [
+        Literal(True, a1.mk_binary(SYM_EQ, vX, sin_a)),
+        Literal(False, a1.mk_binary(SYM_LE, exp_a, a1.mk_int(0))),
+    ]
+    var pr1 = Prover(ProverConfig(max_given=50, use_preflight_refute=False))
+    var r1 = pr1.prove(a1, [c_abbrev.copy()], use_auto_axioms=False)
+    assert_true(r1.is_proved())
+    var rec1 = reconstruct_recipe(a1, [c_abbrev.copy()], r1.proof, r1.proof_root)
+    assert_true(rec1.verified, rec1.failure_reason)
+
+    # 2. Item #2a (`Subsume.sml:28-35`): `clause_subsumes` handles equality symmetry!
+    var a2 = TermArena()
+    var sa2 = a2.fresh_skolem("a")
+    var sb2 = a2.fresh_skolem("b")
+    var p_sym = a2.intern_sym("p2")
+    var cl_small = Clause(0, [Literal(False, a2.mk_binary(SYM_EQ, sa2, sb2))])
+    var cl_big = Clause(1, [
+        Literal(False, a2.mk_binary(SYM_EQ, sb2, sa2)),
+        Literal(False, a2.mk_unary(p_sym, sa2)),
+    ])
+    assert_true(clause_subsumes(a2, cl_small, cl_big))
+    # Regression guard: shared `VarId` in `match_term` (`p(X) | q(X)` MUST NOT subsume `p(X) | q(sin(X))`)!
+    var vX2 = a2.mk_var_named("X2")
+    var q_sym = a2.intern_sym("q2")
+    var cl_s_ng = Clause(2, [
+        Literal(False, a2.mk_unary(p_sym, vX2)),
+        Literal(False, a2.mk_unary(q_sym, vX2)),
+    ])
+    var cl_t_ng = Clause(3, [
+        Literal(False, a2.mk_unary(p_sym, vX2)),
+        Literal(False, a2.mk_unary(q_sym, a2.mk_unary(SYM_SIN, vX2))),
+    ])
+    assert_false(clause_subsumes(a2, cl_s_ng, cl_t_ng))
+
+    # 3. Item #2b (`Rule.sml:695-705`): `_eager_factor_clause` factors symmetric equalities
+    #    `f(X) = g(Y) | g(Y) = f(b)` via swapped `SYM_EQ` orientation and verifies in `reconstruct_recipe`!
+    var a3 = TermArena()
+    var f_sym = a3.intern_sym("f3")
+    var g_sym = a3.intern_sym("g3")
+    var ca3 = a3.fresh_skolem("a")
+    var cb3 = a3.fresh_skolem("b")
+    var vX3 = a3.mk_var_named("X")
+    var vY3 = a3.mk_var_named("Y")
+    var l_eq1 = Literal(False, a3.mk_binary(SYM_EQ, a3.mk_unary(f_sym, vX3), a3.mk_unary(g_sym, vY3)))
+    var l_eq2 = Literal(False, a3.mk_binary(SYM_EQ, a3.mk_unary(g_sym, vY3), a3.mk_unary(f_sym, cb3)))
+    var l_neq = Literal(True, a3.mk_binary(SYM_EQ, a3.mk_unary(f_sym, cb3), a3.mk_unary(g_sym, ca3)))
+    var goals3: List[List[Literal]] = [[l_eq1, l_eq2], [l_neq]]
+    var pr3 = Prover(ProverConfig.faithful(max_given=30))
+    var r3 = pr3.prove(a3, goals3, use_auto_axioms=False)
+    assert_true(r3.is_proved())
+    var rec3 = reconstruct_recipe(a3, goals3, r3.proof, r3.proof_root)
+    assert_true(rec3.verified, rec3.failure_reason)
+
+    # 4. Item #3a (`Active.sml:790-817`): `_process_popped_algebraic` drops a popped clause
+    #    subsumed by an active clause added AFTER the popped clause was enqueued!
+    var a4 = TermArena()
+    var sx4 = a4.fresh_skolem("x")
+    var sy4 = a4.fresh_skolem("y")
+    var pr4 = Prover(ProverConfig(use_preflight_refute=False))
+    var p4 = a4.intern_sym("p4")
+    var q4 = a4.intern_sym("q4")
+    var lp4 = Literal(False, a4.mk_unary(p4, sx4))
+    var lq4 = Literal(False, a4.mk_unary(q4, sy4))
+    var pid_act = pr4.proof.record(INF_ASSUME, [lp4], List[ProofId](), "act_0")
+    pr4.active.append(Clause(0, [lp4], List[Int32](), True, 1.0, pid_act, "act_0"))
+    var pid_pop = pr4.proof.record(INF_ASSUME, [lp4, lq4], List[ProofId](), "pop_0")
+    var popped4 = Clause(1, [lp4, lq4], List[Int32](), True, 1.0, pid_pop, "pop_0")
+    var pop_r4 = pr4._process_popped_algebraic(a4, popped4)
+    assert_false(pop_r4[0])  # subsumed and dropped!
+    assert_false(Bool(pop_r4[1]))
+
+    # 5. Item #3b (`SplitStack.sml:647-698`): `_process_popped_algebraic` performs cross-level
+    #    unit deletion AND saves the un-tainted level-0 clause for restoration on backtracking!
+    var a5 = TermArena()
+    var sx5 = a5.fresh_skolem("x")
+    var pr5 = Prover(ProverConfig(use_preflight_refute=False))
+    var p5 = a5.intern_sym("p5")
+    var q5 = a5.intern_sym("q5")
+    var lp5 = Literal(False, a5.mk_unary(p5, sx5))
+    var lnp5 = Literal(True, a5.mk_unary(p5, sx5))
+    var lq5 = Literal(False, a5.mk_unary(q5, sx5))
+    var pid_sp = pr5.proof.record(INF_ASSUME, [lnp5, lq5], List[ProofId](), "sp_0")
+    var sp = pr5.splits.push_split(lnp5, [lq5], [lnp5, lq5], List[Int32](), pid_sp, 1.0, True)
+    # Register deeper-level unit `~p5(x)` with label `[sp[0]]`:
+    var pid_du = pr5.proof.record(INF_CASE_SPLIT, [lnp5], [pid_sp], "split_left")
+    pr5.units.add(a5, lnp5, pid_du, [sp[0]])
+    # Popped level-0 clause `p5(x) | q5(x)` gets cross-level unit-reduced to `q5(x)` with label `[sp[0]]`
+    # AND the original level-0 clause is saved on frame `sp[0]` for restoration!
+    var pid_g5 = pr5.proof.record(INF_ASSUME, [lp5, lq5], List[ProofId](), "g5")
+    var g5 = Clause(0, [lp5, lq5], List[Int32](), True, 1.0, pid_g5, "g5")
+    var pop_r5 = pr5._process_popped_algebraic(a5, g5)
+    assert_false(pop_r5[0])
+    assert_equal(len(g5.lits), 1)
+    assert_true(g5.lits[0] == lq5)
+    assert_true(labels_contains(g5.labels, sp[0]))
+    assert_true(len(pr5.splits.deleted_clauses) >= 1)
+    print("  [PASS] Round-4 #1, #2, #3: expandAbbrevs + reconstruct, eq-sym subsume/factor, popped cross-level unit & subsumption verified")
 
 
 def main() raises:

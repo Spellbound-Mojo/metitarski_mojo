@@ -16,12 +16,14 @@ Supports the full MetiTarski 2.4 TPTP dialect across all 885 problems and all 51
 from std.collections import Dict
 from .term import (
     TermArena, TermId, SymId, VarId,
+    KIND_APP,
     SYM_ADD, SYM_SUB, SYM_MUL, SYM_DIV, SYM_NEG, SYM_POW,
     SYM_LE, SYM_EQ, SYM_LGEN,
     SYM_EXP, SYM_LN, SYM_LOG, SYM_SIN, SYM_COS, SYM_TAN,
     SYM_ARCSIN, SYM_ARCCOS, SYM_ARCTAN,
     SYM_SINH, SYM_COSH, SYM_TANH,
     SYM_SQRT, SYM_CBRT, SYM_NTHRT, SYM_ABS, SYM_MIN, SYM_MAX, SYM_PI,
+    SYM_FIRST_USER,
 )
 from .clause import (
     Literal, MTProof, ProofId, NO_PROOF,
@@ -862,51 +864,167 @@ def _dirname(path: String) -> String:
     return _slice_str(b, 0, last)
 
 
+def _include_to_covered_fns(inc: String, mut covered: Dict[String, Bool]):
+    """MetiTarski `metis.sml:899-920` `includeToFn`: map an include path to covered functions
+    (order-sensitive: e.g. `arccos` before `cos`, `cosh` before `cos`, `minmax` -> `min` + `max`).
+    """
+    if "pi" in inc:
+        covered["pi"] = True
+    elif "abs" in inc:
+        covered["abs"] = True
+    elif "arccos" in inc:
+        covered["arccos"] = True
+    elif "arcsin" in inc:
+        covered["arcsin"] = True
+    elif "arctan" in inc:
+        covered["arctan"] = True
+    elif "cosh" in inc:
+        covered["cosh"] = True
+    elif "sinh" in inc:
+        covered["sinh"] = True
+    elif "tanh" in inc:
+        covered["tanh"] = True
+    elif "cos" in inc:
+        covered["cos"] = True
+    elif "sin" in inc:
+        covered["sin"] = True
+    elif "tan" in inc:
+        covered["tan"] = True
+    elif "cbrt" in inc:
+        covered["cbrt"] = True
+    elif "exp" in inc:
+        covered["exp"] = True
+    elif "ln" in inc:
+        covered["ln"] = True
+    elif "log" in inc:
+        covered["log"] = True
+    elif "pow" in inc:
+        covered["pow"] = True
+    elif "sqrt" in inc:
+        covered["sqrt"] = True
+    elif "minmax" in inc:
+        covered["min"] = True
+        covered["max"] = True
+    elif "Bessel" in inc:
+        covered["besselJ"] = True
+    elif "nthrt" in inc:
+        covered["nthrt"] = True
+
+
+def _collect_clause_fn_names(
+    arena: TermArena,
+    clauses: List[List[Literal]],
+    mut used_fns: Dict[String, Bool],
+    mut user_fns: Dict[String, Bool],
+):
+    """Iteratively collect all function symbol names appearing in argument positions of `clauses`."""
+    var stack = List[TermId]()
+    var seen = Dict[TermId, Bool]()
+    for ci in range(len(clauses)):
+        for li in range(len(clauses[ci])):
+            var atom = clauses[ci][li].atom
+            if arena.is_app(atom):
+                ref anode = arena.nodes[Int(atom)]
+                var astart = Int(anode.data)
+                for k in range(Int(anode.arity)):
+                    stack.append(arena.arg_pool[astart + k])
+    while len(stack) > 0:
+        var cur = stack.pop()
+        if cur in seen:
+            continue
+        seen[cur] = True
+        ref node = arena.nodes[Int(cur)]
+        if node.kind == KIND_APP:
+            var sym = node.sym
+            var ar = Int(node.arity)
+            var name = arena.sym_names[Int(sym)]
+            if sym == SYM_PI:
+                used_fns["pi"] = True
+            elif ar > 0:
+                used_fns[name] = True
+                if (sym >= SYM_FIRST_USER and not arena.is_skolem_sym(sym)
+                        and not name.startswith("sko")
+                        and name != "pow" and name != "besselJ"):
+                    user_fns[name] = True
+            var start = Int(node.data)
+            for k in range(ar):
+                stack.append(arena.arg_pool[start + k])
+
+
 def _check_missing_includes(
     arena: TermArena,
     goal_clauses: List[List[Literal]],
     included_paths: List[String],
+    axioms: List[AxiomDef] = List[AxiomDef](),
 ) -> List[String]:
-    """MetiTarski 2.4 `metis.sml:1114` `warnOnMissingIncludes`: warn if special functions
-    used in the conjecture lack corresponding `include('Axioms/...')` files.
+    """MetiTarski 2.4 `metis.sml:939-993` `warnOnMissingIncludes` & `warn_on_functions`:
+    warn on missing `Axioms/general.ax`, missing direct & transitive special-function axiom includes,
+    and unrecognized non-Skolem function names (e.g. `atan` vs `arctan`).
     """
     var warnings = List[String]()
-    if len(included_paths) == 0:
-        return warnings^
-    var used = Dict[SymId, Bool]()
-    for ci in range(len(goal_clauses)):
-        for li in range(len(goal_clauses[ci])):
-            arena.collect_special_syms(goal_clauses[ci][li].atom, used)
-    var pairs: List[Tuple[SymId, String]] = [
-        (SYM_EXP, "exp"),
-        (SYM_LN, "ln"),
-        (SYM_LOG, "log"),
-        (SYM_SIN, "sin"),
-        (SYM_COS, "cos"),
-        (SYM_TAN, "tan"),
-        (SYM_ARCSIN, "arcsin"),
-        (SYM_ARCCOS, "arccos"),
-        (SYM_ARCTAN, "arctan"),
-        (SYM_SINH, "sinh"),
-        (SYM_COSH, "cosh"),
-        (SYM_TANH, "tanh"),
-        (SYM_SQRT, "sqrt"),
-        (SYM_CBRT, "cbrt"),
-        (SYM_ABS, "abs"),
-        (SYM_PI, "pi"),
-    ]
-    for pi in range(len(pairs)):
-        var sym = pairs[pi][0]
-        var key = pairs[pi][1]
-        if sym not in used:
-            continue
-        var covered = False
+    var used_fns = Dict[String, Bool]()
+    var user_fns = Dict[String, Bool]()
+    _collect_clause_fn_names(arena, goal_clauses, used_fns, user_fns)
+
+    if len(included_paths) > 0:
+        var covered = Dict[String, Bool]()
+        var has_general = False
         for ii in range(len(included_paths)):
-            if key in included_paths[ii]:
-                covered = True
-                break
-        if not covered:
-            warnings.append(String("Warning: conjecture uses '", key, "' but no matching Axiom file was included."))
+            if "general" in included_paths[ii]:
+                has_general = True
+            _include_to_covered_fns(included_paths[ii], covered)
+        if not has_general:
+            warnings.append("Warning: Axioms/general.ax not included.")
+
+        var main_fns: List[String] = [
+            "abs", "arccos", "arcsin", "arctan",
+            "cosh", "sinh", "tanh", "cos", "sin", "tan",
+            "cbrt", "exp", "ln", "log", "pow", "sqrt",
+            "pi", "min", "max", "besselJ", "nthrt",
+        ]
+        for mi in range(len(main_fns)):
+            var k = main_fns[mi]
+            if k in used_fns and k not in covered:
+                warnings.append(String("Warning: conjecture uses '", k, "' but no matching Axiom file was included."))
+
+        var dep_pairs: List[Tuple[String, String]] = [
+            ("arccos", "arcsin"),
+            ("arccos", "pi"),
+            ("arccos", "sqrt"),
+            ("arcsin", "sqrt"),
+            ("log", "ln"),
+            ("pow", "ln"),
+            ("pow", "exp"),
+        ]
+        for di in range(len(dep_pairs)):
+            var parent_fn = dep_pairs[di][0]
+            var dep_fn = dep_pairs[di][1]
+            if parent_fn in used_fns and dep_fn not in covered:
+                warnings.append(
+                    String("Warning: '", dep_fn, "' axiom file needed by '", parent_fn, "' was not included.")
+                )
+
+    # `warn_on_functions` (`metis.sml:975-993`): flag unrecognized non-Skolem functions
+    # that are not defined in any problem/included axiom.
+    if len(user_fns) > 0:
+        var ax_fns = Dict[String, Bool]()
+        var dummy_used = Dict[String, Bool]()
+        var ax_cls = List[List[Literal]](capacity=len(axioms))
+        for ai in range(len(axioms)):
+            ax_cls.append(axioms[ai].lits.copy())
+        _collect_clause_fn_names(arena, ax_cls, dummy_used, ax_fns)
+        var unknown = List[String]()
+        for uf in user_fns:
+            if uf not in ax_fns:
+                unknown.append(uf)
+        if len(unknown) > 0:
+            var ulist = String()
+            for ui in range(len(unknown)):
+                if ui > 0:
+                    ulist += ", "
+                ulist += unknown[ui]
+            warnings.append(String("Warning: Unrecognized Special Functions: ", ulist))
+
     return warnings^
 
 
@@ -1091,7 +1209,7 @@ def parse_tptp_file(
         for si in range(len(subgoal_clauses)):
             for gi in range(len(ground_hyps)):
                 subgoal_clauses[si].append(ground_hyps[gi].copy())
-    var warns = _check_missing_includes(arena, goal_clauses, included_paths)
+    var warns = _check_missing_includes(arena, goal_clauses, included_paths, axioms)
     return ParsedProblem(prob_name, goal_clauses^, axioms^, has_ax, warns^, subgoal_clauses^)
 
 
