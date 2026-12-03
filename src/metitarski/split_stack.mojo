@@ -52,6 +52,20 @@ def labels_has_deleted(labels: List[Int32], deleted: Dict[Int32, Bool]) -> Bool:
     return False
 
 
+def empty_labels_better(cand: List[Int32], best: List[Int32]) -> Bool:
+    """True iff empty-clause label list `cand` is strictly preferred over `best`.
+
+    Compares maximum split level first (smaller max backjumps higher and avoids losing live
+    shallow branches like `[1, 3]` to a deeper `[5]`), breaking ties by shorter length.
+    Both lists are sorted ascending.
+    """
+    var mc: Int32 = cand[len(cand) - 1] if len(cand) > 0 else Int32(0)
+    var mb: Int32 = best[len(best) - 1] if len(best) > 0 else Int32(0)
+    if mc != mb:
+        return mc < mb
+    return len(cand) < len(best)
+
+
 def is_left_level(lvl: Int32) -> Bool:
     """MetiTarski `SplitStack.sml:897`: left split levels are positive odd integers."""
     return lvl > 0 and (lvl % 2) == 1

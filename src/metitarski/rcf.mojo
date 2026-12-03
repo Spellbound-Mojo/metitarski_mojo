@@ -181,6 +181,8 @@ def _eval_term_rat_memo(
                 return None
             if ei < 0 or ei > 4096:
                 return None
+            if ei == 0 and base.sign() == 0:
+                return None
             var acc = Rational(1)
             var b = base
             var e = ei
@@ -469,8 +471,14 @@ def _eliminate_linear_eqs(
                                 rest_terms.append(p.terms[k].copy())
                         var rest_p = SPoly(rest_terms^)
                         var rhs_p = spoly_scale(spoly_neg(rest_p), Rational(1) / cx)
-                        elim_sym = arena.nodes[Int(aid)].sym
-                        repl_tid = spoly_to_term(arena, rhs_p)
+                        var cand_sym = arena.nodes[Int(aid)].sym
+                        var cand_repl = spoly_to_term(arena, rhs_p)
+                        var rhs_syms = Dict[SymId, Bool]()
+                        arena.collect_ground_syms(cand_repl, rhs_syms)
+                        if cand_sym in rhs_syms:
+                            continue
+                        elim_sym = cand_sym
+                        repl_tid = cand_repl
                         found_idx = ci
                         break
             if found_idx >= 0:
@@ -586,34 +594,6 @@ struct _UnivarConstraint(Copyable, Movable):
         self.coeffs = copy.coeffs.copy()
         self.sym = copy.sym
         self.negated = copy.negated
-
-
-def _has_explicit_pi_interval(mut arena: TermArena, clauses: List[List[Literal]]) raises -> Bool:
-    """True iff `clauses` already contains explicit linear lower AND upper bounds on `pi`
-    (or an equality `pi = c`, e.g. from `Axioms/pi.ax`), determined via exact `lower_rfrac`.
-    """
-    var boxes = Dict[TermId, _Interval]()
-    var dummy_u = List[_UnivarConstraint]()
-    var pi_tid = arena.mk_const(SYM_PI)
-    for i in range(len(clauses)):
-        ref cl = clauses[i]
-        if len(cl) != 1:
-            continue
-        ref lit = cl[0]
-        if not arena.is_app(lit.atom):
-            continue
-        var psym = arena.nodes[Int(lit.atom)].sym
-        if psym != SYM_LE and (psym != SYM_EQ or lit.negated):
-            continue
-        var csyms = Dict[SymId, Bool]()
-        arena.collect_ground_syms(lit.atom, csyms)
-        if len(csyms) != 1 or SYM_PI not in csyms:
-            continue
-        var sub: List[List[Literal]] = [cl.copy()]
-        _ = _icp_and_sturm_check_unsat(arena, sub, boxes, dummy_u)
-        if pi_tid in boxes and boxes[pi_tid].has_lo and boxes[pi_tid].has_hi:
-            return True
-    return False
 
 
 def _icp_and_sturm_check_unsat(
@@ -838,7 +818,6 @@ def _icp_and_sturm_check_unsat(
     var pi_b7 = _pi_bounds_7()
     var pi_lo_r = pi_b7[0]
     var pi_hi_r = pi_b7[1]
-    var pi_has_explicit = (pi_tid in boxes) and boxes[pi_tid].has_lo and boxes[pi_tid].has_hi
 
     for i in range(len(eq_sq_consts)):
         var aid = eq_sq_consts[i][0]
@@ -885,9 +864,11 @@ def _icp_and_sturm_check_unsat(
                 var src = a1 if dir == 0 else a0
                 var cs = c1 if dir == 0 else c0
                 var sbx = boxes[src].copy() if src in boxes else _Interval()
-                if src == pi_tid and not pi_has_explicit:
+                if src == pi_tid:
                     sbx.tighten_lo(pi_lo_r, True)
                     sbx.tighten_hi(pi_hi_r, True)
+                    if sbx.is_empty():
+                        return 1
                 if not (sbx.has_lo and sbx.has_hi) or ct.sign() == 0:
                     continue
                 if tgt not in boxes:
@@ -1591,6 +1572,8 @@ struct RCFEngine(Movable):
         var hard_tlim = eff_tlim if eff_tlim > 0 else (self.tlimit_ms if self.tlimit_ms > 0 else 250)
         var solver = tac.try_for(hard_tlim).to_solver()
         solver.set_timeout_ms(hard_tlim)
+        if self.rlimit > 0:
+            solver.set_rlimit(self.rlimit)
 
         var const_map = self._mk_z3_const_map(ctx, solver, sym_list, inject_pi_fallback, tight_pi=False)
         var assert_rc = self._assert_ground_clauses_z3(arena, ctx, solver, work_clauses, const_map)
@@ -2155,6 +2138,14 @@ struct RCFEngine(Movable):
                 if ei < 0 or ei > 4096:
                     return None
                 if ei == 0:
+                    var base_id = arena.arg_pool[start]
+                    var provably_nonzero = (
+                        (arena.is_rat(base_id) and arena.rat_value(base_id).sign() != 0)
+                        or (arena.is_app(base_id) and Int(arena.nodes[Int(base_id)].arity) == 0
+                            and arena.nodes[Int(base_id)].sym == SYM_PI)
+                    )
+                    if not provably_nonzero:
+                        return None
                     memo[cur] = ctx.mk_real(1)
                 else:
                     var base = memo[arena.arg_pool[start]]

@@ -271,6 +271,8 @@ def _eval_coeffs_interval_f64(coeffs: List[Rational], lo: Rational, hi: Rational
         var p2 = acc_lo * x_hi
         var p3 = acc_hi * x_lo
         var p4 = acc_hi * x_hi
+        if isnan(p1) or isnan(p2) or isnan(p3) or isnan(p4):
+            return 0
         var m_lo = p1
         if p2 < m_lo:
             m_lo = p2
@@ -635,6 +637,9 @@ def _f64_iv_mul(a: Tuple[Float64, Float64], b: Tuple[Float64, Float64]) -> Tuple
     var p2 = a[0] * b[1]
     var p3 = a[1] * b[0]
     var p4 = a[1] * b[1]
+    if isnan(p1) or isnan(p2) or isnan(p3) or isnan(p4):
+        var nan_v = p1 if isnan(p1) else (p2 if isnan(p2) else (p3 if isnan(p3) else p4))
+        return (nan_v, nan_v)
     var lo = p1
     if p2 < lo:
         lo = p2

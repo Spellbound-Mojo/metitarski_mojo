@@ -255,33 +255,35 @@ struct TermArena(Movable):
         var has_spec: Bool = is_special_sym(sym, len(args))
         var has_div: Bool = (sym == SYM_DIV)
         var has_abs: Bool = (sym == SYM_ABS)
-        # MetiTarski `Poly.sml:139-145, 185`: `s ^ t` is only a pure polynomial when `t`
-        # is a non-negative integer rational; negative integers introduce division (`1 / s^n`),
-        # and fractional or symbolic exponents (`x^(1/2)`, `2^x`) are non-algebraic special terms!
+        # MetiTarski `Poly.sml:139-145, 185` + Scalar `0^0` guard: `s ^ t` is a pure polynomial
+        # ONLY when `t` is an integer rational in `[1, 4096]`. Zero (`x^0`, `0^0`) and negative
+        # integers `-4096..-1` set `has_div` so they cannot bypass Scalar guards into RCF;
+        # `|t| > 4096`, fractional, or symbolic exponents set `has_spec`!
         if sym == SYM_POW and len(args) == 2:
             var exp_t = args[1]
-            var pow_is_nat = False
-            var pow_is_neg_int = False
+            var has_int_exp = False
+            var int_exp = Integer(0)
             if self.is_rat(exp_t):
                 var er = self.rat_value(exp_t)
                 if er.denominator() == Integer(1):
-                    if er.sign() >= 0:
-                        pow_is_nat = True
-                    else:
-                        pow_is_neg_int = True
+                    has_int_exp = True
+                    int_exp = er.numerator()
             elif (self.is_app(exp_t) and self.nodes[Int(exp_t)].sym == SYM_NEG
                     and Int(self.nodes[Int(exp_t)].arity) == 1):
                 var inner = self.arg(exp_t, 0)
                 if self.is_rat(inner):
                     var er = self.rat_value(inner)
                     if er.denominator() == Integer(1):
-                        if er.sign() > 0:
-                            pow_is_neg_int = True
-                        else:
-                            pow_is_nat = True
-            if pow_is_neg_int:
-                has_div = True
-            elif not pow_is_nat:
+                        has_int_exp = True
+                        int_exp = -er.numerator()
+            if has_int_exp:
+                if int_exp >= Integer(1) and int_exp <= Integer(4096):
+                    pass  # pure polynomial natural power `1 <= er <= 4096`
+                elif int_exp >= Integer(-4096) and int_exp <= Integer(0):
+                    has_div = True
+                else:
+                    has_spec = True
+            else:
                 has_spec = True
         var total_size: UInt32 = 1
         for i in range(len(args)):
@@ -662,10 +664,14 @@ struct TermArena(Movable):
         return out^
 
     def has_skolem_const(self, tid: TermId) -> Bool:
-        """Iterative check: True iff `tid` contains at least one 0-ary Skolem constant."""
+        """Iterative memoized check: True iff `tid` contains at least one 0-ary Skolem constant."""
+        var seen = Dict[TermId, Bool]()
         var stack: List[TermId] = [tid]
         while len(stack) > 0:
             var cur = stack.pop()
+            if cur in seen:
+                continue
+            seen[cur] = True
             ref node = self.nodes[Int(cur)]
             if node.kind == KIND_APP:
                 if Int(node.arity) == 0 and self.is_skolem_sym(node.sym):
@@ -676,10 +682,14 @@ struct TermArena(Movable):
         return False
 
     def collect_ground_syms(self, tid: TermId, mut out: Dict[SymId, Bool]):
-        """Iterative collection of all 0-ary constant/Skolem `SymId`s occurring in `tid`."""
+        """Iterative memoized collection of all 0-ary constant/Skolem `SymId`s occurring in `tid`."""
+        var seen = Dict[TermId, Bool]()
         var stack: List[TermId] = [tid]
         while len(stack) > 0:
             var cur = stack.pop()
+            if cur in seen:
+                continue
+            seen[cur] = True
             ref node = self.nodes[Int(cur)]
             if node.kind == KIND_APP:
                 var ar = Int(node.arity)
@@ -707,12 +717,13 @@ struct TermArena(Movable):
                     stack.append(self.arg_pool[start + i])
         return out^
 
-    def collect_nonvar_paths(self, atom: TermId) -> List[Tuple[List[Int], TermId]]:
-        """Iterative preorder collection of all non-variable term occurrences `(path, subterm)`
-        strictly inside `atom`'s arguments (matching `Literal.nonVarTypedSubterms`).
+    def collect_nonvar_paths(self, atom: TermId, max_paths: Int = 4096) -> List[Tuple[List[Int], TermId]]:
+        """Iterative preorder collection of non-variable term occurrences `(path, subterm)`
+        strictly inside `atom`'s arguments (matching `Literal.nonVarTypedSubterms`), capped at
+        `max_paths` so heavily shared DAGs cannot blow up exponentially.
         """
         var out = List[Tuple[List[Int], TermId]]()
-        if not self.is_app(atom):
+        if not self.is_app(atom) or max_paths <= 0:
             return out^
         var stack = List[Tuple[List[Int], TermId]]()
         var astart = Int(self.nodes[Int(atom)].data)
@@ -720,12 +731,14 @@ struct TermArena(Movable):
         for i in range(aarity - 1, -1, -1):
             var p: List[Int] = [i]
             stack.append((p^, self.arg_pool[astart + i]))
-        while len(stack) > 0:
+        while len(stack) > 0 and len(out) < max_paths:
             var item = stack.pop()
             var path = item[0].copy()
             var cur = item[1]
             if self.nodes[Int(cur)].kind == KIND_APP:
                 out.append((path.copy(), cur))
+                if len(out) >= max_paths:
+                    break
                 var start = Int(self.nodes[Int(cur)].data)
                 var ar = Int(self.nodes[Int(cur)].arity)
                 for i in range(ar - 1, -1, -1):

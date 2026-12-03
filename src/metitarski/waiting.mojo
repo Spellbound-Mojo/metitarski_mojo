@@ -9,6 +9,7 @@ from .term import (
     SYM_ABS, SYM_EQ,
 )
 from .clause import Clause, ClauseId
+from .split_stack import empty_labels_better
 
 
 def _clause_typed_symbols_and_vars(arena: TermArena, c: Clause) -> Tuple[Int, Int]:
@@ -150,14 +151,14 @@ struct WaitingQueue(Movable):
     def push_front(mut self, var c: Clause):
         """MetiTarski `Waiting.addToFrontOfQueue` (used for `split_right` after backtracking)."""
         if len(c.lits) == 0:
-            if not self.empty_clause or len(c.labels) < len(self.empty_clause.value().labels):
+            if not self.empty_clause or empty_labels_better(c.labels, self.empty_clause.value().labels):
                 self.empty_clause = c^
             return
         self.priority_clauses.append(c^)
 
     def push(mut self, arena: TermArena, var c: Clause, bypass_max_weight: Bool = False):
         if len(c.lits) == 0:
-            if not self.empty_clause or len(c.labels) < len(self.empty_clause.value().labels):
+            if not self.empty_clause or empty_labels_better(c.labels, self.empty_clause.value().labels):
                 self.empty_clause = c^
             return
         var w = clause_priority_weight(arena, c, self.sos_weight_factor)

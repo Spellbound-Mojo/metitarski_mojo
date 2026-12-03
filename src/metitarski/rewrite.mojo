@@ -10,10 +10,11 @@ Every demodulation, rule inter-reduction, `neq_conv`, or unit-deletion step emit
 from std.collections import Dict
 from .term import (
     TermArena, TermId, SymId, VarId, Subst,
-    KIND_APP, SYM_EQ, SYM_ABS, is_special_sym,
+    KIND_APP, SYM_ADD, SYM_SUB, SYM_EQ, SYM_ABS, is_special_sym,
 )
 from .clause import Literal, ProofId, NO_PROOF, MTProof, INF_EQUALITY
 from .kbo import kbo_compare, KBO_GREATER, KBO_LESS
+from .arith import simplify_clause_arith
 from .split_stack import SplitStack, labels_subset
 
 
@@ -438,10 +439,13 @@ struct RewriteSet(Movable):
         mut self,
         mut arena: TermArena,
         mut proof: MTProof,
+        ground_only: Bool = False,
     ) raises -> List[Tuple[ProofId, List[Int32]]]:
-        """Inter-reduce existing rules in `self` (`Rewrite.sml:493-640`), recording valid `INF_EQUALITY`
-        steps in `proof`. Returns `(new_pid, labels)` for EVERY newly reduced non-trivial equation
-        (including equations that could not be re-oriented as rewrite rules, e.g. `1 = 0`).
+        """Inter-reduce existing rules in `self` (`Rewrite.sml:493-640`), rewriting the whole
+        original equality atom from `proof.steps[cur_pid]` and simplifying via
+        `simplify_clause_arith(..., ground_only=ground_only)` BEFORE recording `INF_EQUALITY`
+        (`rw_reduce`) and BEFORE re-inserting into `self.rules`. Returns `(new_pid, labels)` for
+        every non-tautological reduced clause (including empty `[]` from `1 = 0`).
         """
         var changed = List[Tuple[ProofId, List[Int32]]]()
         if not self.needs_reduce or len(self.rules) <= 1:
@@ -467,23 +471,20 @@ struct RewriteSet(Movable):
                 var cur_r = self.rules[eq_idx].rhs
                 var cur_lbls = self.rules[eq_idx].labels.copy()
 
-                var new_l = cur_l
-                var new_r = cur_r
-                var rw_pid: ProofId = 0
-                var did_rw = False
-                var step_r = self._rewrite_term_one_step(arena, cur_r, cur_lbls, cur_pid)
-                if case .Some(sr) = step_r:
-                    new_r = sr[0]
-                    rw_pid = sr[1]
-                    did_rw = True
+                # Rewrite the WHOLE original equality atom from `proof` (preserving `cur_pid`'s
+                # original orientation so `reconstruct_recipe` verifies `rw_reduce` 100%).
+                var orig_lits: List[Literal]
+                if Int(cur_pid) < len(proof.steps) and len(proof.steps[Int(cur_pid)].conclusion) == 1:
+                    orig_lits = proof.steps[Int(cur_pid)].conclusion.copy()
                 else:
-                    var step_l = self._rewrite_term_one_step(arena, cur_l, cur_lbls, cur_pid)
-                    if case .Some(sl) = step_l:
-                        new_l = sl[0]
-                        rw_pid = sl[1]
-                        did_rw = True
+                    orig_lits = [Literal(False, arena.mk_binary(SYM_EQ, cur_l, cur_r))]
 
-                if did_rw:
+                var rw_step = self.rewrite_one_step_from(
+                    arena, orig_lits, cur_lbls, cur_pid, start_li=0, poly_def_only=False
+                )
+                if case .Some(st) = rw_step:
+                    var rw_lits = st[0].copy()
+                    var rw_pid = st[1]
                     steps += 1
                     made_progress = True
                     superseded[cur_pid] = True
@@ -495,11 +496,47 @@ struct RewriteSet(Movable):
                     self.rules = kept^
                     self._rebuild_index(arena)
 
-                    if new_l != new_r:
-                        var new_lits: List[Literal] = [Literal(False, arena.mk_binary(SYM_EQ, new_l, new_r))]
+                    var simp = simplify_clause_arith(arena, rw_lits, ground_only=ground_only)
+                    if simp:
+                        var r_lits = simp.take()
+                        # Preserve clean `l = r` rewrite form when `simplify_clause_arith` only
+                        # de-isolated a 2-symbol equality `z_a = a_c` into `(a_c - z_a) = 0`.
+                        var rec_lits = r_lits.copy()
+                        if (len(r_lits) == 1 and len(rw_lits) == 1
+                                and not r_lits[0].negated and not rw_lits[0].negated
+                                and arena.is_app(r_lits[0].atom) and arena.nodes[Int(r_lits[0].atom)].sym == SYM_EQ
+                                and arena.is_app(rw_lits[0].atom) and arena.nodes[Int(rw_lits[0].atom)].sym == SYM_EQ):
+                            var rl = arena.arg(r_lits[0].atom, 0)
+                            var rr = arena.arg(r_lits[0].atom, 1)
+                            var wl = arena.arg(rw_lits[0].atom, 0)
+                            var wr = arena.arg(rw_lits[0].atom, 1)
+                            var r_is_sub0 = (
+                                arena.is_app(rl)
+                                and (arena.nodes[Int(rl)].sym == SYM_ADD or arena.nodes[Int(rl)].sym == SYM_SUB)
+                                and arena.is_rat(rr) and arena.rat_value(rr).sign() == 0
+                            )
+                            var w_is_clean = not (
+                                arena.is_app(wl)
+                                and (arena.nodes[Int(wl)].sym == SYM_ADD or arena.nodes[Int(wl)].sym == SYM_SUB)
+                            ) and not (
+                                arena.is_app(wr)
+                                and (arena.nodes[Int(wr)].sym == SYM_ADD or arena.nodes[Int(wr)].sym == SYM_SUB)
+                            )
+                            if r_is_sub0 and w_is_clean:
+                                rec_lits = rw_lits.copy()
                         var rp: List[ProofId] = [rw_pid, cur_pid]
-                        var new_pid = proof.record(INF_EQUALITY, new_lits, rp^, "rw_reduce")
-                        _ = self._add_oriented_pair(arena, new_l, new_r, new_pid, cur_lbls)
+                        var new_pid = proof.record(INF_EQUALITY, rec_lits, rp^, "rw_reduce")
+                        if (len(rec_lits) == 1 and not rec_lits[0].negated
+                                and arena.is_app(rec_lits[0].atom)
+                                and arena.nodes[Int(rec_lits[0].atom)].sym == SYM_EQ
+                                and Int(arena.nodes[Int(rec_lits[0].atom)].arity) == 2):
+                            _ = self._add_oriented_pair(
+                                arena,
+                                arena.arg(rec_lits[0].atom, 0),
+                                arena.arg(rec_lits[0].atom, 1),
+                                new_pid,
+                                cur_lbls,
+                            )
                         changed.append((new_pid, cur_lbls^))
                     # Restart scan safely after rebuilding `self.rules`.
                     break
@@ -516,9 +553,10 @@ struct RewriteSet(Movable):
         mut self,
         mut arena: TermArena,
         mut proof: MTProof,
+        ground_only: Bool = False,
     ) raises -> List[ProofId]:
         """Inter-reduce existing rules in `self`, returning newly reduced rule `ProofId`s."""
-        var pairs = self.reduce_rules_with_labels(arena, proof)
+        var pairs = self.reduce_rules_with_labels(arena, proof, ground_only=ground_only)
         var out = List[ProofId](capacity=len(pairs))
         for i in range(len(pairs)):
             out.append(pairs[i][0])
@@ -566,7 +604,7 @@ struct UnitStore(Movable):
             ref b = self.by_key[key]
             for i in range(len(b)):
                 ref ex = self.entries[b[i]]
-                if ex.lit == lit and labels_subset(ex.labels, labels):
+                if labels_subset(ex.labels, labels) and self._entry_matches(arena, ex, lit.atom):
                     return
         var idx = len(self.entries)
         var gnd = arena.is_ground(lit.atom)

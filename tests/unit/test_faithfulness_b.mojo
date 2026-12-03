@@ -31,13 +31,14 @@ from metitarski.univar_cad import (
     CAD_SAT, CAD_UNSAT,
 )
 from metitarski.refute import preflight_refute
-from metitarski.clause import clause_subsumes
+from metitarski.clause import clause_subsumes, simplify_clause_eq_rules
 from metitarski.arith import simplify_literal_arith, is_arith_tautology
 from metitarski.poly import term_compare, kbo_or_term_gt
 from metitarski.term import SYM_SINH, SYM_COSH, SYM_TANH, SYM_COS
-from metitarski.split_stack import RestoredClause, labels_contains
+from metitarski.split_stack import RestoredClause, labels_contains, empty_labels_better
 from metitarski.rewrite import rewrite_neq_convs_one_step
-from metitarski.waiting import DEFAULT_MAX_WEIGHT
+from metitarski.waiting import WaitingQueue, DEFAULT_MAX_WEIGHT
+from metitarski.univar_cad import _f64_iv_mul
 from metitarski.net import LiteralNet
 from metitarski.prover import _DerivedClause
 from metitarski_judgment import reconstruct_recipe
@@ -1156,6 +1157,142 @@ def test_round8_term_rewrite_clause_prover_rcf_and_refute() raises:
     assert_true(Bool(preflight_refute(a18, [[Literal(True, a18.mk_binary(SYM_LE, a18.mk_unary(SYM_EXP, x18), a18.mk_int(0)))]])))
 
     print("  [PASS] Round-8 #1-#18: match_subst, UnitStore skip_pid, cycle cone, prover, RCF/pi, CAD, interval refute verified")
+
+
+def test_round9_pow_flags_dag_labels_rw_reduce_and_rcf() raises:
+    """Verify Round-9 fixes across term, clause, split_stack, waiting, rewrite, prover, rcf, and univar_cad."""
+    from std.collections import Dict
+    from std.math import isnan
+    from metitarski.term import SymId
+
+    # 1. `term.mojo`: `SYM_POW` flags (`1..4096` pure poly, `0` -> `has_div`, `|er| > 4096` -> `has_spec`)!
+    var a1 = TermArena()
+    var sx = a1.fresh_skolem("x")
+    var p1 = a1.mk_binary(SYM_POW, sx, a1.mk_int(1))
+    var p4096 = a1.mk_binary(SYM_POW, sx, a1.mk_int(4096))
+    var p0 = a1.mk_binary(SYM_POW, sx, a1.mk_int(0))
+    var z0 = a1.mk_binary(SYM_POW, a1.mk_int(0), a1.mk_int(0))
+    var p4097 = a1.mk_binary(SYM_POW, sx, a1.mk_int(4097))
+    var pm4097 = a1.mk_binary(SYM_POW, sx, a1.mk_int(-4097))
+    assert_true(a1.is_pure_poly_term(p1))
+    assert_true(a1.is_pure_poly_term(p4096))
+    assert_true(a1.has_div(p0))
+    assert_false(a1.is_pure_poly_term(p0))
+    assert_true(a1.has_div(z0))
+    assert_true(a1.has_special(p4097))
+    assert_true(a1.has_special(pm4097))
+
+    # 2. `term.mojo`: memoized `has_skolem_const` / `collect_ground_syms` & capped `collect_nonvar_paths`!
+    var dag = sx
+    for _ in range(32):
+        dag = a1.mk_binary(SYM_ADD, dag, dag)
+    assert_true(a1.has_skolem_const(dag))
+    var gsyms = Dict[SymId, Bool]()
+    a1.collect_ground_syms(dag, gsyms)
+    assert_equal(len(gsyms), 1)
+    var paths = a1.collect_nonvar_paths(a1.mk_binary(SYM_LE, dag, a1.mk_int(0)), max_paths=32)
+    assert_equal(len(paths), 32)
+
+    # 3. `clause.mojo`: deterministic `removeSym` regardless of input literal order!
+    var sy = a1.fresh_skolem("y")
+    var eq_xy = Literal(False, a1.mk_binary(SYM_EQ, sx, sy))
+    var eq_yx = Literal(False, a1.mk_binary(SYM_EQ, sy, sx))
+    var r_ab = simplify_clause_eq_rules(a1, [eq_xy, eq_yx])
+    var r_ba = simplify_clause_eq_rules(a1, [eq_yx, eq_xy])
+    assert_false(r_ab[1])
+    assert_false(r_ba[1])
+    assert_equal(len(r_ab[0]), 1)
+    assert_equal(len(r_ba[0]), 1)
+    assert_equal(r_ab[0][0].atom, r_ba[0][0].atom)
+
+    # 4. `split_stack.mojo` + `waiting.mojo`: `empty_labels_better` compares max label first!
+    var lbl_13: List[Int32] = [Int32(1), Int32(3)]
+    var lbl_5: List[Int32] = [Int32(5)]
+    var lbl_3: List[Int32] = [Int32(3)]
+    assert_true(empty_labels_better(lbl_13, lbl_5))
+    assert_false(empty_labels_better(lbl_5, lbl_13))
+    assert_true(empty_labels_better(lbl_3, lbl_13))
+    var wq = WaitingQueue()
+    wq.push(a1, Clause(1, List[Literal](), lbl_13.copy(), True, 1.0, ProofId(1), "e13"))
+    wq.push(a1, Clause(2, List[Literal](), lbl_5.copy(), True, 1.0, ProofId(2), "e5"))
+    var popped_e = wq.pop()
+    assert_true(Bool(popped_e))
+    assert_equal(len(popped_e.value().labels), 2)
+    assert_equal(Int(popped_e.value().labels[1]), 3)
+
+    # 5. `rewrite.mojo`: whole-atom `rw_reduce` & pre-record simplification (`b = 1 & b = 0 -> []`)!
+    var a5 = TermArena()
+    var sb = a5.fresh_skolem("b")
+    var pr5 = MTProof()
+    var l_b1: List[Literal] = [Literal(False, a5.mk_binary(SYM_EQ, sb, a5.mk_int(1)))]
+    var l_b0: List[Literal] = [Literal(False, a5.mk_binary(SYM_EQ, sb, a5.mk_int(0)))]
+    var pid_b1 = pr5.record(INF_ASSUME, l_b1, List[ProofId](), "g0")
+    var pid_b0 = pr5.record(INF_ASSUME, l_b0, List[ProofId](), "g1")
+    var rw5 = RewriteSet()
+    assert_true(rw5.add_unit_eq(a5, l_b1[0], pid_b1, List[Int32]()))
+    assert_true(rw5.add_unit_eq(a5, l_b0[0], pid_b0, List[Int32]()))
+    var red5 = rw5.reduce_rules_with_labels(a5, pr5, ground_only=True)
+    assert_equal(len(red5), 1)
+    assert_equal(len(pr5.steps[Int(red5[0][0])].conclusion), 0)
+    var rec5 = reconstruct_recipe(a5, [l_b1^, l_b0^], pr5, red5[0][0])
+    assert_true(rec5.verified)
+
+    # 6. `prover.mojo`: `unit_del` proof parents are `[target_pid, unit_pid]` and pass `reconstruct_recipe`!
+    var a6 = TermArena()
+    var sym_p6 = a6.intern_sym("p_ud")
+    var sym_q6 = a6.intern_sym("q_ud")
+    var vx6 = a6.mk_var_named("X")
+    var sa6 = a6.fresh_skolem("a")
+    var g6: List[List[Literal]] = [
+        [Literal(False, a6.mk_unary(sym_p6, vx6))],
+        [Literal(True, a6.mk_unary(sym_p6, sa6)), Literal(False, a6.mk_unary(sym_q6, sa6))],
+        [Literal(True, a6.mk_unary(sym_q6, sa6))],
+    ]
+    var pr6 = Prover(ProverConfig(max_given=30, use_preflight_refute=False))
+    var r6 = pr6.prove(a6, g6, use_auto_axioms=False)
+    assert_true(r6.is_proved())
+    var cone6 = r6.proof.extract_cone(r6.proof_root)
+    var saw_ud = False
+    for ci in range(len(cone6)):
+        if cone6[ci].note == "unit_del":
+            saw_ud = True
+            # First parent (`p0`) is the target clause; second parent (`p1`) is the unit!
+            var p1_lits = r6.proof.steps[Int(cone6[ci].parents[1])].conclusion.copy()
+            assert_equal(len(p1_lits), 1)
+    assert_true(saw_ud)
+    assert_true(reconstruct_recipe(a6, g6, r6.proof, r6.proof_root).verified)
+
+    # 7. `rewrite.mojo`: `UnitStore._insert_one` deduplicates alpha-variant units `[p(X)]` vs `[p(Y)]`!
+    var a7 = TermArena()
+    var sym_p7 = a7.intern_sym("p_var")
+    var us7 = UnitStore()
+    us7.add(a7, Literal(False, a7.mk_unary(sym_p7, a7.mk_var_named("X"))), ProofId(1), List[Int32]())
+    us7.add(a7, Literal(False, a7.mk_unary(sym_p7, a7.mk_var_named("Y"))), ProofId(2), List[Int32]())
+    assert_equal(len(us7.entries), 1)
+
+    # 10. `rcf.mojo`: `0^0` and `x^0` return `RCF_UNKNOWN` (NEVER evaluate `0^0 = 1` or `x^0 = 1`)!
+    var a10 = TermArena()
+    var rcf10 = RCFEngine()
+    var sx10 = a10.fresh_skolem("x")
+    var z0_10 = a10.mk_binary(SYM_POW, a10.mk_int(0), a10.mk_int(0))
+    var x0_10 = a10.mk_binary(SYM_POW, sx10, a10.mk_int(0))
+    assert_equal(rcf10.check_sat(a10, [[Literal(False, a10.mk_binary(SYM_LE, z0_10, a10.mk_int(0)))]]), RCF_UNKNOWN)
+    assert_equal(rcf10.check_sat(a10, [[Literal(False, a10.mk_binary(SYM_LE, x0_10, a10.mk_int(0)))]]), RCF_UNKNOWN)
+
+    # 11. `rcf.mojo`: `_eliminate_linear_eqs` occurs-check prevents false `RCF_SAT` on `x = x^4098 + 1`!
+    var a11 = TermArena()
+    var rcf11 = RCFEngine()
+    var sx11 = a11.fresh_skolem("x")
+    var rhs11 = a11.mk_binary(SYM_ADD, a11.mk_binary(SYM_POW, sx11, a11.mk_int(4098)), a11.mk_int(1))
+    var ver11 = rcf11.check_sat(a11, [[Literal(False, a11.mk_binary(SYM_EQ, sx11, rhs11))]])
+    assert_true(ver11 != RCF_SAT)
+
+    # 12c. `univar_cad.mojo`: `_f64_iv_mul` propagates `0.0 * inf = NaN` instead of silently dropping NaN!
+    var inf_v = Float64(1.0) / Float64(0.0)
+    var mul_nan = _f64_iv_mul((0.0, 1.0), (1.0, inf_v))
+    assert_true(isnan(mul_nan[0]) and isnan(mul_nan[1]))
+
+    print("  [PASS] Round-9 #1-#12: pow flags, DAG caps, removeSym, empty_labels_better, rw_reduce, unit_del, 0^0, occurs-check verified")
 
 
 def main() raises:

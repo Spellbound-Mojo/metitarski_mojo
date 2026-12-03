@@ -137,14 +137,19 @@ def simplify_clause_eq_rules(arena: TermArena, var lits: List[Literal]) -> Tuple
     """MetiTarski `Rule.sml:498-528, 560-569` `isTautology` + `removeIrrefl` + `removeSym`:
     - Detects reflexive tautology `t = t | C` and symmetric tautology `x = y | ~(y = x) | C`.
     - Removes irreflexive literals `~(t = t)`.
-    - Collapses symmetric equality duplicates `x = y | y = x` and `~(x = y) | ~(y = x)`.
+    - Deterministically collapses symmetric equality duplicates `x = y | y = x` and
+      `~(x = y) | ~(y = x)` regardless of input literal order (canonical sort first).
     - Returns `(sorted_deduped_lits, is_tautology)`.
     """
-    var filtered = List[Literal](capacity=len(lits))
+    var pre = sort_and_dedup_lits(lits^)
+    if pre[1]:
+        return (List[Literal](), True)
+    ref sorted_lits = pre[0]
+    var filtered = List[Literal](capacity=len(sorted_lits))
     var seen_pos_eq = Dict[String, Bool]()
     var seen_neg_eq = Dict[String, Bool]()
-    for i in range(len(lits)):
-        var lit = lits[i]
+    for i in range(len(sorted_lits)):
+        var lit = sorted_lits[i]
         if arena.is_app(lit.atom) and arena.nodes[Int(lit.atom)].sym == SYM_EQ and Int(arena.nodes[Int(lit.atom)].arity) == 2:
             var l = arena.arg(lit.atom, 0)
             var r = arena.arg(lit.atom, 1)
@@ -162,7 +167,7 @@ def simplify_clause_eq_rules(arena: TermArena, var lits: List[Literal]) -> Tuple
                     # `x = y | ~(y = x)`: symmetric tautology!
                     return (List[Literal](), True)
                 if pair_key in seen_pos_eq:
-                    # Duplicate `y = x` when `x = y` already present (`removeSym`)!
+                    # Duplicate `y = x` when canonical `x = y` already present (`removeSym`)!
                     continue
                 seen_pos_eq[pair_key] = True
             else:
@@ -170,7 +175,7 @@ def simplify_clause_eq_rules(arena: TermArena, var lits: List[Literal]) -> Tuple
                     # `~(x = y) | y = x`: symmetric tautology!
                     return (List[Literal](), True)
                 if pair_key in seen_neg_eq:
-                    # Duplicate `~(y = x)` when `~(x = y)` already present (`removeSym`)!
+                    # Duplicate `~(y = x)` when canonical `~(x = y)` already present (`removeSym`)!
                     continue
                 seen_neg_eq[pair_key] = True
         filtered.append(lit)
