@@ -1095,6 +1095,8 @@ struct Prover(Movable):
                                 RestoredClause(cl.lits.copy(), cl.labels.copy(), pid, distance, is_sos, cl.origin_name),
                             )
                         return ((ref_pid, used_lbls^), None)
+                elif cl.symbol_count(arena) > self.eff_max_alg_syms:
+                    self.skipped_by_alg_or_weight = True
 
         var f_lits = cl.lits.copy()
         var f_lbls = cl.labels.copy()
@@ -1357,7 +1359,7 @@ struct Prover(Movable):
                 if not best_emp or empty_labels_better(rr[1], best_emp.value()[1]):
                     best_emp = (rr[0], rr[1].copy())
         if (restored_univ or restored_alg) and not self.ground_only and len(self.univ_alg_clauses) > 0:
-            if restored_alg and not restored_univ:
+            if restored_alg:
                 for uk in range(len(self.univ_alg_clauses)):
                     var ulits = self.univ_alg_clauses[uk].copy()
                     var upid = self.univ_alg_pids[uk]
@@ -2129,6 +2131,7 @@ struct Prover(Movable):
             self.splits = SplitStack(max_depth=self.config.max_split_depth)
 
             var alg_added = False
+            var univ_added = False
             for li in range(len(lvl0_clauses)):
                 var lcl = lvl0_clauses[li].copy()
                 var lkey = lcl.canonical_key()
@@ -2147,10 +2150,12 @@ struct Prover(Movable):
                 elif (not self.ground_only and (not self.config.use_sos or lcl.is_sos)
                         and not lcl.is_ground(arena) and len(self.univ_alg_clauses) < 32
                         and lcl.symbol_count(arena) <= self.eff_max_alg_syms
+                        and not self._has_univ_alg_pid(lcl.proof_id)
                         and self.rcf.is_univ_poly_clause(arena, lcl.lits)):
                     self.univ_alg_clauses.append(lcl.lits.copy())
                     self.univ_alg_pids.append(lcl.proof_id)
                     self.univ_alg_labels.append(List[Int32]())
+                    univ_added = True
                 self.waiting.push(arena, lcl^, bypass_max_weight=True)
             var red_eqs = self.rewrites.reduce_rules_with_labels(
                 arena, self.proof, ground_only=self._arith_ground_only()
@@ -2179,6 +2184,18 @@ struct Prover(Movable):
             if alg_added:
                 var ref_res = self._check_alg_refutation(arena, None, NO_PROOF, List[Int32]())
                 if case .Some(rr) = ref_res:
+                    return (False, self._finish_proved(arena, rr[0]))
+            if (alg_added or univ_added) and not self.ground_only and len(self.univ_alg_clauses) > 0:
+                if alg_added:
+                    for uk in range(len(self.univ_alg_clauses)):
+                        var ulits = self.univ_alg_clauses[uk].copy()
+                        var upid = self.univ_alg_pids[uk]
+                        var ulbls = self.univ_alg_labels[uk].copy()
+                        var uref = self._check_univ_single_refutation(arena, ulits, upid, ulbls)
+                        if case .Some(rr) = uref:
+                            return (False, self._finish_proved(arena, rr[0]))
+                var mref = self._check_univ_multi_refutation(arena, List[Int32]())
+                if case .Some(rr) = mref:
                     return (False, self._finish_proved(arena, rr[0]))
             if not self.waiting.is_empty():
                 return (True, None)
@@ -2248,6 +2265,8 @@ struct Prover(Movable):
                     if case .Some(pid) = proved:
                         return (False, self._finish_proved(arena, pid))
                     return (False, None)
+            elif given.symbol_count(arena) > self.eff_max_alg_syms:
+                self.skipped_by_alg_or_weight = True
 
         # Lazy algebraic subsumption on popped `given` (`Resolution.sml:354` `clause_is_new`):
         if (self.config.use_algebraic_subsumption
@@ -2540,6 +2559,8 @@ struct Prover(Movable):
                         if case .Some(pid) = proved:
                             return (False, self._finish_proved(arena, pid))
                         return (False, None)
+                elif given.symbol_count(arena) > self.eff_max_alg_syms:
+                    self.skipped_by_alg_or_weight = True
             # MetiTarski `Resolution.sml:411-431`: when popped `given` was actually simplified,
             # run `Active.factorOnly` (factor & re-enqueue into `waiting` with updated weight)
             # instead of immediately activating and deducing from it in the same step!

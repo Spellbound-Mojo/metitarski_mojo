@@ -2210,6 +2210,7 @@ struct RCFEngine(Movable):
           - If `C(X, s)` also contains Skolem constants `s`, assert `alg_clauses` AND
             `(forall ((X Real) ...) C(X, s))` in Z3 `NRA`: UNSAT -> refutation!
         """
+        self.last_unsat_used_smt = False
         if len(lits) == 0:
             return True
 
@@ -2288,6 +2289,7 @@ struct RCFEngine(Movable):
             self.stats.smt_ns += Int(perf_counter_ns() - t_smt0)
             if res.is_sat():
                 self.stats.smt_sats += 1
+                self.last_unsat_used_smt = True
                 return True
             if res.is_unsat():
                 self.stats.smt_unsats += 1
@@ -2349,6 +2351,7 @@ struct RCFEngine(Movable):
         self.stats.smt_ns += Int(perf_counter_ns() - t_smt0)
         if res.is_unsat():
             self.stats.smt_unsats += 1
+            self.last_unsat_used_smt = True
             return True
         if res.is_sat():
             self.stats.smt_sats += 1
@@ -2403,6 +2406,7 @@ struct RCFEngine(Movable):
         """Multi-clause quantified `NRA` refutation for `X1-*` / `X2-*` existential conjectures:
         asserts all `alg_clauses` AND `forall X_i. C_i(X_i, s)` for every `C_i` in `univ_clauses`.
         """
+        self.last_unsat_used_smt = False
         if len(univ_clauses) == 0:
             return False
         if len(univ_clauses) == 1:
@@ -2479,6 +2483,7 @@ struct RCFEngine(Movable):
         self.stats.smt_ns += Int(perf_counter_ns() - t_smt0)
         if res.is_unsat():
             self.stats.smt_unsats += 1
+            self.last_unsat_used_smt = True
             return True
         if res.is_sat():
             self.stats.smt_sats += 1

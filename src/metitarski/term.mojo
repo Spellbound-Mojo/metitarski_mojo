@@ -556,6 +556,7 @@ struct TermArena(Movable):
 
     def unify(self, a: TermId, b: TermId, mut subst: Subst) -> Bool:
         """Iterative first-order Robinson unification extending `subst` in-place (on failure, caller discards)."""
+        var seen = Dict[UInt64, Bool]()
         var work: List[Tuple[TermId, TermId]] = [(a, b)]
         while len(work) > 0:
             var pair = work.pop()
@@ -576,6 +577,10 @@ struct TermArena(Movable):
                     return False
                 subst.bind(v2, t1)
             elif k1 == KIND_APP and k2 == KIND_APP:
+                var pkey = (UInt64(t1) << 32) | UInt64(t2)
+                if pkey in seen:
+                    continue
+                seen[pkey] = True
                 ref n1 = self.nodes[Int(t1)]
                 ref n2 = self.nodes[Int(t2)]
                 if n1.sym != n2.sym or n1.arity != n2.arity:
@@ -590,6 +595,7 @@ struct TermArena(Movable):
 
     def match_term(self, pat: TermId, target: TermId, mut subst: Subst) -> Bool:
         """Iterative one-way matching: find `subst` such that `apply_subst(pat, subst) == target`."""
+        var seen = Dict[UInt64, Bool]()
         var work: List[Tuple[TermId, TermId]] = [(pat, target)]
         while len(work) > 0:
             var pair = work.pop()
@@ -607,6 +613,10 @@ struct TermArena(Movable):
             elif p == t and self.is_ground(p):
                 continue
             elif kp == KIND_APP and self.nodes[Int(t)].kind == KIND_APP:
+                var pkey = (UInt64(p) << 32) | UInt64(t)
+                if pkey in seen:
+                    continue
+                seen[pkey] = True
                 ref np = self.nodes[Int(p)]
                 ref nt = self.nodes[Int(t)]
                 if np.sym != nt.sym or np.arity != nt.arity:

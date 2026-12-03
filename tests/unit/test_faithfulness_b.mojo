@@ -1738,5 +1738,127 @@ def test_round12_dag_memo_origin_restore_and_existential_univ() raises:
     print("  [PASS] Round-12 #1-#3: DAG memo (_term_contains_sym/_has_non_abs_special), origin_name restore, existential univ hygiene verified")
 
 
+def test_round13_unify_match_dag_univ_provenance_restore_and_retry() raises:
+    """Verify Round-13 Track B fixes #1-#4 across term, rcf, and prover."""
+    from metitarski.term import Subst
+
+    # 1. `term.mojo`: `unify` & `match_term` KIND_APP pair DAG memoization handles 31-level diamond DAGs in O(V+E)!
+    var a1 = TermArena()
+    var vx_id = a1.intern_var("X")
+    var vx1 = a1.mk_var(vx_id)
+    var sa1 = a1.fresh_skolem("a")
+    var d1 = vx1
+    var d2 = sa1
+    for _ in range(31):
+        d1 = a1.mk_binary(SYM_ADD, d1, d1)
+        d2 = a1.mk_binary(SYM_ADD, d2, d2)
+    var su = Subst()
+    assert_true(a1.unify(d1, d2, su))
+    assert_true(Bool(su.get(vx_id)))
+    assert_equal(su.get(vx_id).value(), sa1)
+
+    var sm = Subst()
+    assert_true(a1.match_term(d1, d2, sm))
+    assert_true(Bool(sm.get(vx_id)))
+    assert_equal(sm.get(vx_id).value(), sa1)
+
+    var d1_bad = a1.mk_binary(SYM_ADD, d1, a1.mk_int(1))
+    var d2_bad = a1.mk_binary(SYM_ADD, d2, a1.mk_int(2))
+    var su_bad = Subst()
+    assert_false(a1.unify(d1_bad, d2_bad, su_bad))
+    var sm_bad = Subst()
+    assert_false(a1.match_term(d1_bad, d2_bad, sm_bad))
+
+    # 2. `rcf.mojo`: exact `last_unsat_used_smt` provenance on `check_univ_clause_false` & `check_univ_clauses_false`!
+    var a2 = TermArena()
+    var vx2 = a2.mk_var_named("X")
+    var ss2 = a2.fresh_skolem("s")
+    var z2 = a2.mk_int(0)
+    var m1_2 = a2.mk_int(-1)
+    var one2 = a2.mk_int(1)
+    var rcf2 = RCFEngine()
+
+    # Pure-var Z3 SAT-of-negation path:
+    assert_true(rcf2.check_univ_clause_false(a2, [Literal(False, a2.mk_binary(SYM_LE, vx2, z2))], List[List[Literal]]()))
+    assert_true(rcf2.last_unsat_used_smt)
+    # Valid universal clause resets `last_unsat_used_smt` to False:
+    assert_false(rcf2.check_univ_clause_false(a2, [Literal(False, a2.mk_binary(SYM_LE, z2, a2.mk_binary(SYM_MUL, vx2, vx2)))], List[List[Literal]]()))
+    assert_false(rcf2.last_unsat_used_smt)
+    # Mixed Skolem Z3 NRA path:
+    var mix_u: List[Literal] = [
+        Literal(False, a2.mk_binary(SYM_LE, vx2, z2)),
+        Literal(True, a2.mk_binary(SYM_LE, ss2, z2)),
+    ]
+    var mix_a: List[List[Literal]] = [[Literal(False, a2.mk_binary(SYM_LE, ss2, z2))]]
+    assert_true(rcf2.check_univ_clause_false(a2, mix_u, mix_a))
+    assert_true(rcf2.last_unsat_used_smt)
+    # Native empty clause resets `last_unsat_used_smt` to False:
+    assert_true(rcf2.check_univ_clause_false(a2, List[Literal](), List[List[Literal]]()))
+    assert_false(rcf2.last_unsat_used_smt)
+    # Multi-clause Z3 NRA path:
+    var mu1: List[Literal] = [
+        Literal(False, a2.mk_binary(SYM_LE, z2, ss2)),
+        Literal(False, a2.mk_binary(SYM_LE, vx2, z2)),
+    ]
+    var mu2: List[Literal] = [
+        Literal(False, a2.mk_binary(SYM_LE, ss2, m1_2)),
+        Literal(False, a2.mk_binary(SYM_LE, z2, vx2)),
+    ]
+    var mu2_sat: List[Literal] = [
+        Literal(False, a2.mk_binary(SYM_LE, ss2, one2)),
+        Literal(False, a2.mk_binary(SYM_LE, z2, vx2)),
+    ]
+    assert_true(rcf2.check_univ_clauses_false(a2, [mu1.copy(), mu2.copy()], List[List[Literal]]()))
+    assert_true(rcf2.last_unsat_used_smt)
+    assert_false(rcf2.check_univ_clauses_false(a2, [mu1.copy(), mu2_sat.copy()], List[List[Literal]]()))
+    assert_false(rcf2.last_unsat_used_smt)
+
+    # 3. `prover.mojo`: `_restore_clauses_list` with `[U, A]` (non-ground `U` BEFORE ground `A`) still refutes `U` against `A`!
+    var pr3 = Prover(ProverConfig(use_preflight_refute=False))
+    pr3.ground_only = False
+    var pid_u3 = pr3.proof.record(INF_ASSUME, mix_u, List[ProofId](), "u_first")
+    var pid_a3 = pr3.proof.record(INF_ASSUME, mix_a[0], List[ProofId](), "a_second")
+    var batch3: List[RestoredClause] = [
+        RestoredClause(mix_u.copy(), List[Int32](), pid_u3, 1.0, True, "u_first"),
+        RestoredClause(mix_a[0].copy(), List[Int32](), pid_a3, 1.0, True, "a_second"),
+    ]
+    var emp3 = pr3._restore_clauses_list(a2, batch3)
+    assert_true(Bool(emp3))
+    assert_equal(len(emp3.value()[1]), 0)
+
+    # 4. `prover.mojo`: oversized `is_univ_poly_clause` sets `skipped_by_alg_or_weight = True`,
+    #    and `maxalg=1001` retry in `_try_waiting_empty_recovery` refutes jointly UNSAT `univ_alg_clauses`!
+    var pr4 = Prover(ProverConfig(rerun_high_max_alg=True, use_preflight_refute=False))
+    pr4.eff_max_alg_syms = 5
+    pr4.ground_only = False
+    var s_sum = a2.mk_binary(SYM_ADD, a2.mk_binary(SYM_ADD, ss2, ss2), ss2)  # 3*s (size > 5 with atom)
+    var big_u1: List[Literal] = [
+        Literal(False, a2.mk_binary(SYM_LE, z2, s_sum)),
+        Literal(False, a2.mk_binary(SYM_LE, vx2, z2)),
+    ]
+    var big_u2: List[Literal] = [
+        Literal(False, a2.mk_binary(SYM_LE, s_sum, m1_2)),
+        Literal(False, a2.mk_binary(SYM_LE, z2, vx2)),
+    ]
+    var r4_1 = pr4._admit_single_clause(a2, big_u1.copy(), List[Int32](), True, 1.0, INF_ASSUME, List[ProofId](), "big_u1")
+    var r4_2 = pr4._admit_single_clause(a2, big_u2.copy(), List[Int32](), True, 1.0, INF_ASSUME, List[ProofId](), "big_u2")
+    assert_false(Bool(r4_1[0]))
+    assert_false(Bool(r4_2[0]))
+    assert_true(pr4.skipped_by_alg_or_weight)
+    assert_equal(len(pr4.univ_alg_clauses), 0)
+    # Move them from `waiting` into `active` (simulating `waiting` emptying) and trigger `maxalg=1001` retry:
+    while not pr4.waiting.is_empty():
+        var wopt = pr4.waiting.pop()
+        pr4.active.append(wopt.take())
+    var retry_unk = 0
+    var out_cnt = 0
+    var rec4 = pr4._try_waiting_empty_recovery(a2, False, retry_unk, out_cnt)
+    assert_false(rec4[0])
+    assert_true(Bool(rec4[1]))
+    assert_true(rec4[1].value().is_proved())
+
+    print("  [PASS] Round-13 #1-#4: unify/match DAG memo, univ RCF provenance, [U, A] restore, maxalg=1001 univ retry verified")
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()
