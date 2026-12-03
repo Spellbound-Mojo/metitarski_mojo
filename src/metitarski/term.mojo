@@ -172,6 +172,9 @@ struct TermArena(Movable):
         """Register a fresh Skolem symbol (constant or function) `sko_<hint>_<id>`."""
         var name = String("sko_", hint, "_", self.next_skolem)
         self.next_skolem += 1
+        while name in self.sym_to_id:
+            name = String("sko_", hint, "_", self.next_skolem)
+            self.next_skolem += 1
         return self.intern_sym(name, is_skolem=True)
 
     def fresh_skolem(mut self, hint: String = "x") -> TermId:
@@ -281,9 +284,13 @@ struct TermArena(Movable):
                     pass  # pure polynomial natural power `1 <= er <= 4096`
                 elif int_exp >= Integer(-4096) and int_exp <= Integer(0):
                     has_div = True
+                elif int_exp < Integer(-4096):
+                    has_div = True
+                    has_spec = True
                 else:
                     has_spec = True
             else:
+                has_div = True
                 has_spec = True
         var total_size: UInt32 = 1
         for i in range(len(args)):

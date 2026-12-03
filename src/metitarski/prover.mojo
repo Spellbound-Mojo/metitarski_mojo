@@ -652,9 +652,11 @@ struct Prover(Movable):
         var kept_active = List[Clause](capacity=len(self.active))
         for i in range(len(self.active)):
             ref act = self.active[i]
-            if not self.splits.is_deleted(act.labels) and self.rewrites.is_clause_rewritable(
-                arena, act.lits, act.labels, act.proof_id
-            ):
+            if (act.origin_name != "equals_split"
+                    and not self.splits.is_deleted(act.labels)
+                    and self.rewrites.is_clause_rewritable(
+                        arena, act.lits, act.labels, act.proof_id
+                    )):
                 extracted.append(act.copy())
             else:
                 kept_active.append(act.copy())
@@ -1566,6 +1568,13 @@ struct Prover(Movable):
         self._optimize_proof_cone(arena, root_pid)
         return self._make_result(STATUS_PROVED, root_pid)
 
+    def _strip_label(self, labels: List[Int32], skip: Int32) -> List[Int32]:
+        var out = List[Int32](capacity=len(labels))
+        for i in range(len(labels)):
+            if labels[i] != skip:
+                out.append(labels[i])
+        return out^
+
     def _prepare_split_left_direct(
         mut self,
         mut arena: TermArena,
@@ -1574,44 +1583,47 @@ struct Prover(Movable):
         is_sos: Bool,
         distance: Float64,
         parent_proof_id: ProofId,
-    ) raises -> Tuple[UInt8, Optional[Clause], Optional[Tuple[ProofId, List[Int32]]]]:
+        new_lvl: Int32 = 0,
+    ) raises -> Tuple[UInt8, Optional[Clause], Optional[Tuple[ProofId, List[Int32]]], List[Int32]]:
         """Prepare `clLeft` directly for immediate `active` processing in the same given-clause step
         (`Resolution.sml:393-431`).
 
-        Returns `(status, opt_clause, opt_empty)`:
+        Returns `(status, opt_clause, opt_empty, blocking_labels)`:
           - `status == 0`: empty clause derived (`opt_empty` is Some)
-          - `status == 1`: tautology or subsumed (caller should `continue`)
+          - `status == 1`: tautology or subsumed; `blocking_labels` carries any outer split
+            labels (excluding `new_lvl`) responsible for subsuming/tainting `clLeft` so the caller
+            can save the original parent clause `G` before popping the orphan split frame
           - `status == 2`: ready to process straight into `active` (`opt_clause` is Some)
         """
         self.clauses_generated += 1
         var raw_lits: List[Literal] = [left_lit]
         var simp_opt = simplify_clause_arith(arena, raw_lits, ground_only=self._arith_ground_only())
         if not simp_opt:
-            return (UInt8(1), None, None)
+            return (UInt8(1), None, None, List[Int32]())
         var lits = simp_opt.take()
         var parents: List[ProofId] = [parent_proof_id]
         var pid = self.proof.record(INF_CASE_SPLIT, lits, parents^, "split_left")
         if len(lits) == 0:
-            return (UInt8(0), None, (pid, left_labels^))
+            return (UInt8(0), None, (pid, left_labels^), List[Int32]())
 
         if len(self.rewrites.rules) > 0:
             if not self._demodulate_clause(arena, lits, left_labels, pid, pid):
-                return (UInt8(1), None, None)
+                return (UInt8(1), None, None, self._strip_label(left_labels, new_lvl))
             if len(lits) == 0:
-                return (UInt8(0), None, (pid, left_labels^))
+                return (UInt8(0), None, (pid, left_labels^), List[Int32]())
 
         if len(self.units.entries) > 0:
             var ui = 0
             while ui < len(lits):
                 var chk = self.units.check_literal(arena, lits[ui], left_labels)
                 if chk[0] == 1:
-                    return (UInt8(1), None, None)
+                    return (UInt8(1), None, None, self._strip_label(left_labels, new_lvl))
                 if chk[0] == 2:
                     _ = lits.pop(ui)
                     var rp: List[ProofId] = [pid, chk[1]]
                     pid = self.proof.record(INF_RESOLVE, lits, rp^, "unit_del")
                     if len(lits) == 0:
-                        return (UInt8(0), None, (pid, left_labels^))
+                        return (UInt8(0), None, (pid, left_labels^), List[Int32]())
                 else:
                     ui += 1
             if self.splits.depth() > 0:
@@ -1619,11 +1631,8 @@ struct Prover(Movable):
                 while cui < len(lits):
                     var cchk = self.units.check_literal_cross_level(arena, lits[cui], left_labels, self.splits)
                     if cchk[0] == 1:
-                        self.splits.save_deleted_clause(
-                            cchk[2],
-                            RestoredClause(lits.copy(), left_labels.copy(), pid, distance, is_sos),
-                        )
-                        return (UInt8(1), None, None)
+                        var block_lbls = self._strip_label(merge_labels(left_labels, cchk[2]), new_lvl)
+                        return (UInt8(1), None, None, block_lbls^)
                     if cchk[0] == 2:
                         var new_lbls = merge_labels(left_labels, cchk[2])
                         self.splits.save_deleted_clause(
@@ -1635,7 +1644,7 @@ struct Prover(Movable):
                         var rp: List[ProofId] = [pid, cchk[1]]
                         pid = self.proof.record(INF_RESOLVE, lits, rp^, "unit_del")
                         if len(lits) == 0:
-                            return (UInt8(0), None, (pid, left_labels^))
+                            return (UInt8(0), None, (pid, left_labels^), List[Int32]())
                     else:
                         cui += 1
 
@@ -1661,7 +1670,7 @@ struct Prover(Movable):
                     dp.append(pid)
                     pid = self.proof.record(INF_DECISION, lits, dp^, "alg_lit_del")
                     if len(lits) == 0:
-                        return (UInt8(0), None, (pid, left_labels^))
+                        return (UInt8(0), None, (pid, left_labels^), List[Int32]())
 
             # Phase B: deeper `alg_clauses` (merges labels and saves un-tainted clause for backtrack!).
             if has_deeper_alg and len(lits) > 0 and not self._timed_out():
@@ -1683,7 +1692,7 @@ struct Prover(Movable):
                     left_labels = merged_lbls^
                     pid = self.proof.record(INF_DECISION, lits, dp^, "alg_lit_del")
                     if len(lits) == 0:
-                        return (UInt8(0), None, (pid, left_labels^))
+                        return (UInt8(0), None, (pid, left_labels^), List[Int32]())
 
         var cid = self.next_clause_id
         self.next_clause_id += 1
@@ -1702,17 +1711,14 @@ struct Prover(Movable):
                 continue
             if labels_subset(act.labels, cl.labels):
                 if clause_subsumes(arena, act, cl):
-                    return (UInt8(1), None, None)
+                    return (UInt8(1), None, None, self._strip_label(cl.labels, new_lvl))
             elif self.splits.depth() > 0 and not found_cross_sub:
                 if clause_subsumes(arena, act, cl):
                     found_cross_sub = True
                     cross_sub_lbls = act.labels.copy()
         if found_cross_sub:
-            self.splits.save_deleted_clause(
-                cross_sub_lbls,
-                RestoredClause(cl.lits.copy(), cl.labels.copy(), pid, distance, is_sos),
-            )
-            return (UInt8(1), None, None)
+            var block_lbls = self._strip_label(merge_labels(cl.labels, cross_sub_lbls), new_lvl)
+            return (UInt8(1), None, None, block_lbls^)
 
         var skey = cl.canonical_key()
         if (skey not in self.seen_labels
@@ -1730,15 +1736,15 @@ struct Prover(Movable):
                 self.alg_labels.append(cl.labels.copy())
                 var ref_res = self._check_alg_refutation(arena, None, NO_PROOF, cl.labels)
                 if ref_res:
-                    return (UInt8(0), None, ref_res^)
+                    return (UInt8(0), None, ref_res^, List[Int32]())
             else:
                 # Even if large, check immediate consistency of `clLeft` against `alg_clauses`!
                 var ref_res = self._check_alg_refutation(arena, cl.lits.copy(), pid, cl.labels)
                 if ref_res:
-                    return (UInt8(0), None, ref_res^)
+                    return (UInt8(0), None, ref_res^, List[Int32]())
                 self.skipped_by_alg_or_weight = True
 
-        return (UInt8(2), cl^, None)
+        return (UInt8(2), cl^, None, List[Int32]())
 
     def _admit_step_derived(
         mut self,
@@ -2663,6 +2669,7 @@ struct Prover(Movable):
                             given.is_sos,
                             given.distance,
                             given.proof_id,
+                            pushed[0],
                         )
                         if prep[0] == 0:
                             var ep = prep[2].value().copy()
@@ -2675,6 +2682,17 @@ struct Prover(Movable):
                                     and self.splits.frames[len(self.splits.frames) - 1].level == pushed[0]):
                                 var orphan = self.splits.frames.pop()
                                 self.splits.deleted[orphan.level] = True
+                                if len(prep[3]) > 0:
+                                    self.splits.save_deleted_clause(
+                                        prep[3],
+                                        RestoredClause(
+                                            orphan.parent_lits.copy(),
+                                            orphan.parent_labels.copy(),
+                                            orphan.parent_proof_id,
+                                            orphan.parent_distance,
+                                            orphan.parent_is_sos,
+                                        ),
+                                    )
                             continue
                         # Fall straight through with `given = clLeft` into `active` in this same iteration!
                         given = prep[1].value().copy()

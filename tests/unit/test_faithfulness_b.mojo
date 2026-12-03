@@ -1445,5 +1445,135 @@ def test_round10_rcf_provenance_cad_nan_waiting_and_prover() raises:
     print("  [PASS] Round-10 #1-#6: RCF Z3 provenance, CAD NaN/inf guards, waiting DAG memo, orphan split pop, eager factor verified")
 
 
+def test_round11_pow_div_skolem_waiting_split_and_equals_backdemod() raises:
+    """Verify Round-11 Track B fixes #1-#5 across term, waiting, and prover."""
+    # 1. `term.mojo`: `SYM_POW` sets `has_div` whenever exponent could be <= 0 or non-integer!
+    var a1 = TermArena()
+    var sx1 = a1.fresh_skolem("x")
+    var z0 = a1.mk_int(0)
+    var m1 = a1.mk_int(-1)
+    var pow_comp = a1.mk_binary(SYM_POW, z0, a1.mk_binary(SYM_SUB, a1.mk_int(1), a1.mk_int(1)))  # 0^(1-1)
+    var pow_neg5000 = a1.mk_binary(SYM_POW, z0, a1.mk_int(-5000))                                # 0^(-5000)
+    var pow_sym = a1.mk_binary(SYM_POW, z0, sx1)                                                 # 0^x
+    var pow_frac = a1.mk_binary(SYM_POW, m1, a1.mk_frac(1, 2))                                   # (-1)^(1/2)
+    var pow_pos5000 = a1.mk_binary(SYM_POW, sx1, a1.mk_int(5000))                                # x^5000
+    var pow_nat = a1.mk_binary(SYM_POW, sx1, a1.mk_int(3))                                       # x^3
+    assert_true(a1.has_div(pow_comp) and a1.has_special(pow_comp))
+    assert_true(a1.has_div(pow_neg5000) and a1.has_special(pow_neg5000))
+    assert_true(a1.has_div(pow_sym) and a1.has_special(pow_sym))
+    assert_true(a1.has_div(pow_frac) and a1.has_special(pow_frac))
+    assert_false(a1.has_div(pow_pos5000))
+    assert_true(a1.has_special(pow_pos5000))
+    assert_true(a1.is_pure_poly_term(pow_nat))
+
+    # 2. `term.mojo`: `fresh_skolem_fn` skips pre-existing colliding user symbol names!
+    var a2 = TermArena()
+    var u0 = a2.intern_sym("sko_x_0")
+    var u1 = a2.intern_sym("sko_x_1")
+    var f_sko = a2.fresh_skolem_fn("x")
+    assert_true(f_sko != u0 and f_sko != u1)
+    assert_equal(a2.sym_names[Int(f_sko)], "sko_x_2")
+
+    # 3. `waiting.mojo`: `empty_clauses` retains all distinct-label empty clauses and pops best first!
+    var wq = WaitingQueue()
+    wq.push(a1, Clause(1, List[Literal](), [Int32(3), Int32(5)], True, 1.0, ProofId(1), "e35"))
+    wq.push(a1, Clause(2, List[Literal](), [Int32(1)], True, 1.0, ProofId(2), "e1"))
+    wq.push_front(Clause(3, List[Literal](), [Int32(2)], True, 1.0, ProofId(3), "e2"))
+    # Duplicate exact label `[1]` is deduplicated:
+    wq.push(a1, Clause(4, List[Literal](), [Int32(1)], True, 1.0, ProofId(4), "e1_dup"))
+    assert_equal(wq.size(), 3)
+    var p1 = wq.pop()
+    assert_true(Bool(p1) and len(p1.value().labels) == 1 and Int(p1.value().labels[0]) == 1)
+    var p2 = wq.pop()
+    assert_true(Bool(p2) and len(p2.value().labels) == 1 and Int(p2.value().labels[0]) == 2)
+    var p3 = wq.pop()
+    assert_true(Bool(p3) and len(p3.value().labels) == 2 and Int(p3.value().labels[1]) == 5)
+    assert_true(wq.is_empty())
+
+    # 4. `prover.mojo`: `_prepare_split_left_direct` returns outer blocking labels (excluding `new_lvl`)
+    #    on cross-level unit subsumption AND cross-level active subsumption so backtracking restores `G`!
+    var a4 = TermArena()
+    var sym_p4 = a4.intern_sym("p_r11")
+    var sym_q4 = a4.intern_sym("q_r11")
+    var sym_r4 = a4.intern_sym("r_r11")
+    var sa4 = a4.fresh_skolem("a")
+    var sb4 = a4.fresh_skolem("b")
+    var lit_p = Literal(False, a4.mk_unary(sym_p4, sa4))
+    var lit_q = Literal(False, a4.mk_unary(sym_q4, sb4))
+    var lit_r = Literal(False, a4.mk_unary(sym_r4, sa4))
+
+    # 4a. Cross-level unit subsumption (`check_literal_cross_level`):
+    var pr4a = Prover(ProverConfig(use_preflight_refute=False))
+    var pid_outer = pr4a.proof.record(INF_ASSUME, [lit_r, lit_p], List[ProofId](), "outer")
+    var outer_s = pr4a.splits.push_split(lit_r, [lit_p], [lit_r, lit_p], List[Int32](), pid_outer, 1.0, True)
+    assert_equal(Int(outer_s[0]), 1)
+    var pid_u1 = pr4a.proof.record(INF_ASSUME, [lit_p], List[ProofId](), "u1")
+    pr4a.units.add(a4, lit_p, pid_u1, [Int32(1)])
+    var pid_g = pr4a.proof.record(INF_ASSUME, [lit_p, lit_q], List[ProofId](), "g_par")
+    var inner_s = pr4a.splits.push_split(lit_p, [lit_q], [lit_p, lit_q], List[Int32](), pid_g, 1.0, True)
+    assert_equal(Int(inner_s[0]), 3)
+    var prep4a = pr4a._prepare_split_left_direct(a4, lit_p, inner_s[1].copy(), True, 1.0, pid_g, inner_s[0])
+    assert_equal(Int(prep4a[0]), 1)
+    assert_equal(len(prep4a[3]), 1)
+    assert_equal(Int(prep4a[3][0]), 1)
+    assert_equal(len(pr4a.splits.deleted_clauses), 0)
+    # Simulate caller popping orphan frame `3` and saving `G` under `prep4a[3]`:
+    var orphan4a = pr4a.splits.frames.pop()
+    pr4a.splits.deleted[orphan4a.level] = True
+    pr4a.splits.save_deleted_clause(
+        prep4a[3],
+        RestoredClause(
+            orphan4a.parent_lits.copy(),
+            orphan4a.parent_labels.copy(),
+            orphan4a.parent_proof_id,
+            orphan4a.parent_distance,
+            orphan4a.parent_is_sos,
+        ),
+    )
+    var bt4a = pr4a.splits.handle_empty_clause([Int32(1)], ProofId(99))
+    var found_g4a = False
+    for ri in range(len(bt4a.restored_parents)):
+        if len(bt4a.restored_parents[ri].lits) == 2 and len(bt4a.restored_parents[ri].labels) == 0:
+            found_g4a = True
+    assert_true(found_g4a)
+
+    # 4b. Cross-level active-clause subsumption (`found_cross_sub`):
+    var pr4b = Prover(ProverConfig(use_preflight_refute=False))
+    var pid_outer_b = pr4b.proof.record(INF_ASSUME, [lit_r, lit_p], List[ProofId](), "outer_b")
+    _ = pr4b.splits.push_split(lit_r, [lit_p], [lit_r, lit_p], List[Int32](), pid_outer_b, 1.0, True)
+    var pid_act1 = pr4b.proof.record(INF_ASSUME, [lit_p], List[ProofId](), "act1")
+    pr4b.active.append(Clause(10, [lit_p], [Int32(1)], True, 1.0, pid_act1, "act1"))
+    var pid_gb = pr4b.proof.record(INF_ASSUME, [lit_p, lit_q], List[ProofId](), "gb")
+    var inner_sb = pr4b.splits.push_split(lit_p, [lit_q], [lit_p, lit_q], List[Int32](), pid_gb, 1.0, True)
+    var prep4b = pr4b._prepare_split_left_direct(a4, lit_p, inner_sb[1].copy(), True, 1.0, pid_gb, inner_sb[0])
+    assert_equal(Int(prep4b[0]), 1)
+    assert_equal(len(prep4b[3]), 1)
+    assert_equal(Int(prep4b[3][0]), 1)
+    assert_equal(len(pr4b.splits.deleted_clauses), 0)
+
+    # 5. `prover.mojo`: `_register_unit_rewrite_and_back_demod` skips active `equals_split` clauses!
+    var a5 = TermArena()
+    var sx5 = a5.fresh_skolem("x")
+    var sc5 = a5.fresh_skolem("c")
+    var sd5 = a5.fresh_skolem("d")
+    var exp_x = a5.mk_unary(SYM_EXP, sx5)
+    var lit_eq_ec = Literal(False, a5.mk_binary(SYM_EQ, exp_x, sc5))
+    var lit_le_ec = Literal(False, a5.mk_binary(SYM_LE, exp_x, sc5))
+    var lit_le_ed = Literal(False, a5.mk_binary(SYM_LE, exp_x, sd5))
+    var pr5 = Prover(ProverConfig(use_preflight_refute=False))
+    var p_eq5 = pr5.proof.record(INF_ASSUME, [lit_eq_ec], List[ProofId](), "eq_ec")
+    var p_es5 = pr5.proof.record(INF_SPLIT, [lit_le_ec], [p_eq5], "equals_split")
+    var p_norm5 = pr5.proof.record(INF_ASSUME, [lit_le_ed], List[ProofId](), "goal")
+    pr5.active.append(Clause(1, [lit_le_ec], List[Int32](), True, 1.0, p_es5, "equals_split"))
+    pr5.active.append(Clause(2, [lit_le_ed], List[Int32](), True, 1.0, p_norm5, "goal"))
+    _ = pr5._register_unit_rewrite_and_back_demod(a5, lit_eq_ec, p_eq5, List[Int32]())
+    # `equals_split` clause MUST remain intact in `active`, while normal `goal` clause was extracted!
+    assert_equal(len(pr5.active), 1)
+    assert_equal(pr5.active[0].origin_name, "equals_split")
+    assert_true(pr5.active[0].lits[0] == lit_le_ec)
+
+    print("  [PASS] Round-11 #1-#5: SYM_POW has_div, Skolem collision, WaitingQueue empty_clauses, split-left parent restore, equals_split back-demod verified")
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

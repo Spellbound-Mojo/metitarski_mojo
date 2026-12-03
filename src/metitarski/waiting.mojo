@@ -125,13 +125,13 @@ struct _HeapEntry(Copyable, Movable):
 
 
 struct WaitingQueue(Movable):
-    """Binary min-heap of passive clauses with immediate `empty_clause` and `priority_clauses` slots
+    """Binary min-heap of passive clauses with immediate `empty_clauses` and `priority_clauses` slots
     (matching MetiTarski 2.4 `Waiting.sml:57-58, 209`).
     """
 
     var heap: List[_HeapEntry]
     var priority_clauses: List[Clause]
-    var empty_clause: Optional[Clause]
+    var empty_clauses: List[Clause]
     var max_weight: Float64
     var sos_weight_factor: Float64
 
@@ -142,28 +142,40 @@ struct WaitingQueue(Movable):
     ):
         self.heap = List[_HeapEntry]()
         self.priority_clauses = List[Clause]()
-        self.empty_clause = None
+        self.empty_clauses = List[Clause]()
         self.max_weight = max_weight
         self.sos_weight_factor = sos_weight_factor
 
     def is_empty(self) -> Bool:
-        return (not self.empty_clause) and len(self.priority_clauses) == 0 and len(self.heap) == 0
+        return len(self.empty_clauses) == 0 and len(self.priority_clauses) == 0 and len(self.heap) == 0
 
     def size(self) -> Int:
-        return len(self.heap) + len(self.priority_clauses) + (1 if self.empty_clause else 0)
+        return len(self.heap) + len(self.priority_clauses) + len(self.empty_clauses)
+
+    def _push_empty(mut self, var c: Clause):
+        """Retain all distinct-label empty clauses (deduplicated by exact sorted label list)."""
+        for i in range(len(self.empty_clauses)):
+            ref cur = self.empty_clauses[i]
+            if len(cur.labels) == len(c.labels):
+                var same = True
+                for j in range(len(cur.labels)):
+                    if cur.labels[j] != c.labels[j]:
+                        same = False
+                        break
+                if same:
+                    return
+        self.empty_clauses.append(c^)
 
     def push_front(mut self, var c: Clause):
         """MetiTarski `Waiting.addToFrontOfQueue` (used for `split_right` after backtracking)."""
         if len(c.lits) == 0:
-            if not self.empty_clause or empty_labels_better(c.labels, self.empty_clause.value().labels):
-                self.empty_clause = c^
+            self._push_empty(c^)
             return
         self.priority_clauses.append(c^)
 
     def push(mut self, arena: TermArena, var c: Clause, bypass_max_weight: Bool = False):
         if len(c.lits) == 0:
-            if not self.empty_clause or empty_labels_better(c.labels, self.empty_clause.value().labels):
-                self.empty_clause = c^
+            self._push_empty(c^)
             return
         var w = clause_priority_weight(arena, c, self.sos_weight_factor)
         if not bypass_max_weight and self.max_weight > 0.0 and w > self.max_weight:
@@ -181,9 +193,12 @@ struct WaitingQueue(Movable):
                 break
 
     def pop(mut self) -> Optional[Clause]:
-        if self.empty_clause:
-            var res = self.empty_clause.take()
-            return res^
+        if len(self.empty_clauses) > 0:
+            var best_idx = 0
+            for i in range(1, len(self.empty_clauses)):
+                if empty_labels_better(self.empty_clauses[i].labels, self.empty_clauses[best_idx].labels):
+                    best_idx = i
+            return self.empty_clauses.pop(best_idx)
         if len(self.priority_clauses) > 0:
             return self.priority_clauses.pop()
         var n = len(self.heap)
