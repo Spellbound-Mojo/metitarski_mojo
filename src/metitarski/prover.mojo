@@ -937,6 +937,9 @@ struct Prover(Movable):
                 if case .Some(rr) = ref_res:
                     var ref_pid = rr[0]
                     var used_lbls = rr[1].copy()
+                    if pending_bd_emp and empty_labels_better(pending_bd_emp.value()[1], used_lbls):
+                        ref_pid = pending_bd_emp.value()[0]
+                        used_lbls = pending_bd_emp.value()[1].copy()
                     if not labels_subset(used_lbls, cl.labels):
                         self.splits.save_deleted_clause(
                             used_lbls,
@@ -954,13 +957,18 @@ struct Prover(Movable):
                     var used_pids = self.alg_proof_ids.copy()
                     used_pids.append(pid)
                     var used_lbls = merge_labels(cl.labels, self._union_alg_labels())
+                    var ref_pid: ProofId
+                    if pending_bd_emp and empty_labels_better(pending_bd_emp.value()[1], used_lbls):
+                        ref_pid = pending_bd_emp.value()[0]
+                        used_lbls = pending_bd_emp.value()[1].copy()
+                    else:
+                        var empty = List[Literal]()
+                        ref_pid = self.proof.record(INF_DECISION, empty, used_pids^, "rcf_univ_contradiction")
                     if not labels_subset(used_lbls, cl.labels):
                         self.splits.save_deleted_clause(
                             used_lbls,
                             RestoredClause(cl.lits.copy(), cl.labels.copy(), pid, distance, is_sos),
                         )
-                    var empty = List[Literal]()
-                    var ref_pid = self.proof.record(INF_DECISION, empty, used_pids^, "rcf_univ_contradiction")
                     return ((ref_pid, used_lbls^), None)
                 if len(self.univ_alg_clauses) < 32 and cl.symbol_count(arena) <= self.eff_max_alg_syms:
                     self.univ_alg_clauses.append(cl.lits.copy())
@@ -972,13 +980,18 @@ struct Prover(Movable):
                         for uk in range(len(self.univ_alg_pids)):
                             used_pids.append(self.univ_alg_pids[uk])
                             used_lbls = merge_labels(used_lbls, self.univ_alg_labels[uk])
+                        var ref_pid: ProofId
+                        if pending_bd_emp and empty_labels_better(pending_bd_emp.value()[1], used_lbls):
+                            ref_pid = pending_bd_emp.value()[0]
+                            used_lbls = pending_bd_emp.value()[1].copy()
+                        else:
+                            var empty = List[Literal]()
+                            ref_pid = self.proof.record(INF_DECISION, empty, used_pids^, "rcf_univ_contradiction")
                         if not labels_subset(used_lbls, cl.labels):
                             self.splits.save_deleted_clause(
                                 used_lbls,
                                 RestoredClause(cl.lits.copy(), cl.labels.copy(), pid, distance, is_sos),
                             )
-                        var empty = List[Literal]()
-                        var ref_pid = self.proof.record(INF_DECISION, empty, used_pids^, "rcf_univ_contradiction")
                         return ((ref_pid, used_lbls^), None)
 
         var f_lits = cl.lits.copy()
@@ -1070,7 +1083,7 @@ struct Prover(Movable):
                         generated += 1
                         var fparents: List[ProofId] = [cl_pid]
                         var fres = self._admit_single_clause(
-                            arena, flits^, cl_lbls.copy(), is_sos, distance, INF_SUBST, fparents^, "factor"
+                            arena, out^, cl_lbls.copy(), is_sos, distance, INF_SUBST, fparents^, "factor"
                         )
                         if fres[0]:
                             return fres[0].copy()
@@ -1167,13 +1180,17 @@ struct Prover(Movable):
                 self.alg_proof_ids.append(pid)
                 self.alg_labels.append(labels.copy())
                 var ref_res = self._check_alg_refutation(arena, None, NO_PROOF, labels)
-                if ref_res:
-                    return ref_res^
+                if case .Some(rr) = ref_res:
+                    if pending_bd_emp and empty_labels_better(pending_bd_emp.value()[1], rr[1]):
+                        return pending_bd_emp^
+                    return (rr[0], rr[1].copy())
             else:
                 self.skipped_by_alg_or_weight = True
                 var ref_res = self._check_alg_refutation(arena, lits.copy(), pid, labels)
-                if ref_res:
-                    return ref_res^
+                if case .Some(rr) = ref_res:
+                    if pending_bd_emp and empty_labels_better(pending_bd_emp.value()[1], rr[1]):
+                        return pending_bd_emp^
+                    return (rr[0], rr[1].copy())
         else:
             # Faithful to `SplitStack.sml:1011`: enqueue non-algebraic `~left_lit` into `waiting`
             # with initial distance so right branches can resolve against special-function bounds.
@@ -2294,6 +2311,9 @@ struct Prover(Movable):
                 if case .Some(rr) = ref_res:
                     var ref_pid = rr[0]
                     var used_lbls = rr[1].copy()
+                    if pending_bd_emp and empty_labels_better(pending_bd_emp.value()[1], used_lbls):
+                        ref_pid = pending_bd_emp.value()[0]
+                        used_lbls = pending_bd_emp.value()[1].copy()
                     if not labels_subset(used_lbls, given.labels):
                         self.splits.save_deleted_clause(
                             used_lbls,
@@ -2309,13 +2329,18 @@ struct Prover(Movable):
                     var used_pids = self.alg_proof_ids.copy()
                     used_pids.append(given.proof_id)
                     var used_lbls = merge_labels(given.labels, self._union_alg_labels())
+                    var ref_pid: ProofId
+                    if pending_bd_emp and empty_labels_better(pending_bd_emp.value()[1], used_lbls):
+                        ref_pid = pending_bd_emp.value()[0]
+                        used_lbls = pending_bd_emp.value()[1].copy()
+                    else:
+                        var empty = List[Literal]()
+                        ref_pid = self.proof.record(INF_DECISION, empty, used_pids^, "rcf_univ_contradiction")
                     if not labels_subset(used_lbls, given.labels):
                         self.splits.save_deleted_clause(
                             used_lbls,
                             RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos),
                         )
-                    var empty = List[Literal]()
-                    var ref_pid = self.proof.record(INF_DECISION, empty, used_pids^, "rcf_univ_contradiction")
                     var proved = self._resolve_contradiction_loop(arena, ref_pid, used_lbls^)
                     if case .Some(pid) = proved:
                         return (False, self._finish_proved(arena, pid))
@@ -2330,13 +2355,18 @@ struct Prover(Movable):
                         for uk in range(len(self.univ_alg_pids)):
                             used_pids.append(self.univ_alg_pids[uk])
                             used_lbls = merge_labels(used_lbls, self.univ_alg_labels[uk])
+                        var ref_pid: ProofId
+                        if pending_bd_emp and empty_labels_better(pending_bd_emp.value()[1], used_lbls):
+                            ref_pid = pending_bd_emp.value()[0]
+                            used_lbls = pending_bd_emp.value()[1].copy()
+                        else:
+                            var empty = List[Literal]()
+                            ref_pid = self.proof.record(INF_DECISION, empty, used_pids^, "rcf_univ_contradiction")
                         if not labels_subset(used_lbls, given.labels):
                             self.splits.save_deleted_clause(
                                 used_lbls,
                                 RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos),
                             )
-                        var empty = List[Literal]()
-                        var ref_pid = self.proof.record(INF_DECISION, empty, used_pids^, "rcf_univ_contradiction")
                         var proved = self._resolve_contradiction_loop(arena, ref_pid, used_lbls^)
                         if case .Some(pid) = proved:
                             return (False, self._finish_proved(arena, pid))
@@ -2641,6 +2671,10 @@ struct Prover(Movable):
                                 return self._finish_proved(arena, pid)
                             continue
                         if prep[0] == 1:
+                            if (len(self.splits.frames) > 0
+                                    and self.splits.frames[len(self.splits.frames) - 1].level == pushed[0]):
+                                var orphan = self.splits.frames.pop()
+                                self.splits.deleted[orphan.level] = True
                             continue
                         # Fall straight through with `given = clLeft` into `active` in this same iteration!
                         given = prep[1].value().copy()

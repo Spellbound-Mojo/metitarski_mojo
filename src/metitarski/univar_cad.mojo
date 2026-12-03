@@ -664,6 +664,8 @@ def _f64_iv_pow(a: Tuple[Float64, Float64], exp: Int) -> Tuple[Float64, Float64]
     if exp == 1:
         return a
     if exp == 2:
+        if isnan(a[0]) or isnan(a[1]):
+            return (a[0] + a[1], a[0] + a[1])
         var s0 = a[0] * a[0]
         var s1 = a[1] * a[1]
         var hi = s0 if s0 > s1 else s1
@@ -997,8 +999,12 @@ def bap_multivar_icp(
         var fh = fh_opt.value()
         var el = abs(fl) * 1.0e-12 + 1.0e-300
         var eh = abs(fh) * 1.0e-12 + 1.0e-300
-        root_lo.append(fl - el)
-        root_hi.append(fh + eh)
+        var rlo = fl - el
+        var rhi = fh + eh
+        if isnan(rlo) or isinf(rlo) or isnan(rhi) or isinf(rhi) or rlo > rhi:
+            return (CAD_UNKNOWN, None)
+        root_lo.append(rlo)
+        root_hi.append(rhi)
 
     # Probe exact rational root midpoint first (fast SAT exit when non-equality query is SAT!).
     if not has_eq:
@@ -1076,7 +1082,7 @@ def bap_multivar_icp(
             return (CAD_UNKNOWN, None)
 
         var mid = 0.5 * (blo[split_dim] + bhi[split_dim])
-        if mid <= blo[split_dim] or mid >= bhi[split_dim]:
+        if isnan(mid) or isinf(mid) or mid <= blo[split_dim] or mid >= bhi[split_dim]:
             return (CAD_UNKNOWN, None)
         var left_hi = bhi.copy()
         left_hi[split_dim] = mid

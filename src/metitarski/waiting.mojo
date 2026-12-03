@@ -32,6 +32,7 @@ def _clause_typed_symbols_and_vars(arena: TermArena, c: Clause) -> Tuple[Int, In
         var aarity = Int(anode.arity)
         for ai in range(aarity):
             var term_vars = Dict[VarId, Bool]()
+            var seen = Dict[TermId, Bool]()
             var stack = List[Tuple[TermId, Int]]()
             stack.append((arena.arg_pool[astart + ai], 1))
             while len(stack) > 0:
@@ -49,6 +50,9 @@ def _clause_typed_symbols_and_vars(arena: TermArena, c: Clause) -> Tuple[Int, In
                 elif node.kind == KIND_RAT:
                     total += 1
                 else:
+                    if cur in seen:
+                        continue
+                    seen[cur] = True
                     var sym = node.sym
                     var ar = Int(node.arity)
                     if ar == 0:

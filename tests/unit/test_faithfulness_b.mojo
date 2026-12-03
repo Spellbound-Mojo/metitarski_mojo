@@ -37,8 +37,8 @@ from metitarski.poly import term_compare, kbo_or_term_gt
 from metitarski.term import SYM_SINH, SYM_COSH, SYM_TANH, SYM_COS
 from metitarski.split_stack import RestoredClause, labels_contains, empty_labels_better
 from metitarski.rewrite import rewrite_neq_convs_one_step
-from metitarski.waiting import WaitingQueue, DEFAULT_MAX_WEIGHT
-from metitarski.univar_cad import _f64_iv_mul
+from metitarski.waiting import WaitingQueue, DEFAULT_MAX_WEIGHT, clause_priority_weight
+from metitarski.univar_cad import _f64_iv_mul, _f64_iv_pow, bap_multivar_icp, CAD_UNKNOWN
 from metitarski.net import LiteralNet
 from metitarski.prover import _DerivedClause
 from metitarski_judgment import reconstruct_recipe
@@ -1293,6 +1293,156 @@ def test_round9_pow_flags_dag_labels_rw_reduce_and_rcf() raises:
     assert_true(isnan(mul_nan[0]) and isnan(mul_nan[1]))
 
     print("  [PASS] Round-9 #1-#12: pow flags, DAG caps, removeSym, empty_labels_better, rw_reduce, unit_del, 0^0, occurs-check verified")
+
+
+def test_round10_rcf_provenance_cad_nan_waiting_and_prover() raises:
+    """Verify Round-10 Track B fixes across rcf, univar_cad, waiting, and prover."""
+    from std.math import isnan
+    from metitarski.term import SymId, TermId
+
+    # 1. `rcf.mojo`: exact Z3 SMT provenance (`last_unsat_used_smt`) across native, Z3,
+    #    exact cache hits, subset-core hits, native-core preference, open-clause-first sub-query,
+    #    and `check_sat_with_vars`!
+    var a1 = TermArena()
+    var sx = a1.fresh_skolem("x")
+    var sy = a1.fresh_skolem("y")
+    var sz = a1.fresh_skolem("z")
+    var sw = a1.fresh_skolem("w")
+    var zero = a1.mk_int(0)
+    var one = a1.mk_int(1)
+    var ten = a1.mk_int(10)
+    var hun = a1.mk_int(100)
+
+    # Native ICP UNSAT: `w <= 0 & 1 <= w`
+    var nat_cls: List[List[Literal]] = [
+        [Literal(False, a1.mk_binary(SYM_LE, sw, zero))],
+        [Literal(False, a1.mk_binary(SYM_LE, one, sw))],
+    ]
+    var rcf1 = RCFEngine()
+    assert_equal(rcf1.check_sat(a1, nat_cls), RCF_UNSAT)
+    assert_false(rcf1.last_unsat_used_smt)
+    # Exact cache hit on native UNSAT keeps `last_unsat_used_smt == False`:
+    assert_equal(rcf1.check_sat(a1, nat_cls), RCF_UNSAT)
+    assert_false(rcf1.last_unsat_used_smt)
+
+    # Purely-open unbounded 3-var nonlinear UNSAT (requires Z3): `x*y > 0 & y*z > 0 & z*x < 0`
+    var open3: List[List[Literal]] = [
+        [Literal(True, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_MUL, sx, sy), zero))],
+        [Literal(True, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_MUL, sy, sz), zero))],
+        [Literal(True, a1.mk_binary(SYM_LE, zero, a1.mk_binary(SYM_MUL, sz, sx)))],
+    ]
+    assert_equal(rcf1.check_sat(a1, open3), RCF_UNSAT)
+    assert_true(rcf1.last_unsat_used_smt)
+    # Exact cache hit on Z3 UNSAT preserves `last_unsat_used_smt == True`:
+    assert_equal(rcf1.check_sat(a1, open3), RCF_UNSAT)
+    assert_true(rcf1.last_unsat_used_smt)
+    # Subset-core hit on Z3 UNSAT preserves `last_unsat_used_smt == True`:
+    var open3_sup = open3.copy()
+    open3_sup.append([Literal(False, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_ADD, sx, sy), hun))])
+    assert_equal(rcf1.check_sat(a1, open3_sup), RCF_UNSAT)
+    assert_true(rcf1.last_unsat_used_smt)
+    # When BOTH native core (`nat_cls`) and SMT core (`open3`) match `_has_subset_unsat`,
+    # prefer native core (`last_unsat_used_smt == False`):
+    var both_sup = open3.copy()
+    both_sup.append(nat_cls[0].copy())
+    both_sup.append(nat_cls[1].copy())
+    assert_equal(rcf1.check_sat(a1, both_sup), RCF_UNSAT)
+    assert_false(rcf1.last_unsat_used_smt)
+
+    # Fresh RCFEngine: open-clause-first sub-query (`open3 + [x <= 10]`) propagates `sub_smt == True`
+    # into BOTH parent query cache/core AND `open3` cache/core!
+    var rcf2 = RCFEngine()
+    var open3_plus_closed = open3.copy()
+    open3_plus_closed.append([Literal(False, a1.mk_binary(SYM_LE, sx, ten))])
+    assert_equal(rcf2.check_sat(a1, open3_plus_closed), RCF_UNSAT)
+    assert_true(rcf2.last_unsat_used_smt)
+    # Subsequent cache hits on both parent and `open3` STILL report `last_unsat_used_smt == True`:
+    assert_equal(rcf2.check_sat(a1, open3_plus_closed), RCF_UNSAT)
+    assert_true(rcf2.last_unsat_used_smt)
+    assert_equal(rcf2.check_sat(a1, open3), RCF_UNSAT)
+    assert_true(rcf2.last_unsat_used_smt)
+
+    # `check_sat_with_vars`: preserves provenance when delegating to `check_sat`, and sets `True` on direct Z3 UNSAT!
+    var vx = a1.mk_var_named("X")
+    var var_unsat: List[List[Literal]] = [
+        [Literal(False, a1.mk_binary(SYM_LE, vx, zero))],
+        [Literal(False, a1.mk_binary(SYM_LE, one, vx))],
+    ]
+    assert_equal(rcf1.check_sat_with_vars(a1, var_unsat), RCF_UNSAT)
+    assert_true(rcf1.last_unsat_used_smt)
+    assert_equal(rcf1.check_sat_with_vars(a1, nat_cls), RCF_UNSAT)
+    assert_false(rcf1.last_unsat_used_smt)
+    assert_equal(rcf1.check_sat_with_vars(a1, open3), RCF_UNSAT)
+    assert_true(rcf1.last_unsat_used_smt)
+
+    # 2. `univar_cad.mojo`: `_f64_iv_pow` `exp == 2` propagates NaN, and `bap_multivar_icp` rejects NaN/inf boxes!
+    var nan_v = Float64(0.0) / Float64(0.0)
+    var sq_nan = _f64_iv_pow((nan_v, 1.0), 2)
+    assert_true(isnan(sq_nan[0]) and isnan(sq_nan[1]))
+    var sq_nan2 = _f64_iv_pow((-1.0, nan_v), 2)
+    assert_true(isnan(sq_nan2[0]) and isnan(sq_nan2[1]))
+
+    var a2 = TermArena()
+    var bx_sym = a2.intern_sym("bx", is_skolem=True)
+    var bx_tid = a2.mk_const(bx_sym)
+    var bap_cls: List[List[Literal]] = [
+        [Literal(False, a2.mk_binary(SYM_LE, a2.mk_binary(SYM_MUL, bx_tid, bx_tid), a2.mk_int(-1)))],
+    ]
+    var huge_lo = Rational(Integer(10) ** 309, Integer(1))
+    var huge_hi = Rational(Integer(10) ** 309 + Integer(1), Integer(1))
+    var sym_list2: List[SymId] = [bx_sym]
+    var sym_tids2: List[TermId] = [bx_tid]
+    var init_lo2: List[Rational] = [huge_lo]
+    var init_hi2: List[Rational] = [huge_hi]
+    var bap_res = bap_multivar_icp(a2, bap_cls, sym_list2, sym_tids2, init_lo2, init_hi2, True)
+    assert_equal(bap_res[0], CAD_UNKNOWN)
+
+    # 3. `waiting.mojo`: DAG memoization in `_clause_typed_symbols_and_vars` handles 32-level diamond DAG in O(V+E)!
+    var a3 = TermArena()
+    var vx3 = a3.mk_var_named("X")
+    var dag3 = vx3
+    for _ in range(32):
+        dag3 = a3.mk_binary(SYM_ADD, dag3, dag3)
+    var c_dag = Clause(1, [Literal(False, a3.mk_binary(SYM_LE, dag3, a3.mk_int(0)))])
+    var w_dag = clause_priority_weight(a3, c_dag)
+    assert_true(w_dag > 0.0 and w_dag < 1.0e6)
+
+    # 4. `prover.mojo`: `prep[0] == 1` pops orphan `SplitFrame` so no ghost frame lingers on `splits.frames`!
+    var a4 = TermArena()
+    var p4 = a4.intern_sym("pred_p4")
+    var q4 = a4.intern_sym("pred_q4")
+    var sa4 = a4.fresh_skolem("a")
+    var sb4 = a4.fresh_skolem("b")
+    # `p4(a)` activates before `p4(a) | q4(b)` (smaller weight); when `p4(a) | q4(b)` attempts
+    # to split on `p4(a)`, `_prepare_split_left_direct` returns `prep[0] == 1` (subsumed by active `p4(a)`),
+    # and the orphan frame MUST be popped immediately (zero ghost frames, zero unforced backtracks)!
+    var g4: List[List[Literal]] = [
+        [Literal(False, a4.mk_unary(p4, sa4))],
+        [Literal(False, a4.mk_unary(p4, sa4)), Literal(False, a4.mk_unary(q4, sb4))],
+    ]
+    var pr4 = Prover(ProverConfig(max_given=20, use_preflight_refute=False))
+    var r4 = pr4.prove(a4, g4, use_auto_axioms=False)
+    assert_equal(r4.status, STATUS_EXHAUSTED)
+    assert_equal(pr4.splits.depth(), 0)
+    assert_equal(pr4.splits.total_unforced_backtracks, 0)
+
+    # 5. `prover.mojo`: `_eager_factor_clause` passes single-pass `out^` so `reconstruct_recipe` verifies!
+    var a5 = TermArena()
+    var p5 = a5.intern_sym("pred_p5")
+    var vx5 = a5.mk_var_named("X")
+    var vy5 = a5.mk_var_named("Y")
+    var sa5 = a5.fresh_skolem("a")
+    var g5: List[List[Literal]] = [
+        [Literal(False, a5.mk_unary(p5, a5.mk_binary(SYM_ADD, vx5, a5.mk_int(0)))),
+         Literal(False, a5.mk_unary(p5, sa5))],
+        [Literal(True, a5.mk_unary(p5, vy5))],
+    ]
+    var pr5 = Prover(ProverConfig(max_given=30, use_preflight_refute=False))
+    var r5 = pr5.prove(a5, g5, use_auto_axioms=False)
+    assert_true(r5.is_proved())
+    assert_true(reconstruct_recipe(a5, g5, r5.proof, r5.proof_root).verified)
+
+    print("  [PASS] Round-10 #1-#6: RCF Z3 provenance, CAD NaN/inf guards, waiting DAG memo, orphan split pop, eager factor verified")
 
 
 def main() raises:

@@ -1156,7 +1156,10 @@ struct RCFEngine(Movable):
 
     var model_history: List[Dict[SymId, Rational]]
     var cache: Dict[String, UInt8]
+    var cache_used_smt: Dict[String, Bool]
     var unsat_cores: List[List[String]]
+    var unsat_core_used_smt: List[Bool]
+    var last_unsat_used_smt: Bool
     var max_models: Int
     var max_cache: Int
     var max_unsat_cores: Int
@@ -1178,7 +1181,10 @@ struct RCFEngine(Movable):
     ):
         self.model_history = List[Dict[SymId, Rational]]()
         self.cache = Dict[String, UInt8]()
+        self.cache_used_smt = Dict[String, Bool]()
         self.unsat_cores = List[List[String]]()
+        self.unsat_core_used_smt = List[Bool]()
+        self.last_unsat_used_smt = False
         self.max_models = max_models
         self.max_cache = max_cache
         self.max_unsat_cores = 512
@@ -1240,6 +1246,7 @@ struct RCFEngine(Movable):
     def _record_cache(mut self, key: String, verdict: UInt8):
         if len(self.cache) >= self.max_cache:
             self.cache.clear()
+            self.cache_used_smt.clear()
         self.cache[key] = verdict
 
     def clear_unknown_cache(mut self):
@@ -1250,8 +1257,9 @@ struct RCFEngine(Movable):
                 to_drop.append(entry.key)
         for i in range(len(to_drop)):
             _ = self.cache.pop(to_drop[i], RCF_UNKNOWN)
+            _ = self.cache_used_smt.pop(to_drop[i], False)
 
-    def _record_unsat_core(mut self, clauses: List[List[Literal]]):
+    def _record_unsat_core(mut self, clauses: List[List[Literal]], used_smt: Bool = False):
         if len(clauses) == 0 or len(clauses) > 12:
             return
         var keys = List[String](capacity=len(clauses))
@@ -1263,14 +1271,17 @@ struct RCFEngine(Movable):
                 keys.append(k^)
         if len(self.unsat_cores) >= self.max_unsat_cores:
             _ = self.unsat_cores.pop(0)
+            _ = self.unsat_core_used_smt.pop(0)
         self.unsat_cores.append(keys^)
+        self.unsat_core_used_smt.append(used_smt)
 
-    def _has_subset_unsat(self, clauses: List[List[Literal]]) -> Bool:
+    def _has_subset_unsat(self, clauses: List[List[Literal]]) -> Tuple[Bool, Bool]:
         if len(self.unsat_cores) == 0:
-            return False
+            return (False, False)
         var q_set = Dict[String, Bool]()
         for i in range(len(clauses)):
             q_set[_clause_key(clauses[i])] = True
+        var matched_smt = False
         for ci in range(len(self.unsat_cores) - 1, -1, -1):
             ref core = self.unsat_cores[ci]
             if len(core) > len(q_set):
@@ -1281,12 +1292,18 @@ struct RCFEngine(Movable):
                     sub = False
                     break
             if sub:
-                return True
-        return False
+                if not self.unsat_core_used_smt[ci]:
+                    return (True, False)
+                matched_smt = True
+        if matched_smt:
+            return (True, True)
+        return (False, False)
 
-    def _finish_unsat(mut self, ckey: String, clauses: List[List[Literal]]) -> UInt8:
+    def _finish_unsat(mut self, ckey: String, clauses: List[List[Literal]], used_smt: Bool = False) -> UInt8:
+        self.last_unsat_used_smt = used_smt
         self._record_cache(ckey, RCF_UNSAT)
-        self._record_unsat_core(clauses)
+        self.cache_used_smt[ckey] = used_smt
+        self._record_unsat_core(clauses, used_smt=used_smt)
         return RCF_UNSAT
 
     def _mk_z3_const_map(
@@ -1587,7 +1604,7 @@ struct RCFEngine(Movable):
         self.stats.smt_ns += Int(perf_counter_ns() - t_smt0)
         if res.is_unsat():
             self.stats.smt_unsats += 1
-            return self._finish_unsat(ckey, clauses)
+            return self._finish_unsat(ckey, clauses, used_smt=True)
         if res.is_sat():
             self.stats.smt_sats += 1
             var m_opt = solver.get_model()
@@ -1630,6 +1647,7 @@ struct RCFEngine(Movable):
     ) raises -> UInt8:
         """Decide satisfiability of a conjunction of ground algebraic clauses."""
         self.stats.queries += 1
+        self.last_unsat_used_smt = False
         if len(clauses) == 0:
             return RCF_SAT
 
@@ -1638,10 +1656,15 @@ struct RCFEngine(Movable):
         var cached = self.cache.get(ckey)
         if case .Some(v) = cached:
             self.stats.cache_hits += 1
+            if v == RCF_UNSAT:
+                self.last_unsat_used_smt = self.cache_used_smt.get(ckey).or_else(False)
             return v
-        if self._has_subset_unsat(clauses):
+        var sub_hit = self._has_subset_unsat(clauses)
+        if sub_hit[0]:
             self.stats.cache_hits += 1
+            self.last_unsat_used_smt = sub_hit[1]
             self._record_cache(ckey, RCF_UNSAT)
+            self.cache_used_smt[ckey] = sub_hit[1]
             return RCF_UNSAT
 
         # Tier 0.5: Exact rational Model-History ring buffer (most recent first).
@@ -1806,7 +1829,8 @@ struct RCFEngine(Movable):
                 var ov = self.check_sat(arena, open_cls, quick=False, tlimit_override_ms=open_tlim)
                 self.stats.smt_unknowns = saved_unk
                 if ov == RCF_UNSAT:
-                    return self._finish_unsat(ckey, clauses)
+                    var sub_smt = self.last_unsat_used_smt
+                    return self._finish_unsat(ckey, clauses, used_smt=sub_smt)
 
         # Tier 2/3: In-process `z3_mojo` QF_NRA solver.
         # Do NOT permanently cache `RCF_UNKNOWN` from reduced-budget probes (`tlimit_override_ms > 0`).
@@ -1891,6 +1915,7 @@ struct RCFEngine(Movable):
 
         If all literals are ground, delegates straight to the 4-tier `check_sat` cascade.
         """
+        self.last_unsat_used_smt = False
         var has_var = False
         for i in range(len(clauses)):
             for j in range(len(clauses[i])):
@@ -1962,6 +1987,7 @@ struct RCFEngine(Movable):
         self.stats.smt_ns += Int(perf_counter_ns() - t_smt0)
         if res.is_unsat():
             self.stats.smt_unsats += 1
+            self.last_unsat_used_smt = True
             return RCF_UNSAT
         if res.is_sat():
             self.stats.smt_sats += 1
