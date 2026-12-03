@@ -24,6 +24,9 @@ from metitarski import (
     STATUS_PROVED, STATUS_EXHAUSTED,
 )
 from metitarski.clause import clause_subsumes
+from metitarski.arith import simplify_literal_arith, is_arith_tautology
+from metitarski.poly import term_compare, kbo_or_term_gt
+from metitarski.term import SYM_SINH, SYM_COSH, SYM_TANH, SYM_COS
 from metitarski.split_stack import RestoredClause, labels_contains
 from metitarski.rewrite import rewrite_neq_convs_one_step
 from metitarski.waiting import DEFAULT_MAX_WEIGHT
@@ -768,6 +771,82 @@ def test_round5_univ_poly_pow_and_split_left_phase_a_hygiene() raises:
     assert_equal(len(emp[1]), 1)
     assert_equal(Int(emp[1][0]), 3)
     print("  [PASS] Round-5 #2 & #3: Pure-poly pow check & split-left Phase-A zero-tainting verified")
+
+
+def test_round6_horner_dominance_tptp_and_pow_pos() raises:
+    """Verify Round-6 fixes #1..#5 (Horner dominance, CNF vars, TPTP parser, pow>0, tie-break)."""
+    # 1. Horner dominance: `tanh(x)` > `sinh(x)` > `cosh(x)` -> LHS must be `tanh(x) * (...)`, NOT `sinh(x) * (...)`.
+    var a1 = TermArena()
+    var sx = a1.fresh_skolem("x")
+    var th = a1.mk_unary(SYM_TANH, sx)
+    var sh = a1.mk_unary(SYM_SINH, sx)
+    var ch = a1.mk_unary(SYM_COSH, sx)
+    var one = a1.mk_int(1)
+    var two = a1.mk_int(2)
+    var lhs_expr = a1.mk_binary(
+        SYM_MUL,
+        a1.mk_binary(SYM_MUL, a1.mk_binary(SYM_SUB, one, a1.mk_binary(SYM_POW, th, two)), sh),
+        ch,
+    )
+    var lit_orig = Literal(True, a1.mk_binary(SYM_LE, lhs_expr, one))
+    var simp_res = simplify_literal_arith(a1, lit_orig, ground_only=True)
+    var simp_lhs = a1.arg(simp_res[1].atom, 0)
+    assert_true(a1.is_app(simp_lhs) and a1.nodes[Int(simp_lhs)].sym == SYM_MUL)
+    assert_equal(Int(a1.arg(simp_lhs, 0)), Int(th))
+
+    # 2. TPTP `cnf(..., negated_conjecture, X <= 0)` keeps `X` as non-ground `KIND_VAR`!
+    var a2 = TermArena()
+    var p_cnf = parse_tptp_conjecture(a2, "cnf(g_cnf, negated_conjecture, ( X <= 0 )).")
+    assert_equal(p_cnf[0], "g_cnf")
+    assert_equal(len(p_cnf[1]), 1)
+    assert_false(a2.is_ground(p_cnf[1][0][0].atom))
+
+    # 3a & 3b. General predicates (`p(X)`), 0-ary propositions, unparenthesized `! [X] : A => B`,
+    #          and single-quoted escapes `'a\'b\\c'`!
+    var a3 = TermArena()
+    var p_pred = parse_tptp_conjecture(
+        a3,
+        "fof('p\\'taut\\\\1', conjecture, ! [X] : p(X) => p(X)).",
+    )
+    assert_equal(p_pred[0], "p'taut\\1")
+    var pr3 = Prover(ProverConfig(max_given=30, use_preflight_refute=False))
+    var r3 = pr3.prove(a3, p_pred[1], use_auto_axioms=False)
+    assert_true(r3.is_proved())
+
+    var a3b = TermArena()
+    var p_int = parse_tptp_conjecture(a3b, "fof(int_ok, conjecture, $int(2)).")
+    var pr3b = Prover(ProverConfig(max_given=20, use_preflight_refute=False))
+    assert_true(pr3b.prove(a3b, p_int[1], use_auto_axioms=False).is_proved())
+
+    var a3c = TermArena()
+    var p_unparen = parse_tptp_conjecture(
+        a3c,
+        "fof(unparen_q, conjecture, ! [X] : 0 < X => 0 <= X).",
+    )
+    var pr3c = Prover(ProverConfig(max_given=20, use_preflight_refute=False))
+    assert_true(pr3c.prove(a3c, p_unparen[1], use_auto_axioms=False).is_proved())
+
+    # 4. `Thm.isOrderTaut` (`Thm.sml:149`): `pow(x, y) > 0`!
+    var a4 = TermArena()
+    var sx4 = a4.fresh_skolem("x")
+    var sy4 = a4.fresh_skolem("y")
+    var pow_sym = a4.intern_sym("pow")
+    var pow_xy = a4.mk_binary(pow_sym, sx4, sy4)
+    var z4 = a4.mk_int(0)
+    assert_true(is_arith_tautology(a4, [Literal(False, a4.mk_binary(SYM_LE, z4, pow_xy))]))
+    assert_true(is_arith_tautology(a4, [Literal(True, a4.mk_binary(SYM_LE, pow_xy, z4))]))
+
+    # 5. Deterministic `Term.compare` tie-breaking on KBO-incomparable `sin(X)` vs `cos(Y)`:
+    #    alphabetically `"sin" > "cos"`, so `kbo_or_term_gt(sin(X), cos(Y))` is True regardless of TermId order!
+    var a5 = TermArena()
+    var vX5 = a5.mk_var_named("X")
+    var vY5 = a5.mk_var_named("Y")
+    var sin_x = a5.mk_unary(SYM_SIN, vX5)  # allocated FIRST (smaller TermId)
+    var cos_y = a5.mk_unary(SYM_COS, vY5)  # allocated SECOND (larger TermId)
+    assert_equal(term_compare(a5, sin_x, cos_y), 1)
+    assert_true(kbo_or_term_gt(a5, sin_x, cos_y))
+    assert_false(kbo_or_term_gt(a5, cos_y, sin_x))
+    print("  [PASS] Round-6 #1-#5: Horner dominance, CNF vars, TPTP preds/quant/quotes, pow>0, Term.compare tie-break verified")
 
 
 def main() raises:

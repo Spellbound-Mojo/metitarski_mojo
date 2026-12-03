@@ -187,6 +187,11 @@ struct SPoly(Copyable, Movable):
         return True
 
 
+def _is_pow_fn(arena: TermArena, sym: SymId, ar: Int) -> Bool:
+    """True iff `sym/ar` is MetiTarski's 2-ary `pow(X, Y) = exp(Y * ln(X))` (`Thm.sml:149`)."""
+    return ar == 2 and arena.sym_names[Int(sym)] == "pow"
+
+
 def _is_atom_strictly_pos(arena: TermArena, tid: TermId) raises -> Bool:
     """True iff atom `tid` is provably `> 0` for all real assignments."""
     if not arena.is_app(tid):
@@ -196,7 +201,7 @@ def _is_atom_strictly_pos(arena: TermArena, tid: TermId) raises -> Bool:
     var ar = Int(nd.arity)
     if ar == 0:
         return s == SYM_PI
-    if s == SYM_EXP or s == SYM_COSH:
+    if s == SYM_EXP or s == SYM_COSH or _is_pow_fn(arena, s, ar):
         return True
     if ar == 1:
         var arg = arena.arg(tid, 0)
@@ -605,9 +610,67 @@ def spoly_pow(base: SPoly, exp: Int, max_terms: Int = 1024) raises -> Optional[S
     return result^
 
 
+def term_compare(arena: TermArena, a: TermId, b: TermId) -> Int:
+    """Iterative total structural term comparison (`Term.sml:196-210`):
+    `Var < Rat < Fn`, comparing var id / rational value / `(sym_name, arity, args lex)`.
+    Returns `-1` (`a < b`), `0` (`a == b`), or `1` (`a > b`).
+    """
+    var stack: List[Tuple[TermId, TermId]] = [(a, b)]
+    while len(stack) > 0:
+        var pair = stack.pop()
+        var x = pair[0]
+        var y = pair[1]
+        if x == y:
+            continue
+        ref nx = arena.nodes[Int(x)]
+        ref ny = arena.nodes[Int(y)]
+        if nx.kind != ny.kind:
+            # KIND_VAR (0) < KIND_RAT (1) < KIND_APP (2)
+            return -1 if nx.kind < ny.kind else 1
+        if nx.kind == KIND_VAR:
+            if nx.data != ny.data:
+                return -1 if nx.data < ny.data else 1
+            continue
+        if nx.kind == KIND_RAT:
+            var rx = arena.rat_value(x)
+            var ry = arena.rat_value(y)
+            if rx != ry:
+                try:
+                    return -1 if rx < ry else 1
+                except:
+                    return -1 if x < y else 1
+            continue
+        var ax = Int(nx.arity)
+        var ay = Int(ny.arity)
+        if nx.sym != ny.sym:
+            var sx = arena.sym_names[Int(nx.sym)]
+            var sy = arena.sym_names[Int(ny.sym)]
+            if sx != sy:
+                return -1 if sx < sy else 1
+        if ax != ay:
+            return -1 if ax < ay else 1
+        var stx = Int(nx.data)
+        var sty = Int(ny.data)
+        for i in range(ax - 1, -1, -1):
+            stack.append((arena.arg_pool[stx + i], arena.arg_pool[sty + i]))
+    return 0
+
+
+def kbo_or_term_gt(arena: TermArena, a: TermId, b: TermId) -> Bool:
+    """MetiTarski 2.4 `Poly.sml:55-58` `priority_aux`: KBO with `Term.compare` tie-breaker."""
+    if a == b:
+        return False
+    var cmp = kbo_compare(arena, a, b)
+    if cmp == KBO_GREATER:
+        return True
+    if cmp == KBO_LESS:
+        return False
+    return term_compare(arena, a, b) > 0
+
+
 def _horner_priority_gt(arena: TermArena, a: TermId, b: TermId) -> Bool:
     """MetiTarski 2.4 `Poly.sml:55-69` `priority`:
-    quotients (`SYM_DIV`) strictly outweigh unary functions; otherwise KBO with `TermId` tie-break.
+    quotients (`SYM_DIV`) strictly outweigh unary functions; otherwise KBO with `Term.compare` tie-break.
     """
     if a == b:
         return False
@@ -619,12 +682,7 @@ def _horner_priority_gt(arena: TermArena, a: TermId, b: TermId) -> Bool:
         return True
     if a_unary and b_div:
         return False
-    var cmp = kbo_compare(arena, a, b)
-    if cmp == KBO_GREATER:
-        return True
-    if cmp == KBO_LESS:
-        return False
-    return a > b
+    return kbo_or_term_gt(arena, a, b)
 
 
 def _spoly_split_by_atom(p: SPoly, atom: TermId) -> Tuple[SPoly, SPoly]:
@@ -936,7 +994,8 @@ def _is_provably_nonzero_atom(arena: TermArena, tid: TermId) -> Bool:
         return arena.rat_value(tid).sign() != 0
     if arena.is_app(tid):
         var s = arena.nodes[Int(tid)].sym
-        if s == SYM_EXP or s == SYM_COSH or s == SYM_PI:
+        var ar = Int(arena.nodes[Int(tid)].arity)
+        if s == SYM_EXP or s == SYM_COSH or s == SYM_PI or _is_pow_fn(arena, s, ar):
             return True
     return False
 

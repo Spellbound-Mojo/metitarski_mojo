@@ -25,11 +25,12 @@ from .poly import (
     spoly_to_term, lower_rfrac,
     mono_lt, spoly_is_strictly_pos, spoly_is_nonneg,
     strip_strictly_pos_factors, merge_guards, rfrac_to_term,
+    kbo_or_term_gt,
 )
 
 
 def _max_special_atom(arena: TermArena, p: SPoly) -> Optional[TermId]:
-    """Find the KBO-maximal special-function atom occurring in `p`."""
+    """Find the KBO-maximal special-function atom occurring in `p` (`Poly.sml:55-58`)."""
     var best: Optional[TermId] = None
     for i in range(len(p.terms)):
         ref factors = p.terms[i].mono.factors
@@ -40,7 +41,7 @@ def _max_special_atom(arena: TermArena, p: SPoly) -> Optional[TermId]:
             if not is_special_sym(arena.nodes[Int(atom)].sym, Int(arena.nodes[Int(atom)].arity)):
                 continue
             if case .Some(cur_best) = best:
-                if kbo_compare(arena, atom, cur_best) == KBO_GREATER:
+                if kbo_or_term_gt(arena, atom, cur_best):
                     best = atom
             else:
                 best = atom
@@ -126,7 +127,7 @@ def _max_div_atom(arena: TermArena, p: SPoly) -> Optional[TermId]:
             if arena.nodes[Int(atom)].sym != SYM_DIV or Int(arena.nodes[Int(atom)].arity) != 2:
                 continue
             if case .Some(cur_best) = best:
-                if kbo_compare(arena, atom, cur_best) == KBO_GREATER:
+                if kbo_or_term_gt(arena, atom, cur_best):
                     best = atom
             else:
                 best = atom
@@ -202,11 +203,11 @@ def _collect_special_atoms_sorted(arena: TermArena, a: SPoly, b: SPoly, c: SPoly
                 if arena.is_app(atom) and is_special_sym(arena.nodes[Int(atom)].sym, Int(arena.nodes[Int(atom)].arity)):
                     seen[atom] = True
                     out.append(atom)
-    # Insertion sort KBO-descending.
+    # Insertion sort descending by `Poly.sml:55-58` `priority_aux` (KBO with `Term.compare` tie-break).
     for i in range(1, len(out)):
         var key = out[i]
         var j = i - 1
-        while j >= 0 and kbo_compare(arena, key, out[j]) == KBO_GREATER:
+        while j >= 0 and kbo_or_term_gt(arena, key, out[j]):
             out[j + 1] = out[j]
             j -= 1
         out[j + 1] = key
@@ -220,6 +221,7 @@ def _try_isolate_one_special(
     rf_l: RFrac,
     rf_r: RFrac,
     sf: TermId,
+    allow_indet_product: Bool = True,
     max_terms: Int = 512,
 ) raises -> Optional[Literal]:
     # Allow `sf <= A / (... * sf)` and `A / (... * sf) <= sf` (created by `product_split` on `sf^2`!):
@@ -318,8 +320,9 @@ def _try_isolate_one_special(
                 return Literal(negated, arena.mk_binary(SYM_EQ, sf, bound_t))
             return Literal(negated, arena.mk_binary(SYM_LE, bound_t, sf))
 
-    # Indeterminate-sign factor `c`: emit `sf * c <= rhs` for product_split when `rest_den` is constant.
-    if sym == SYM_LE and rest_den.is_const():
+    # Indeterminate-sign factor `c`: emit `sf * c <= rhs` for product_split ONLY for the
+    # Horner-dominant special function (`allow_indet_product=True`) when `rest_den` is constant.
+    if allow_indet_product and sym == SYM_LE and rest_den.is_const():
         var fac_t = spoly_to_term(arena, c)
         var rhs_t = rfrac_to_term(arena, rest_num, rest_den)
         var prod_t = arena.mk_binary(SYM_MUL, sf, fac_t)
@@ -337,13 +340,24 @@ def _try_isolate_special(
     max_terms: Int = 512,
 ) raises -> Optional[Literal]:
     """Isolate the KBO-largest linearly-isolatable special function `sf` as `sf <= R` or `R <= sf`
-    without destroying an existing rational-function RHS/LHS denominator!
+    without destroying an existing rational-function RHS/LHS denominator (`Poly.sml:441`).
+
+    When both denominators are constant, only the Horner-dominant special function `cands[0]`
+    may be isolated here; if `deg(cands[0]) >= 2`, we return `None` so `_extract_horner_in_atom`
+    isolates `cands[0]` outermost rather than pre-empting it with a smaller special function.
     """
     var cands = _collect_special_atoms_sorted(arena, rf_l.num, rf_l.den, rf_r.num, rf_r.den)
+    var both_const_den = rf_l.den.is_const() and rf_r.den.is_const()
     for ci in range(len(cands)):
-        var res = _try_isolate_one_special(arena, sym, negated, rf_l, rf_r, cands[ci], max_terms)
+        var res = _try_isolate_one_special(
+            arena, sym, negated, rf_l, rf_r, cands[ci],
+            allow_indet_product=(ci == 0),
+            max_terms=max_terms,
+        )
         if res:
             return res.take()
+        if both_const_den:
+            break
     return None
 
 
@@ -956,7 +970,7 @@ def _eval_known_sign(
         ref nd = arena.nodes[Int(tid)]
         var sym = nd.sym
         var ar = Int(nd.arity)
-        if sym == SYM_EXP or sym == SYM_COSH:
+        if sym == SYM_EXP or sym == SYM_COSH or (ar == 2 and sym >= SYM_FIRST_USER and arena.sym_names[Int(sym)] == "pow"):
             memo[tid] = 1
             continue
         if sym == SYM_NEG and ar == 1:

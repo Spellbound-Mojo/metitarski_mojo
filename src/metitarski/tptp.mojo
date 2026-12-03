@@ -130,11 +130,16 @@ def _tokenize(src: String) raises -> List[_Token]:
             i += 2
             continue
         if c == UInt8(ord("'")):
-            var start = i + 1
             i += 1
+            var qs = String()
             while i < n and b[i] != UInt8(ord("'")):
-                i += 1
-            toks.append(_Token(TOK_STRING, _slice_str(b, start, i)))
+                if b[i] == UInt8(ord("\\")) and i + 1 < n and (b[i + 1] == UInt8(ord("'")) or b[i + 1] == UInt8(ord("\\"))):
+                    qs += chr(Int(b[i + 1]))
+                    i += 2
+                else:
+                    qs += chr(Int(b[i]))
+                    i += 1
+            toks.append(_Token(TOK_STRING, qs^))
             if i < n:
                 i += 1
             continue
@@ -463,6 +468,10 @@ struct _QuantFrame(Copyable, Movable):
 
 
 def _fop_prec(op: UInt8) -> Int:
+    # Matches MetiTarski `Syntax/mt.grm:31-36`: quantifiers have lowest precedence so
+    # unparenthesized `! [X] : A => B` scopes `X` over `A => B`.
+    if op == FOP_QUANT:
+        return 5
     if op == FOP_IFF or op == FOP_XOR:
         return 10
     if op == FOP_IMP or op == FOP_RIMP:
@@ -471,7 +480,7 @@ def _fop_prec(op: UInt8) -> Int:
         return 30
     if op == FOP_AND or op == FOP_NAND:
         return 40
-    if op == FOP_NOT or op == FOP_QUANT:
+    if op == FOP_NOT:
         return 50
     return 0
 
@@ -656,23 +665,27 @@ def _parse_formula(
                 pos += 1
                 expect_operand = False
                 continue
-            # Predicate calls like `lgen(R, A, B)` or `interval(...)`!
-            if k == TOK_IDENT and (toks[pos].text == "lgen" or toks[pos].text == "interval") and pos + 1 < len(toks) and toks[pos + 1].kind == TOK_LPAREN:
-                var pred_term = _parse_term(arena, toks, pos, bindings, free_upper_as_var, reject_free_upper)
-                nodes.append(FNode(FM_LIT, -1, -1, Literal(False, pred_term)))
-                vals.append(len(nodes) - 1)
-                expect_operand = False
-                continue
             if k == TOK_LPAREN and not _looks_like_term_start(toks, pos):
                 ops.append(FOP_LPAREN)
                 depth += 1
                 pos += 1
                 continue
 
-            # Parse an atomic comparison `lhs CMP rhs` OR MetiTarski interval `lhs : (= a, b =)`!
+            # Parse an atomic comparison `lhs CMP rhs`, MetiTarski interval `lhs : (= a, b =)`,
+            # or general predicate/proposition atom (`Syntax/mt.grm:93, 108`, e.g. `lgen(...)`,
+            # `interval(...)`, `$real(X)`, `$int(2)`, `p(X)`).
             var lhs = _parse_term(arena, toks, pos, bindings, free_upper_as_var, reject_free_upper)
             if pos >= len(toks) or not _is_cmp_tok(toks[pos].kind):
-                raise Error(String("TPTP parser: expected comparison operator, got '", toks[pos].text, "'"))
+                if arena.is_app(lhs):
+                    var lsym = arena.nodes[Int(lhs)].sym
+                    if (lsym != SYM_ADD and lsym != SYM_SUB and lsym != SYM_MUL
+                            and lsym != SYM_DIV and lsym != SYM_NEG and lsym != SYM_POW):
+                        nodes.append(FNode(FM_LIT, -1, -1, Literal(False, lhs)))
+                        vals.append(len(nodes) - 1)
+                        expect_operand = False
+                        continue
+                var got = toks[pos].text if pos < len(toks) else "<eof>"
+                raise Error(String("TPTP parser: expected comparison operator, got '", got, "'"))
             var cmp = toks[pos].kind
             pos += 1
 
@@ -1102,7 +1115,9 @@ def _parse_tptp_stream(
             var root = _parse_formula(
                 arena, toks, pos, bindings, nodes,
                 is_conjecture=is_conj,
-                free_upper_as_var=(not is_conj and not is_neg_conj and (not is_fof or is_included_file)),
+                # In TPTP CNF, uppercase words are ALWAYS universally quantified variables
+                # (`Syntax/mt.grm:151`, `Tptp.sml:1543-1560`), including `negated_conjecture`.
+                free_upper_as_var=(not is_fof) or (not is_conj and is_included_file),
                 reject_free_upper=(is_fof and not is_included_file and reject_free_fof_vars),
                 expand_interval=expand_lgen,
             )
