@@ -200,9 +200,16 @@ struct SPoly(Copyable, Movable):
         return True
 
 
-def _is_pow_fn(arena: TermArena, sym: SymId, ar: Int) -> Bool:
-    """True iff `sym/ar` is MetiTarski's 2-ary `pow(X, Y) = exp(Y * ln(X))` (`Thm.sml:149`)."""
-    return ar == 2 and arena.sym_names[Int(sym)] == "pow"
+def _is_pow_fn(arena: TermArena, tid: TermId, sym: SymId, ar: Int) -> Bool:
+    """True iff `tid` is MetiTarski's 2-ary `pow(X, Y) = exp(Y * ln(X))` (`Thm.sml:149`)
+    without a constant non-positive base (`pow(0, y)` or `pow(-2, y)`).
+    """
+    if ar != 2 or arena.sym_names[Int(sym)] != "pow":
+        return False
+    var base = arena.arg(tid, 0)
+    if arena.is_rat(base) and arena.rat_value(base).sign() <= 0:
+        return False
+    return True
 
 
 def _is_atom_strictly_pos(arena: TermArena, tid: TermId) raises -> Bool:
@@ -214,7 +221,7 @@ def _is_atom_strictly_pos(arena: TermArena, tid: TermId) raises -> Bool:
     var ar = Int(nd.arity)
     if ar == 0:
         return s == SYM_PI
-    if s == SYM_EXP or s == SYM_COSH or _is_pow_fn(arena, s, ar):
+    if s == SYM_EXP or s == SYM_COSH or _is_pow_fn(arena, tid, s, ar):
         return True
     if ar == 1:
         var arg = arena.arg(tid, 0)
@@ -1011,7 +1018,7 @@ def _is_provably_nonzero_atom(arena: TermArena, tid: TermId) -> Bool:
     if arena.is_app(tid):
         var s = arena.nodes[Int(tid)].sym
         var ar = Int(arena.nodes[Int(tid)].arity)
-        if s == SYM_EXP or s == SYM_COSH or s == SYM_PI or _is_pow_fn(arena, s, ar):
+        if s == SYM_EXP or s == SYM_COSH or s == SYM_PI or _is_pow_fn(arena, tid, s, ar):
             return True
     return False
 
@@ -1260,24 +1267,27 @@ def lower_rfrac(
                         if case .Some(rv) = folded:
                             memo[cur] = RFrac(SPoly.from_rat(rv), one_poly.copy(), fc0.guards.copy())
                             continue
+                        guards = merge_guards(guards, fc0.guards)
                         if len(p0.terms) <= 24:
                             var s0 = spoly_to_term(arena, p0)
                             if s0 != c0:
                                 changed = True
                             new_args.append(s0)
-                            guards = merge_guards(guards, fc0.guards)
                         else:
                             new_args.append(c0)
                     else:
+                        guards = merge_guards(guards, fc0.guards)
                         if len(fc0.num.terms) <= 24 and len(fc0.den.terms) <= 12:
                             var s0 = rfrac_to_term(arena, fc0.num, fc0.den)
                             if s0 != c0:
                                 changed = True
                             new_args.append(s0)
-                            guards = merge_guards(guards, fc0.guards)
                         else:
                             new_args.append(c0)
                 else:
+                    if arena.has_div(c0):
+                        memo[cur] = None
+                        continue
                     new_args.append(c0)
             else:
                 # Arity >= 2 (e.g. `min`, `max`, `pow`, `nthrt`, user fns).
@@ -1295,20 +1305,27 @@ def lower_rfrac(
                             var mg = merge_guards(fc0.guards, fc1.guards)
                             memo[cur] = RFrac(SPoly.from_rat(rv), one_poly.copy(), mg^)
                             continue
+                var child_failed_div = False
                 for ai in range(arity):
                     var ca = arena.arg(cur, ai)
                     if ca in memo and Bool(memo[ca]):
                         ref fca = memo[ca].value()
+                        guards = merge_guards(guards, fca.guards)
                         if len(fca.num.terms) <= 24 and len(fca.den.terms) <= 12:
                             var sa = rfrac_to_term(arena, fca.num, fca.den)
                             if sa != ca:
                                 changed = True
                             new_args.append(sa)
-                            guards = merge_guards(guards, fca.guards)
                         else:
                             new_args.append(ca)
                     else:
+                        if arena.has_div(ca):
+                            child_failed_div = True
+                            break
                         new_args.append(ca)
+                if child_failed_div:
+                    memo[cur] = None
+                    continue
             var out_atom = arena.mk_app(sym, new_args) if changed else cur
             memo[cur] = RFrac(SPoly.from_atom(out_atom), one_poly.copy(), guards^)
             continue
@@ -1471,24 +1488,24 @@ def lower_rfrac(
                 continue
             ref f0 = memo[c0].value()
             ref f1 = memo[c1].value()
-            # Evaluate exponent `f1` if constant integer in [-128, 128] (handles `exp-362-60*`, `100c`, `nthrt`!).
+            var g = merge_guards(f0.guards, f1.guards)
+            # Evaluate exponent `f1` if constant integer in [-4096, 4096] (handles `exp-362-60*`, `100c`, `nthrt`!).
             if not (f1.num.is_const() and f1.den.is_const()) or f1.den.const_val().sign() == 0:
-                memo[cur] = RFrac(SPoly.from_atom(cur), one_poly.copy(), List[TermId]())
+                memo[cur] = RFrac(SPoly.from_atom(cur), one_poly.copy(), g^)
                 continue
             var er = f1.num.const_val() / f1.den.const_val()
             if er.denominator() != Integer(1):
-                memo[cur] = RFrac(SPoly.from_atom(cur), one_poly.copy(), List[TermId]())
+                memo[cur] = RFrac(SPoly.from_atom(cur), one_poly.copy(), g^)
                 continue
             var ei: Int
             try:
                 ei = Int(er.numerator())
             except:
-                memo[cur] = RFrac(SPoly.from_atom(cur), one_poly.copy(), List[TermId]())
+                memo[cur] = RFrac(SPoly.from_atom(cur), one_poly.copy(), g^)
                 continue
             if ei < -4096 or ei > 4096:
-                memo[cur] = RFrac(SPoly.from_atom(cur), one_poly.copy(), List[TermId]())
+                memo[cur] = RFrac(SPoly.from_atom(cur), one_poly.copy(), g^)
                 continue
-            var g = merge_guards(f0.guards, f1.guards)
             if ei == 0:
                 if f0.num.is_zero():
                     memo[cur] = None

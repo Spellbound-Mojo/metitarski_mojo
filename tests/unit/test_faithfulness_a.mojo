@@ -1274,6 +1274,102 @@ def test_round10_track_local_soundness() raises:
     print("  [PASS] Round-10 Track Local: arith Scalar/DAG, smt2 quotes/let/eof, tptp EOF, domain_check pi/empty, alpha SYM_EQ, open-subquery ext provenance")
 
 
+def test_round11_track_local_soundness() raises:
+    # 1. `poly.mojo`: `lower_rfrac` propagates failure on `1/0` child & preserves `SYM_POW` fallback guards,
+    #    and guards constant non-positive base on 2-ary `pow(0, 2)` / `pow(-2, 3)`.
+    var a1 = TermArena()
+    var sk_a = a1.fresh_skolem("a")
+    var sk_x = a1.fresh_skolem("x")
+    var sk_y = a1.fresh_skolem("y")
+    var z0 = a1.mk_int(0)
+    var o1 = a1.mk_int(1)
+    var inv0 = a1.mk_binary(SYM_DIV, o1, z0)
+    var inva = a1.mk_binary(SYM_DIV, o1, sk_a)
+    var exp_inv0 = a1.mk_unary(SYM_EXP, inv0)
+    var sin_inv0 = a1.mk_unary(SYM_SIN, inv0)
+
+    # `~(0 * exp(1/0) = 0)` and `sin(1/0) + 1 <= sin(1/0)` MUST NOT simplify to `[]`!
+    var c_exp0 = simplify_clause_arith(a1, [Literal(True, a1.mk_binary(SYM_EQ, a1.mk_binary(SYM_MUL, z0, exp_inv0), z0))])
+    if case .Some(sl) = c_exp0:
+        assert_true(len(sl) > 0)
+    var c_sin0 = simplify_clause_arith(a1, [Literal(False, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_ADD, sin_inv0, o1), sin_inv0))])
+    if case .Some(sl) = c_sin0:
+        assert_true(len(sl) > 0)
+
+    # `((1/a)^x) + 1 <= ((1/a)^x)` and `~(0 * (1/a)^(1/2) = 0)` MUST preserve guard `a = 0`!
+    var pow_inva_x = a1.mk_binary(SYM_POW, inva, sk_x)
+    var c_px = simplify_clause_arith(a1, [Literal(False, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_ADD, pow_inva_x, o1), pow_inva_x))])
+    assert_true(Bool(c_px))
+    assert_true(len(c_px.value()) > 0)
+    var pow_inva_half = a1.mk_binary(SYM_POW, inva, a1.mk_frac(1, 2))
+    var c_ph = simplify_clause_arith(a1, [Literal(True, a1.mk_binary(SYM_EQ, a1.mk_binary(SYM_MUL, z0, pow_inva_half), z0))])
+    assert_true(Bool(c_ph))
+    assert_true(len(c_ph.value()) > 0)
+
+    # 2-ary `pow`: reject constant `<= 0` base while preserving symbolic `pow(x, y) > 0`.
+    var pow_sym = a1.intern_sym("pow")
+    var pow_0_2 = a1.mk_binary(pow_sym, z0, a1.mk_int(2))
+    var pow_m2_3 = a1.mk_binary(pow_sym, a1.mk_int(-2), a1.mk_int(3))
+    var pow_xy = a1.mk_binary(pow_sym, sk_x, sk_y)
+    var c_p0 = simplify_clause_arith(a1, [Literal(False, a1.mk_binary(SYM_LE, pow_0_2, z0))])
+    assert_true(Bool(c_p0) and len(c_p0.value()) > 0)
+    var c_pm = simplify_clause_arith(a1, [Literal(False, a1.mk_binary(SYM_LE, pow_m2_3, z0))])
+    assert_true(Bool(c_pm) and len(c_pm.value()) > 0)
+    assert_false(is_arith_tautology(a1, [Literal(True, a1.mk_binary(SYM_LE, pow_m2_3, z0))]))
+    assert_true(is_arith_tautology(a1, [Literal(True, a1.mk_binary(SYM_LE, pow_xy, z0))]))
+
+    # 2. `arith.mojo`: negated `product_split_clause` skips `has_div(f)`, `is_arith_tautology` checks `has_div`,
+    #    and `already_single_quo` handles `sf <= NUM / DEN` without guard loop or false tautology deletion!
+    var invx = a1.mk_binary(SYM_DIV, o1, sk_x)
+    var exp_invx = a1.mk_unary(SYM_EXP, invx)
+    var ps_bad = product_split_clause(a1, [Literal(True, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_MUL, exp_invx, sk_x), z0))])
+    assert_equal(len(ps_bad), 0)
+    assert_false(is_arith_tautology(a1, [Literal(True, a1.mk_binary(SYM_LE, exp_inv0, z0))]))
+    assert_false(is_arith_tautology(a1, [Literal(False, a1.mk_binary(SYM_LE, z0, a1.mk_unary(SYM_ABS, inv0)))]))
+
+    var lit_sf_quo = Literal(False, a1.mk_binary(SYM_LE, a1.mk_unary(SYM_EXP, sk_x), invx))
+    var lit_x_neq0 = Literal(True, a1.mk_binary(SYM_EQ, sk_x, z0))
+    var s_sq1 = simplify_clause_arith(a1, [lit_sf_quo])
+    assert_true(Bool(s_sq1))
+    assert_equal(len(s_sq1.value()), 1)
+    var s_sq2 = simplify_clause_arith(a1, [lit_sf_quo, lit_x_neq0])
+    assert_true(Bool(s_sq2))
+    assert_equal(len(s_sq2.value()), 2)
+
+    # 3. `smt2.mojo`: leading-dot Skolem `|.5|` & formula-head `|and|` round-tripping + `(declare-const |pi| Real)` scoping!
+    var a_dot = TermArena()
+    var p_dot = parse_smt2_conjecture(a_dot, "(declare-const |.5| Real) (assert (= |.5| 0))")
+    var s_dot = format_smt2_clauses(a_dot, p_dot.goal_clauses)
+    assert_true("|.5|" in s_dot)
+    var a_dot2 = TermArena()
+    var p_dot2 = parse_smt2_conjecture(a_dot2, s_dot)
+    assert_equal(len(p_dot2.goal_clauses), 1)
+    assert_false(a_dot2.is_rat(a_dot2.arg(p_dot2.goal_clauses[0][0].atom, 0)))
+
+    var a_and = TermArena()
+    var p_and = parse_smt2_conjecture(a_and, "(declare-const x Real) (declare-fun |and| (Real) Real) (assert (= (|and| x) 0))")
+    var s_and = format_smt2_clauses(a_and, p_and.goal_clauses)
+    assert_true("|and|" in s_and)
+    var a_and2 = TermArena()
+    var p_and2 = parse_smt2_conjecture(a_and2, s_and)
+    assert_equal(len(p_and2.goal_clauses), 1)
+
+    # `(declare-const |pi| Real)` MUST NOT hijack subsequent unquoted built-in `pi` (`SYM_PI`)!
+    var a_qpi = TermArena()
+    var p_qpi = parse_smt2_conjecture(a_qpi, "(declare-const |pi| Real) (assert (= |pi| 0)) (assert (< 3 pi))")
+    assert_equal(len(p_qpi.goal_clauses), 2)
+    var t_qpi = a_qpi.arg(p_qpi.goal_clauses[0][0].atom, 0)
+    assert_true(a_qpi.nodes[Int(t_qpi)].sym != SYM_PI)
+    # `(< 3 pi)` becomes `~(pi <= 3)`, so arg 0 of atom is `SYM_PI`!
+    var a_lt = p_qpi.goal_clauses[1][0].atom
+    assert_true(
+        a_qpi.nodes[Int(a_qpi.arg(a_lt, 0))].sym == SYM_PI
+        or a_qpi.nodes[Int(a_qpi.arg(a_lt, 1))].sym == SYM_PI
+    )
+
+    print("  [PASS] Round-11 Track Local: poly lower_rfrac/pow guards, arith product_split/single_quo/taut, smt2 |.5|/|and|/|pi|")
+
+
 def main() raises:
     print("=== MetiTarski Track A Faithfulness Tests ===")
     test_item2_kbo_and_atom_to_terms()
@@ -1288,4 +1384,5 @@ def main() raises:
     test_round8_track_local_soundness()
     test_round9_track_local_soundness()
     test_round10_track_local_soundness()
+    test_round11_track_local_soundness()
     print("=== ALL TRACK A FAITHFULNESS TESTS PASSED ===")

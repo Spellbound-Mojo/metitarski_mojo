@@ -548,6 +548,16 @@ def _emit_guards_excluding_den(
         extra.append(Literal(False, arena.mk_binary(SYM_EQ, guards[i], zero)))
 
 
+def _is_flat_div(arena: TermArena, t: TermId) -> Bool:
+    return (
+        arena.is_app(t)
+        and arena.nodes[Int(t)].sym == SYM_DIV
+        and Int(arena.nodes[Int(t)].arity) == 2
+        and not arena.has_div(arena.arg(t, 0))
+        and not arena.has_div(arena.arg(t, 1))
+    )
+
+
 def _surviving_lit_den(arena: TermArena, lit: Literal) -> Optional[TermId]:
     """If `lit` is a comparison whose LHS or RHS is a single `SYM_DIV`, return its denominator."""
     if not arena.is_app(lit.atom) or Int(arena.nodes[Int(lit.atom)].arity) != 2:
@@ -694,14 +704,12 @@ def _simplify_literal_arith_once(
 
     var zero = arena.mk_int(0)
 
-    # If the literal is ALREADY in canonical single-quotient form `NUM / DEN <= 0` (no nested divisions),
-    # do NOT re-emit `DEN = 0` as a guard (prevents SplitStack right-branch re-emission loops!).
+    # If the literal ALREADY contains a single flat quotient (`NUM / DEN <= rhs` or `lhs <= NUM / DEN`,
+    # with no nested divisions), do NOT re-emit `DEN = 0` when `DEN` survives verbatim in the output literal
+    # (prevents guard re-emission loops and false tautology deletion on `[exp(x) <= 1 / x, ~(x = 0)]`).
     var already_single_quo = (
-        arena.is_rat(rhs) and arena.rat_value(rhs).sign() == 0
-        and arena.is_app(lhs) and arena.nodes[Int(lhs)].sym == SYM_DIV
-        and Int(arena.nodes[Int(lhs)].arity) == 2
-        and not arena.has_div(arena.arg(lhs, 0))
-        and not arena.has_div(arena.arg(lhs, 1))
+        (_is_flat_div(arena, lhs) and not arena.has_div(rhs))
+        or (not arena.has_div(lhs) and _is_flat_div(arena, rhs))
     )
 
     var diff_term = arena.mk_binary(SYM_SUB, lhs, rhs)
@@ -1033,8 +1041,15 @@ def _eval_known_sign(
         ref nd = arena.nodes[Int(tid)]
         var sym = nd.sym
         var ar = Int(nd.arity)
-        if sym == SYM_EXP or sym == SYM_COSH or (ar == 2 and sym >= SYM_FIRST_USER and arena.sym_names[Int(sym)] == "pow"):
-            memo[tid] = 1
+        if sym == SYM_EXP or sym == SYM_COSH:
+            memo[tid] = 0 if arena.has_div(tid) else 1
+            continue
+        if ar == 2 and sym >= SYM_FIRST_USER and arena.sym_names[Int(sym)] == "pow":
+            var b0 = arena.arg(tid, 0)
+            if arena.has_div(tid) or (arena.is_rat(b0) and arena.rat_value(b0).sign() <= 0):
+                memo[tid] = 0
+            else:
+                memo[tid] = 1
             continue
         if sym == SYM_NEG and ar == 1:
             var a = arena.arg(tid, 0)
@@ -1107,7 +1122,7 @@ def _is_known_nonneg(
         return True
     if arena.is_rat(tid):
         return arena.rat_value(tid).sign() >= 0
-    if not arena.is_app(tid):
+    if not arena.is_app(tid) or arena.has_div(tid):
         return False
     var sym = arena.nodes[Int(tid)].sym
     if sym == SYM_ABS:
@@ -1298,7 +1313,18 @@ def product_split_clause(
             continue
         var lhs = arena.arg(atom, 0)
         var rhs = arena.arg(atom, 1)
-        if _is_elem_prod(arena, lhs) or _is_elem_prod(arena, rhs):
+        var has_prod = False
+        var prod_f: TermId = 0
+        if _is_elem_prod(arena, lhs):
+            has_prod = True
+            prod_f = arena.arg(lhs, 0)
+        elif _is_elem_prod(arena, rhs):
+            has_prod = True
+            prod_f = arena.arg(rhs, 0)
+        if has_prod:
+            # Scalar soundness (MT-G5): Branch 3 (`u = 0`) drops `f`; never split negated `~(f * u <= v)` if `has_div(f)`.
+            if lits[i].negated and arena.has_div(prod_f):
+                continue
             if target_idx < 0 or kbo_compare(arena, atom, best_atom) == KBO_GREATER:
                 target_idx = i
                 best_atom = atom

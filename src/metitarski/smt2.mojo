@@ -10,7 +10,7 @@ from .term import (
     TermArena, TermId, SymId, VarId,
     KIND_VAR, KIND_RAT,
     SYM_ADD, SYM_SUB, SYM_MUL, SYM_DIV, SYM_NEG, SYM_POW,
-    SYM_LE, SYM_EQ, SYM_PI,
+    SYM_LE, SYM_EQ, SYM_PI, SYM_FIRST_USER,
 )
 from .clause import Literal
 from .axioms import AxiomDef
@@ -202,15 +202,18 @@ def _smt2_intern_user_sym(mut arena: TermArena, tok: _SmtTok, is_skolem: Bool) -
 
 
 def _smt2_quote_sym(name: String) -> String:
-    """Format an identifier as a valid SMT-LIB2 simple or `|quoted|` symbol."""
+    """Format a user identifier as a valid SMT-LIB2 simple or `|quoted|` symbol."""
     var b = name.as_bytes()
     if len(b) == 0:
         return "||"
     if (name == "true" or name == "false" or name == "let" or name == "forall"
             or name == "exists" or name == "as" or name == "_" or name == "!"
-            or name == "match" or name == "par"):
+            or name == "match" or name == "par" or name == "not" or name == "and"
+            or name == "or" or name == "=>" or name == "iff" or name == "<=>"
+            or name == "xor" or name == "ite" or name == "distinct" or name == "<"
+            or name == ">" or name == ">=" or _smt2_is_builtin_name(name)):
         return String("|", name, "|")
-    if _is_digit(b[0]):
+    if _is_digit(b[0]) or b[0] == UInt8(ord(".")):
         return String("|", name, "|")
     var simple = True
     for i in range(len(b)):
@@ -396,6 +399,13 @@ def _smt2_parse_term(
             atom_tid = arena.mk_rat(parse_exact_rational(tok.text))
         elif tok.text in bindings:
             atom_tid = bindings[tok.text]
+        elif tok.kind == _STK_QUOTED and _smt2_is_builtin_name(tok.text):
+            var qk = String("__smt_q_", tok.text)
+            if qk in bindings:
+                atom_tid = bindings[qk]
+            else:
+                var s = _smt2_intern_user_sym(arena, tok, is_skolem=True)
+                atom_tid = arena.mk_const(s)
         elif tok.is_atom("pi"):
             atom_tid = arena.mk_const(SYM_PI)
         else:
@@ -1010,7 +1020,8 @@ def parse_smt2_conjecture_with_includes(
             var is_builtin = (vtok.kind == _STK_ATOM) and _smt2_is_builtin_name(vname)
             if is_nullary and not is_builtin:
                 var sk_sym = _smt2_intern_user_sym(arena, vtok, is_skolem=True)
-                bindings[vname] = arena.mk_const(sk_sym)
+                var bkey = String("__smt_q_", vname) if (vtok.kind == _STK_QUOTED and _smt2_is_builtin_name(vname)) else vname
+                bindings[bkey] = arena.mk_const(sk_sym)
             elif not is_builtin:
                 _ = _smt2_intern_user_sym(arena, vtok, is_skolem=False)
         elif cmd_tok.is_atom("set-option"):
@@ -1124,7 +1135,13 @@ def _format_smt2_term(arena: TermArena, root_tid: TermId) -> String:
         elif nd.kind == KIND_VAR:
             results.append(String("v_", Int(nd.data)))
         else:
-            var sname = "-" if (nd.sym == SYM_NEG and Int(nd.arity) == 1) else _smt2_quote_sym(arena.sym_names[Int(nd.sym)])
+            var sname: String
+            if nd.sym == SYM_NEG and Int(nd.arity) == 1:
+                sname = "-"
+            elif nd.sym < SYM_FIRST_USER:
+                sname = arena.sym_names[Int(nd.sym)]
+            else:
+                sname = _smt2_quote_sym(arena.sym_names[Int(nd.sym)])
             var ar = Int(nd.arity)
             if ar == 0:
                 results.append(sname)
