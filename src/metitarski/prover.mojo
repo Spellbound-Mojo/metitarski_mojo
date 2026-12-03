@@ -4,7 +4,8 @@ from std.collections import Dict
 from std.time import perf_counter_ns
 from .term import (
     TermArena, TermId, Subst,
-    SYM_EQ, SYM_LE,
+    KIND_APP, SYM_EQ, SYM_LE, SYM_ABS,
+    is_special_sym,
 )
 from .clause import (
     Literal, Clause, ClauseId, ProofId, NO_PROOF, MTProof,
@@ -426,21 +427,46 @@ struct Prover(Movable):
         """Eager ordered/unordered unit rewriting (`Rewrite.sml`): returns `False` if simplified to tautology."""
         if len(self.rewrites.rules) == 0 or len(lits) == 0:
             return True
+        var seen_keys = Dict[String, Bool]()
+        var init_k = String()
+        for i in range(len(lits)):
+            if i > 0:
+                init_k += ","
+            init_k += String("-" if lits[i].negated else "+", Int(lits[i].atom))
+        seen_keys[init_k] = True
+        var min_li = 0
         for _ in range(64):
-            var step = self.rewrites.rewrite_one_step(arena, lits, labels, skip_pid, poly_def_only=poly_def_only)
+            var step = self.rewrites.rewrite_one_step_from(
+                arena, lits, labels, skip_pid, start_li=min_li, poly_def_only=poly_def_only
+            )
             if not step:
                 break
             var st = step.take()
+            var next_lits: List[Literal]
             if poly_def_only:
                 var cleaned = sort_and_dedup_lits(st[0].copy())
                 if cleaned[1]:
                     return False
-                lits = cleaned[0].copy()
+                next_lits = cleaned[0].copy()
             else:
                 var simp = simplify_clause_arith(arena, st[0], ground_only=self._arith_ground_only())
                 if not simp:
                     return False
-                lits = simp.take()
+                next_lits = simp.take()
+            var nk = String()
+            for i in range(len(next_lits)):
+                if i > 0:
+                    nk += ","
+                nk += String("-" if next_lits[i].negated else "+", Int(next_lits[i].atom))
+            if nk in seen_keys:
+                # Guard-reemission cycle on literal `st[2]` (e.g. rewriting scalar guard `f2(x) = 0`
+                # before rewriting `/ f2(x)` in a later literal): skip past `st[2]` so later
+                # occurrences get rewritten first!
+                min_li = st[2] + 1
+                continue
+            seen_keys[nk] = True
+            min_li = 0
+            lits = next_lits^
             var rp: List[ProofId] = [st[1], pid]
             pid = self.proof.record(INF_EQUALITY, lits, rp^, "demod")
             if len(lits) == 0:
@@ -705,7 +731,7 @@ struct Prover(Movable):
 
             if len(sub_alg) > 0:
                 var del_a = self.rcf.algebraic_literal_deletion_ex(
-                    arena, lits, sub_alg, quick=self.config.quick_alg_simp
+                    arena, lits, sub_alg, quick=self.config.quick_alg_simp, ground_only=self.ground_only
                 )
                 lits = del_a[0].copy()
                 if del_a[2]:
@@ -724,7 +750,7 @@ struct Prover(Movable):
                 var pre_lbls = labels.copy()
                 var pre_pid = pid
                 var del_b = self.rcf.algebraic_literal_deletion_ex(
-                    arena, lits, self.alg_clauses, quick=self.config.quick_alg_simp
+                    arena, lits, self.alg_clauses, quick=self.config.quick_alg_simp, ground_only=self.ground_only
                 )
                 if del_b[2] and not spec_unk_lit:
                     spec_unk_lit = del_b[2]
@@ -850,35 +876,19 @@ struct Prover(Movable):
 
         return (None, (f_lits^, f_lbls^, pid))
 
-    def _admit_clause(
+    def _eager_factor_clause(
         mut self,
         mut arena: TermArena,
-        var raw_lits: List[Literal],
-        var labels: List[Int32],
+        var init_lits: List[Literal],
+        var init_labels: List[Int32],
         is_sos: Bool,
         distance: Float64,
-        rule: UInt8,
-        var parents: List[ProofId],
-        note: String = "",
-        push_front: Bool = False,
-        skip_rewrite_pid: ProofId = NO_PROOF,
-        do_eager_factor: Bool = True,
+        init_pid: ProofId,
     ) raises -> Optional[Tuple[ProofId, List[Int32]]]:
-        """Admit a derived clause and eagerly factor it recursively on `largestLiterals`
-        (`Active.sml:1352-1399`, `Clause.sml:339-346`, strictly iterative — zero recursion).
-        """
-        var res = self._admit_single_clause(
-            arena, raw_lits^, labels^, is_sos, distance, rule, parents^, note, push_front, skip_rewrite_pid
-        )
-        if res[0]:
-            return res[0].copy()
-        if not do_eager_factor or rule == INF_AXIOM or not res[1]:
+        """Iteratively factor a clause on `largestLiterals` (`Active.sml:1352-1399`, `Clause.sml:339-346`)."""
+        if len(init_lits) < 2 or self._timed_out():
             return None
-        var base = res[1].value().copy()
-        if len(base[0]) < 2 or self._timed_out():
-            return None
-
-        var work: List[Tuple[List[Literal], List[Int32], ProofId]] = [(base[0].copy(), base[1].copy(), base[2])]
+        var work: List[Tuple[List[Literal], List[Int32], ProofId]] = [(init_lits^, init_labels^, init_pid)]
         var generated = 0
         var max_factors = 64
         var local_seen = Dict[String, Bool]()
@@ -935,6 +945,33 @@ struct Prover(Movable):
                         if len(admitted[0]) >= 2:
                             work.append((admitted[0].copy(), admitted[1].copy(), admitted[2]))
         return None
+
+    def _admit_clause(
+        mut self,
+        mut arena: TermArena,
+        var raw_lits: List[Literal],
+        var labels: List[Int32],
+        is_sos: Bool,
+        distance: Float64,
+        rule: UInt8,
+        var parents: List[ProofId],
+        note: String = "",
+        push_front: Bool = False,
+        skip_rewrite_pid: ProofId = NO_PROOF,
+        do_eager_factor: Bool = True,
+    ) raises -> Optional[Tuple[ProofId, List[Int32]]]:
+        """Admit a derived clause and eagerly factor it recursively on `largestLiterals`
+        (`Active.sml:1352-1399`, `Clause.sml:339-346`, strictly iterative — zero recursion).
+        """
+        var res = self._admit_single_clause(
+            arena, raw_lits^, labels^, is_sos, distance, rule, parents^, note, push_front, skip_rewrite_pid
+        )
+        if res[0]:
+            return res[0].copy()
+        if not do_eager_factor or rule == INF_AXIOM or not res[1]:
+            return None
+        var base = res[1].value().copy()
+        return self._eager_factor_clause(arena, base[0].copy(), base[1].copy(), is_sos, distance, base[2])
 
     def _admit_negated_left_split(
         mut self,
@@ -1102,12 +1139,14 @@ struct Prover(Movable):
         for gi in range(len(g_sel)):
             var idx_g = g_sel[gi]
             ref lg = g_lits[idx_g]
+            if not arena.is_app(lg.atom) or arena.nodes[Int(lg.atom)].sym == SYM_EQ:
+                continue
             for pi in range(len(p_sel)):
                 var idx_p = p_sel[pi]
                 ref lp = p_lits[idx_p]
                 if lg.negated == lp.negated:
                     continue
-                if arena.nodes[Int(lg.atom)].sym != arena.nodes[Int(lp.atom)].sym:
+                if not arena.is_app(lp.atom) or arena.nodes[Int(lg.atom)].sym != arena.nodes[Int(lp.atom)].sym:
                     continue
                 var subst = Subst()
                 if not arena.unify(lg.atom, lp.atom, subst):
@@ -1268,12 +1307,31 @@ struct Prover(Movable):
             var parents: List[ProofId] = [given.proof_id]
             out_derived.append(_DerivedClause(out^, given.labels.copy(), given.is_sos, INF_REFL, parents^, "refl_resolve"))
 
+    def _has_non_abs_special(self, arena: TermArena, root: TermId) -> Bool:
+        """Iterative check for MetiTarski `Active.sml:323-326` + `Poly.sml:185` `hasSpecialFunction`:
+        True iff `root` contains a special function other than `abs`.
+        """
+        if not arena.has_special(root):
+            return False
+        var stack: List[TermId] = [root]
+        while len(stack) > 0:
+            var cur = stack.pop()
+            ref nd = arena.nodes[Int(cur)]
+            if nd.kind == KIND_APP:
+                var ar = Int(nd.arity)
+                if ar > 0 and is_special_sym(nd.sym, ar) and nd.sym != SYM_ABS:
+                    return True
+                var st = Int(nd.data)
+                for i in range(ar):
+                    stack.append(arena.arg_pool[st + i])
+        return False
+
     def _is_special_split_lit(self, arena: TermArena, lit: Literal) -> Bool:
-        """MetiTarski 2.4 `Active.sml:330` `isSpecialLit`: `<=` literal containing a special function."""
+        """MetiTarski 2.4 `Active.sml:330` `isSpecialLit`: `<=` literal containing a non-`abs` special function."""
         if not arena.is_app(lit.atom):
             return False
         var sym = arena.nodes[Int(lit.atom)].sym
-        return sym == SYM_LE and arena.has_special(lit.atom)
+        return sym == SYM_LE and self._has_non_abs_special(arena, lit.atom)
 
     def _count_non_alg_lits(self, arena: TermArena, lits: List[Literal]) -> Int:
         var c = 0
@@ -1430,7 +1488,7 @@ struct Prover(Movable):
 
         if len(self.alg_clauses) > 0:
             var del_a = self.rcf.algebraic_literal_deletion(
-                arena, lits, self.alg_clauses, quick=self.config.quick_alg_simp
+                arena, lits, self.alg_clauses, quick=self.config.quick_alg_simp, ground_only=self.ground_only
             )
             lits = del_a[0].copy()
             if del_a[1]:
@@ -1517,12 +1575,18 @@ struct Prover(Movable):
                 j -= 1
             derived[j + 1] = key^
 
+        var best_empty: Optional[Tuple[ProofId, List[Int32]]] = None
         for i in range(len(derived)):
             if self.clauses_generated >= self.config.max_clauses or self._timed_out():
-                return None
+                break
             ref dc = derived[i]
             if self.splits.is_deleted(dc.labels):
                 continue
+            # Once a labelled empty clause is already found in this batch, skip non-unit
+            # clauses (`utility > 1`) while still scanning remaining 0-lit/unit candidates
+            # to find the shortest-label empty clause (`Waiting.sml:241-266`).
+            if best_empty and len(dc.lits) > 1:
+                break
             var emp = self._admit_clause(
                 arena,
                 dc.lits.copy(),
@@ -1536,11 +1600,21 @@ struct Prover(Movable):
             )
             if emp:
                 var ep = emp.take()
-                var proved = self._resolve_contradiction_loop(arena, ep[0], ep[1].copy())
-                if proved:
-                    return proved
-                if self.splits.is_deleted(given_labels):
-                    return None
+                if len(ep[1]) == 0:
+                    # Level-0 global contradiction: cannot have a shorter label!
+                    var proved = self._resolve_contradiction_loop(arena, ep[0], ep[1].copy())
+                    if proved:
+                        return proved
+                    if self.splits.is_deleted(given_labels):
+                        return None
+                else:
+                    if not best_empty or len(ep[1]) < len(best_empty.value()[1]):
+                        best_empty = (ep[0], ep[1].copy())
+        if best_empty:
+            var ep = best_empty.take()
+            var proved = self._resolve_contradiction_loop(arena, ep[0], ep[1].copy())
+            if proved:
+                return proved
         return None
 
     def _seed_initial_clauses(
@@ -1777,7 +1851,7 @@ struct Prover(Movable):
                 else:
                     has_deeper_g = True
             if len(sub_alg_g) > 0 and self.rcf.algebraic_subsumption(
-                arena, given.lits, sub_alg_g, quick=self.config.quick_alg_simp
+                arena, given.lits, sub_alg_g, quick=self.config.quick_alg_simp, ground_only=self.ground_only
             ):
                 return (False, None)
             if has_deeper_g and self.splits.depth() > 0:
@@ -1786,7 +1860,7 @@ struct Prover(Movable):
                     if self.alg_proof_ids[ak] != given.proof_id:
                         all_alg_g.append(self.alg_clauses[ak].copy())
                 if len(all_alg_g) > 0 and self.rcf.algebraic_subsumption(
-                    arena, given.lits, all_alg_g, quick=self.config.quick_alg_simp
+                    arena, given.lits, all_alg_g, quick=self.config.quick_alg_simp, ground_only=self.ground_only
                 ):
                     var alg_lbl = merge_labels(given.labels, self._union_alg_labels())
                     self.splits.save_deleted_clause(
@@ -1874,6 +1948,27 @@ struct Prover(Movable):
                     if case .Some(pid) = proved:
                         return (False, self._finish_proved(arena, pid))
                     return (False, None)
+            # MetiTarski `Resolution.sml:411-431`: when popped `given` was actually simplified,
+            # run `Active.factorOnly` (factor & re-enqueue into `waiting` with updated weight)
+            # instead of immediately activating and deducing from it in the same step!
+            var req_cid = self.next_clause_id
+            self.next_clause_id += 1
+            var req_cl = Clause(
+                req_cid, given.lits.copy(), given.labels.copy(),
+                given.is_sos, given.distance, given.proof_id, given.origin_name,
+            )
+            self.waiting.push(arena, req_cl^, bypass_max_weight=True)
+            if len(given.lits) >= 2 and not self._timed_out():
+                var f_emp = self._eager_factor_clause(
+                    arena, given.lits.copy(), given.labels.copy(),
+                    given.is_sos, given.distance, given.proof_id,
+                )
+                if f_emp:
+                    var ep = f_emp.take()
+                    var proved = self._resolve_contradiction_loop(arena, ep[0], ep[1].copy())
+                    if case .Some(pid) = proved:
+                        return (False, self._finish_proved(arena, pid))
+            return (False, None)
 
         return (True, None)
 

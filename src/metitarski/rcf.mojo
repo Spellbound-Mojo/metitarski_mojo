@@ -1835,19 +1835,109 @@ struct RCFEngine(Movable):
         self.stats.min_ns += Int(perf_counter_ns() - t_min0)
         return kept^
 
+    def check_sat_with_vars(
+        mut self,
+        mut arena: TermArena,
+        clauses: List[List[Literal]],
+        quick: Bool = False,
+    ) raises -> UInt8:
+        """Check satisfiability of polynomial `clauses` that may contain free `KIND_VAR` variables,
+        quantifying all free variables and Skolem constants existentially (`RCF.sml:542-563`).
+
+        If all literals are ground, delegates straight to the 4-tier `check_sat` cascade.
+        """
+        var has_var = False
+        for i in range(len(clauses)):
+            for j in range(len(clauses[i])):
+                if not arena.is_ground(clauses[i][j].atom):
+                    has_var = True
+                    break
+            if has_var:
+                break
+        if not has_var:
+            return self.check_sat(arena, clauses, quick=quick)
+
+        var vars = Dict[VarId, Bool]()
+        var syms = Dict[SymId, Bool]()
+        for i in range(len(clauses)):
+            ref cl = clauses[i]
+            for j in range(len(cl)):
+                ref lit = cl[j]
+                if not arena.is_app(lit.atom):
+                    return RCF_UNKNOWN
+                var psym = arena.nodes[Int(lit.atom)].sym
+                if psym != SYM_LE and psym != SYM_EQ:
+                    return RCF_UNKNOWN
+                if not arena.is_pure_poly_term(lit.atom):
+                    return RCF_UNKNOWN
+                arena.collect_vars(lit.atom, vars)
+                arena.collect_ground_syms(lit.atom, syms)
+
+        self.stats.queries += 1
+        self.stats.smt_calls += 1
+        var ctx = self._get_z3_ctx()
+        var n_total = len(vars) + len(syms)
+        var tac = self._get_z3_tactic(n_total <= 1, quick=quick)
+        var eff_tlim = self.tlimit_ms if self.tlimit_ms > 0 else 250
+        if quick and eff_tlim > 100:
+            eff_tlim = 100
+        var solver = tac.try_for(eff_tlim).to_solver()
+        solver.set_timeout_ms(eff_tlim)
+        if self.rlimit > 0:
+            solver.set_rlimit(self.rlimit)
+
+        var sym_list = List[SymId](capacity=len(syms))
+        for sid in syms:
+            sym_list.append(sid)
+        var inject_pi = (SYM_PI in syms) and not _has_explicit_pi_interval(arena, clauses)
+        var const_map = self._mk_z3_const_map(ctx, solver, sym_list, inject_pi, tight_pi=False)
+        var var_map = Dict[VarId, Z3Ast]()
+        for vid in vars:
+            var_map[vid] = ctx.mk_real_const(String("v_", Int(vid)))
+
+        for i in range(len(clauses)):
+            ref cl = clauses[i]
+            if len(cl) == 0:
+                return RCF_UNSAT
+            var z3_lits = List[Z3Ast](capacity=len(cl))
+            for j in range(len(cl)):
+                ref lit = cl[j]
+                var psym = arena.nodes[Int(lit.atom)].sym
+                var lt_opt = self._translate_term_with_vars(arena, arena.arg(lit.atom, 0), ctx, const_map, var_map)
+                var rt_opt = self._translate_term_with_vars(arena, arena.arg(lit.atom, 1), ctx, const_map, var_map)
+                if not lt_opt or not rt_opt:
+                    self.stats.smt_unknowns += 1
+                    return RCF_UNKNOWN
+                var atom_t = ctx.mk_le(lt_opt.value(), rt_opt.value()) if psym == SYM_LE else ctx.mk_eq(lt_opt.value(), rt_opt.value())
+                z3_lits.append(ctx.mk_not(atom_t) if lit.negated else atom_t)
+            solver.assert_formula(z3_lits[0] if len(z3_lits) == 1 else ctx.mk_or(z3_lits))
+
+        var t_smt0 = perf_counter_ns()
+        var res = solver.check()
+        self.stats.smt_ns += Int(perf_counter_ns() - t_smt0)
+        if res.is_unsat():
+            self.stats.smt_unsats += 1
+            return RCF_UNSAT
+        if res.is_sat():
+            self.stats.smt_sats += 1
+            return RCF_SAT
+        self.stats.smt_unknowns += 1
+        return RCF_UNKNOWN
+
     def algebraic_literal_deletion_ex(
         mut self,
         mut arena: TermArena,
         lits: List[Literal],
         alg_clauses: List[List[Literal]],
         quick: Bool = True,
+        ground_only: Bool = True,
     ) raises -> Tuple[List[Literal], Bool, Optional[Literal]]:
         """MetiTarski Algebraic Literal Deletion (`Resolution.sml:169`, `MetiTarski-jar.pdf` §4.2,
         `SplitStack.sml:999-1001`).
 
-        Deletes the LARGEST ground algebraic literals first (`decreasingLitSize`):
-        for each ground algebraic literal `L` in `lits`, if `L & ~(other alg lits) & alg_clauses`
-        is UNSAT in RCF, delete `L`.
+        Deletes the LARGEST algebraic literals first (`decreasingLitSize`):
+        for each algebraic literal `L` in `lits` (ground when `ground_only=True`, or pure-poly
+        when `ground_only=False`), if `L & ~(other alg lits) & alg_clauses` is UNSAT in RCF, delete `L`.
         Returns `(reduced_lits, any_deleted, first_unknown_lit)` where `first_unknown_lit` records
         the first algebraic literal whose quick RCF test returned `RCF_UNKNOWN` (speculative split candidate).
         """
@@ -1866,7 +1956,7 @@ struct RCFEngine(Movable):
         var first_unknown: Optional[Literal] = None
         var idx = 0
         while idx < len(cur):
-            if not cur[idx].is_algebraic(arena):
+            if not cur[idx].is_algebraic(arena, ground_only):
                 idx += 1
                 continue
             var query = List[List[Literal]](capacity=len(alg_clauses) + len(cur))
@@ -1875,10 +1965,14 @@ struct RCFEngine(Movable):
             var target_unit: List[Literal] = [cur[idx]]
             query.append(target_unit^)
             for j in range(len(cur)):
-                if j != idx and cur[j].is_algebraic(arena):
+                if j != idx and cur[j].is_algebraic(arena, ground_only):
                     var neg_unit: List[Literal] = [cur[j].negate()]
                     query.append(neg_unit^)
-            var verdict = self.check_sat(arena, query, quick=quick)
+            var verdict = (
+                self.check_sat(arena, query, quick=quick)
+                if ground_only
+                else self.check_sat_with_vars(arena, query, quick=quick)
+            )
             if verdict == RCF_UNSAT:
                 _ = cur.pop(idx)
                 deleted_any = True
@@ -1894,9 +1988,12 @@ struct RCFEngine(Movable):
         lits: List[Literal],
         alg_clauses: List[List[Literal]],
         quick: Bool = True,
+        ground_only: Bool = True,
     ) raises -> Tuple[List[Literal], Bool]:
         """MetiTarski Algebraic Literal Deletion (`Resolution.sml:169`). Returns `(reduced_lits, any_deleted)`."""
-        var res = self.algebraic_literal_deletion_ex(arena, lits, alg_clauses, quick=quick)
+        var res = self.algebraic_literal_deletion_ex(
+            arena, lits, alg_clauses, quick=quick, ground_only=ground_only
+        )
         return (res[0].copy(), res[1])
 
     def algebraic_subsumption(
@@ -1905,16 +2002,18 @@ struct RCFEngine(Movable):
         lits: List[Literal],
         alg_clauses: List[List[Literal]],
         quick: Bool = True,
+        ground_only: Bool = True,
     ) raises -> Bool:
-        """MetiTarski Algebraic Subsumption (`MetiTarski-jar.pdf` §4.3).
+        """MetiTarski Algebraic Subsumption (`MetiTarski-jar.pdf` §4.3, `Resolution.sml:206`).
 
-        Returns True iff the disjunction of ground algebraic literals in `lits` already follows
-        from `alg_clauses` (making the clause redundant).
+        Returns True iff the disjunction of algebraic literals in `lits` (ground when
+        `ground_only=True`, or pure-poly when `ground_only=False`) already follows from
+        `alg_clauses` (making the clause redundant).
         """
         var query = List[List[Literal]](capacity=len(alg_clauses) + len(lits))
         var alg_count = 0
         for i in range(len(lits)):
-            if lits[i].is_algebraic(arena):
+            if lits[i].is_algebraic(arena, ground_only):
                 var neg_unit: List[Literal] = [lits[i].negate()]
                 query.append(neg_unit^)
                 alg_count += 1
@@ -1922,7 +2021,12 @@ struct RCFEngine(Movable):
             return False
         for k in range(len(alg_clauses)):
             query.append(alg_clauses[k].copy())
-        return self.check_sat(arena, query, quick=quick) == RCF_UNSAT
+        var verdict = (
+            self.check_sat(arena, query, quick=quick)
+            if ground_only
+            else self.check_sat_with_vars(arena, query, quick=quick)
+        )
+        return verdict == RCF_UNSAT
 
     def _translate_term_with_vars(
         self,

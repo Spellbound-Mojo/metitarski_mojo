@@ -255,6 +255,34 @@ struct TermArena(Movable):
         var has_spec: Bool = is_special_sym(sym, len(args))
         var has_div: Bool = (sym == SYM_DIV)
         var has_abs: Bool = (sym == SYM_ABS)
+        # MetiTarski `Poly.sml:139-145, 185`: `s ^ t` is only a pure polynomial when `t`
+        # is a non-negative integer rational; negative integers introduce division (`1 / s^n`),
+        # and fractional or symbolic exponents (`x^(1/2)`, `2^x`) are non-algebraic special terms!
+        if sym == SYM_POW and len(args) == 2:
+            var exp_t = args[1]
+            var pow_is_nat = False
+            var pow_is_neg_int = False
+            if self.is_rat(exp_t):
+                var er = self.rat_value(exp_t)
+                if er.denominator() == Integer(1):
+                    if er.sign() >= 0:
+                        pow_is_nat = True
+                    else:
+                        pow_is_neg_int = True
+            elif (self.is_app(exp_t) and self.nodes[Int(exp_t)].sym == SYM_NEG
+                    and Int(self.nodes[Int(exp_t)].arity) == 1):
+                var inner = self.arg(exp_t, 0)
+                if self.is_rat(inner):
+                    var er = self.rat_value(inner)
+                    if er.denominator() == Integer(1):
+                        if er.sign() > 0:
+                            pow_is_neg_int = True
+                        else:
+                            pow_is_nat = True
+            if pow_is_neg_int:
+                has_div = True
+            elif not pow_is_nat:
+                has_spec = True
         var total_size: UInt32 = 1
         for i in range(len(args)):
             var cid = args[i]

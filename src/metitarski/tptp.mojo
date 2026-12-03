@@ -33,7 +33,8 @@ from .formula import (
     FNode, ParsedProblem,
     FM_LIT, FM_NOT, FM_AND, FM_OR, FM_IMP, FM_IFF, FM_TRUE, FM_FALSE,
     FM_FORALL, FM_EXISTS,
-    parse_exact_rational, formula_to_cnf, skolemize_and_cnf, lookup_builtin_fn_sym,
+    parse_exact_rational, formula_to_cnf, skolemize_and_cnf, split_goal_formula,
+    lookup_builtin_fn_sym,
 )
 from .smt2 import parse_smt2_conjecture, parse_smt2_file, format_smt2_clauses
 
@@ -68,6 +69,9 @@ comptime TOK_MINUS: UInt8 = 25    # -
 comptime TOK_STAR: UInt8 = 26     # *
 comptime TOK_SLASH: UInt8 = 27    # /
 comptime TOK_CARET: UInt8 = 28    # ^
+comptime TOK_XOR: UInt8 = 29      # <~>
+comptime TOK_NAND: UInt8 = 30     # ~&
+comptime TOK_NOR: UInt8 = 31      # ~|
 
 
 @fieldwise_init
@@ -171,6 +175,18 @@ def _tokenize(src: String) raises -> List[_Token]:
         if c == UInt8(ord("<")) and i + 2 < n and b[i + 1] == UInt8(ord("=")) and b[i + 2] == UInt8(ord(">")):
             toks.append(_Token(TOK_IFF, "<=>"))
             i += 3
+            continue
+        if c == UInt8(ord("<")) and i + 2 < n and b[i + 1] == UInt8(ord("~")) and b[i + 2] == UInt8(ord(">")):
+            toks.append(_Token(TOK_XOR, "<~>"))
+            i += 3
+            continue
+        if c == UInt8(ord("~")) and i + 1 < n and b[i + 1] == UInt8(ord("&")):
+            toks.append(_Token(TOK_NAND, "~&"))
+            i += 2
+            continue
+        if c == UInt8(ord("~")) and i + 1 < n and b[i + 1] == UInt8(ord("|")):
+            toks.append(_Token(TOK_NOR, "~|"))
+            i += 2
             continue
         if c == UInt8(ord("=")) and i + 1 < n and b[i + 1] == UInt8(ord(">")):
             toks.append(_Token(TOK_IMPLIES, "=>"))
@@ -429,6 +445,10 @@ comptime FOP_AND: UInt8 = 4
 comptime FOP_NOT: UInt8 = 5
 comptime FOP_LPAREN: UInt8 = 6
 comptime FOP_QUANT: UInt8 = 7
+comptime FOP_XOR: UInt8 = 8
+comptime FOP_RIMP: UInt8 = 9
+comptime FOP_NOR: UInt8 = 10
+comptime FOP_NAND: UInt8 = 11
 
 
 @fieldwise_init
@@ -441,13 +461,13 @@ struct _QuantFrame(Copyable, Movable):
 
 
 def _fop_prec(op: UInt8) -> Int:
-    if op == FOP_IFF:
+    if op == FOP_IFF or op == FOP_XOR:
         return 10
-    if op == FOP_IMP:
+    if op == FOP_IMP or op == FOP_RIMP:
         return 20
-    if op == FOP_OR:
+    if op == FOP_OR or op == FOP_NOR:
         return 30
-    if op == FOP_AND:
+    if op == FOP_AND or op == FOP_NAND:
         return 40
     if op == FOP_NOT or op == FOP_QUANT:
         return 50
@@ -477,6 +497,36 @@ def _apply_fop(
             bindings[qf.vname] = qf.prev_tid
         else:
             _ = bindings.pop(qf.vname)
+    elif op == FOP_RIMP:
+        # Reverse implication `A <= B` is `B => A`.
+        var b = vals.pop()
+        var a = vals.pop()
+        nodes.append(FNode(FM_IMP, b, a, dummy))
+        vals.append(len(nodes) - 1)
+    elif op == FOP_XOR:
+        # Non-equivalence `A <~> B` is `~(A <=> B)`.
+        var b = vals.pop()
+        var a = vals.pop()
+        nodes.append(FNode(FM_IFF, a, b, dummy))
+        var iff_id = len(nodes) - 1
+        nodes.append(FNode(FM_NOT, iff_id, -1, dummy))
+        vals.append(len(nodes) - 1)
+    elif op == FOP_NAND:
+        # NAND `A ~& B` is `~(A & B)`.
+        var b = vals.pop()
+        var a = vals.pop()
+        nodes.append(FNode(FM_AND, a, b, dummy))
+        var and_id = len(nodes) - 1
+        nodes.append(FNode(FM_NOT, and_id, -1, dummy))
+        vals.append(len(nodes) - 1)
+    elif op == FOP_NOR:
+        # NOR `A ~| B` is `~(A | B)`.
+        var b = vals.pop()
+        var a = vals.pop()
+        nodes.append(FNode(FM_OR, a, b, dummy))
+        var or_id = len(nodes) - 1
+        nodes.append(FNode(FM_NOT, or_id, -1, dummy))
+        vals.append(len(nodes) - 1)
     else:
         var b = vals.pop()
         var a = vals.pop()
@@ -498,7 +548,12 @@ def _is_cmp_tok(k: UInt8) -> Bool:
 
 
 def _looks_like_term_start(toks: List[_Token], pos: Int) -> Bool:
-    """Look ahead past leading `(` to see if a comparison or `:` interval operator follows."""
+    """Look ahead past leading `(` to see if a comparison or `:` interval operator follows.
+
+    A parenthesized expression containing any comparison (`<=`, `=`, `:`, ...), `$true`/`$false`,
+    or formula connective inside `depth > 0` is a formula, NOT a term — so `(0 <= X) <= (1 <= X)`
+    is properly parsed as reverse implication `FOP_RIMP` between two formulas.
+    """
     var i = pos
     var depth = 0
     while i < len(toks):
@@ -512,10 +567,21 @@ def _looks_like_term_start(toks: List[_Token], pos: Int) -> Bool:
         elif depth == 0:
             if _is_cmp_tok(k):
                 return True
-            if k == TOK_AMP or k == TOK_PIPE or k == TOK_IMPLIES or k == TOK_IFF or k == TOK_DOT or k == TOK_EOF:
+            if (
+                k == TOK_AMP or k == TOK_PIPE or k == TOK_IMPLIES or k == TOK_IFF
+                or k == TOK_XOR or k == TOK_NAND or k == TOK_NOR
+                or k == TOK_DOT or k == TOK_EOF
+            ):
                 return False
-        elif k == TOK_AMP or k == TOK_PIPE or k == TOK_IMPLIES or k == TOK_IFF or k == TOK_TILDE or k == TOK_BANG or k == TOK_QUEST:
-            return False
+        else:
+            if (
+                _is_cmp_tok(k)
+                or k == TOK_AMP or k == TOK_PIPE or k == TOK_IMPLIES or k == TOK_IFF
+                or k == TOK_XOR or k == TOK_NAND or k == TOK_NOR
+                or k == TOK_TILDE or k == TOK_BANG or k == TOK_QUEST
+                or (k == TOK_IDENT and (toks[i].text == "$true" or toks[i].text == "$false"))
+            ):
+                return False
         i += 1
     return False
 
@@ -667,7 +733,10 @@ def _parse_formula(
             vals.append(len(nodes) - 1)
             expect_operand = False
         else:
-            if k == TOK_AMP or k == TOK_PIPE or k == TOK_IMPLIES or k == TOK_IFF:
+            if (
+                k == TOK_AMP or k == TOK_PIPE or k == TOK_IMPLIES or k == TOK_IFF
+                or k == TOK_LE or k == TOK_XOR or k == TOK_NAND or k == TOK_NOR
+            ):
                 var op: UInt8
                 if k == TOK_AMP:
                     op = FOP_AND
@@ -675,6 +744,14 @@ def _parse_formula(
                     op = FOP_OR
                 elif k == TOK_IMPLIES:
                     op = FOP_IMP
+                elif k == TOK_LE:
+                    op = FOP_RIMP
+                elif k == TOK_XOR:
+                    op = FOP_XOR
+                elif k == TOK_NAND:
+                    op = FOP_NAND
+                elif k == TOK_NOR:
+                    op = FOP_NOR
                 else:
                     op = FOP_IFF
                 var prec = _fop_prec(op)
@@ -840,6 +917,8 @@ def _parse_tptp_stream(
     mut loaded_files: Dict[String, Bool],
     mut included_paths: List[String],
     mut goal_clauses: List[List[Literal]],
+    mut subgoal_clauses: List[List[List[Literal]]],
+    mut ground_hyps: List[List[Literal]],
     mut axioms: List[AxiomDef],
     mut prob_name: String,
     mut found_conj: Bool,
@@ -875,7 +954,8 @@ def _parse_tptp_stream(
                         ax_src = f.read()
                     _parse_tptp_stream(
                         arena, ax_src, tptp_root, loaded_files, included_paths,
-                        goal_clauses, axioms, prob_name, found_conj, has_explicit_axioms,
+                        goal_clauses, subgoal_clauses, ground_hyps, axioms, prob_name,
+                        found_conj, has_explicit_axioms,
                         load_includes, reject_free_fof_vars, expand_lgen, True,
                     )
             continue
@@ -918,6 +998,14 @@ def _parse_tptp_stream(
             if is_conj or is_neg_conj:
                 prob_name = name
                 found_conj = True
+                if is_conj and is_fof:
+                    # Faithful MetiTarski 2.4 `Tptp.sml:1601`: split FOF conjecture into
+                    # independent subgoals via `Formula.splitGoal`.
+                    var sg_roots = split_goal_formula(nodes, root)
+                    if len(sg_roots) > 1:
+                        for si in range(len(sg_roots)):
+                            var sg_cnf = skolemize_and_cnf(arena, nodes, sg_roots[si], True)
+                            subgoal_clauses.append(sg_cnf^)
                 var cnf = skolemize_and_cnf(arena, nodes, root, is_conj)
                 for i in range(len(cnf)):
                     goal_clauses.append(cnf[i].copy())
@@ -933,6 +1021,7 @@ def _parse_tptp_stream(
                                 break
                     if is_ground_hyp:
                         goal_clauses.append(cnf[i].copy())
+                        ground_hyps.append(cnf[i].copy())
                     elif expand_lgen:
                         _expand_lgen_clause(arena, name, cnf[i], axioms)
                     else:
@@ -952,12 +1041,14 @@ def parse_tptp_conjecture(
     var loaded = Dict[String, Bool]()
     var included_paths = List[String]()
     var goal_clauses = List[List[Literal]]()
+    var subgoal_clauses = List[List[List[Literal]]]()
+    var ground_hyps = List[List[Literal]]()
     var axioms = List[AxiomDef]()
     var prob_name = String("unnamed")
     var found_conj = False
     var has_ax = False
     _parse_tptp_stream(
-        arena, src, "", loaded, included_paths, goal_clauses, axioms,
+        arena, src, "", loaded, included_paths, goal_clauses, subgoal_clauses, ground_hyps, axioms,
         prob_name, found_conj, has_ax, False, reject_free_fof_vars, expand_lgen,
     )
     if not found_conj:
@@ -984,18 +1075,24 @@ def parse_tptp_file(
     loaded[path] = True
     var included_paths = List[String]()
     var goal_clauses = List[List[Literal]]()
+    var subgoal_clauses = List[List[List[Literal]]]()
+    var ground_hyps = List[List[Literal]]()
     var axioms = List[AxiomDef]()
     var prob_name = String("unnamed")
     var found_conj = False
     var has_ax = False
     _parse_tptp_stream(
-        arena, src, root, loaded, included_paths, goal_clauses, axioms,
+        arena, src, root, loaded, included_paths, goal_clauses, subgoal_clauses, ground_hyps, axioms,
         prob_name, found_conj, has_ax, True, reject_free_fof_vars, expand_lgen,
     )
     if not found_conj:
         raise Error("TPTP parser: no conjecture found in file")
+    if len(subgoal_clauses) > 1 and len(ground_hyps) > 0:
+        for si in range(len(subgoal_clauses)):
+            for gi in range(len(ground_hyps)):
+                subgoal_clauses[si].append(ground_hyps[gi].copy())
     var warns = _check_missing_includes(arena, goal_clauses, included_paths)
-    return ParsedProblem(prob_name, goal_clauses^, axioms^, has_ax, warns^)
+    return ParsedProblem(prob_name, goal_clauses^, axioms^, has_ax, warns^, subgoal_clauses^)
 
 
 # ---------------------------------------------------------------------------

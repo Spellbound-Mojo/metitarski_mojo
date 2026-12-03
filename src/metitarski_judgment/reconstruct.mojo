@@ -593,16 +593,16 @@ def reconstruct_recipe(
                     var bl = base_lits[li]
                     if _lit_in_list(bl, st.conclusion):
                         continue
-                    if not bl.is_algebraic(arena):
+                    if not bl.is_algebraic(arena, ground_only=False):
                         return _fail_recipe(String("Step ", Int(st.id), ": alg_lit_del deleted non-algebraic literal"))
                     var q = alg_ctx.copy()
                     var target_u: List[Literal] = [bl]
                     q.append(target_u^)
                     for si in range(len(st.conclusion)):
-                        if st.conclusion[si].is_algebraic(arena):
+                        if st.conclusion[si].is_algebraic(arena, ground_only=False):
                             var neg_u: List[Literal] = [st.conclusion[si].negate()]
                             q.append(neg_u^)
-                    if checker_rcf.check_sat(arena, q) != RCF_UNSAT:
+                    if checker_rcf.check_sat_with_vars(arena, q) != RCF_UNSAT:
                         return _fail_recipe(String("Step ", Int(st.id), ": alg_lit_del deleted literal is NOT RCF-unsat"))
                 if checker_rcf.stats.smt_calls > smt_before:
                     ops.append(RecipeOp(OP_RCF_EXTERNAL_CLAIM, st.id, st.parents.copy(), st.conclusion.copy(), DEP_EXTERNAL, st.note))

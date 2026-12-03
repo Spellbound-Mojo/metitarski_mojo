@@ -329,23 +329,21 @@ struct RewriteSet(Movable):
                     return (new_root, rule.pid)
         return None
 
-    def rewrite_one_step(
+    def rewrite_one_step_from(
         self,
         mut arena: TermArena,
         lits: List[Literal],
         cl_labels: List[Int32],
         skip_pid: ProofId,
+        start_li: Int = 0,
         poly_def_only: Bool = False,
-    ) raises -> Optional[Tuple[List[Literal], ProofId]]:
-        """Apply ONE matching rewrite rule (`rule.labels subset cl_labels`) to ONE subterm of `lits`.
-
-        When `poly_def_only=True`, only applies definitional polynomial-expansion rules
-        (`rule.is_def and not arena.has_special(rule.rhs)`, e.g. `Bessel.ax` `j_15_1(X) = poly(X)`).
-        Returns `Some((new_lits, rule_pid))` if rewritten, or `None` if irreducible.
+    ) raises -> Optional[Tuple[List[Literal], ProofId, Int]]:
+        """Apply ONE matching rewrite rule (`rule.labels subset cl_labels`) to ONE subterm of
+        `lits[start_li..]`, returning `Some((new_lits, rule_pid, matched_li))` or `None`.
         """
-        if len(self.rules) == 0:
+        if len(self.rules) == 0 or start_li >= len(lits):
             return None
-        for li in range(len(lits)):
+        for li in range(start_li, len(lits)):
             var atom = lits[li].atom
             var subs = _collect_arg_subterms_preorder(arena, atom)
             for si in range(len(subs)):
@@ -376,8 +374,30 @@ struct RewriteSet(Movable):
                         continue
                     var new_lits = lits.copy()
                     new_lits[li] = Literal(lits[li].negated, new_atom)
-                    return (new_lits^, rule.pid)
+                    return (new_lits^, rule.pid, li)
         return None
+
+    def rewrite_one_step(
+        self,
+        mut arena: TermArena,
+        lits: List[Literal],
+        cl_labels: List[Int32],
+        skip_pid: ProofId,
+        poly_def_only: Bool = False,
+    ) raises -> Optional[Tuple[List[Literal], ProofId]]:
+        """Apply ONE matching rewrite rule (`rule.labels subset cl_labels`) to ONE subterm of `lits`.
+
+        When `poly_def_only=True`, only applies definitional polynomial-expansion rules
+        (`rule.is_def and not arena.has_special(rule.rhs)`, e.g. `Bessel.ax` `j_15_1(X) = poly(X)`).
+        Returns `Some((new_lits, rule_pid))` if rewritten, or `None` if irreducible.
+        """
+        var res = self.rewrite_one_step_from(
+            arena, lits, cl_labels, skip_pid, start_li=0, poly_def_only=poly_def_only
+        )
+        if not res:
+            return None
+        var r = res.take()
+        return (r[0].copy(), r[1])
 
     def is_clause_rewritable(
         self,

@@ -27,6 +27,10 @@ struct ParsedProblem(Copyable, Movable):
     var axioms: List[AxiomDef]
     var has_explicit_axioms: Bool
     var warnings: List[String]
+    var subgoal_clauses: List[List[List[Literal]]]
+    """Independent subgoal CNF clause lists produced by `split_goal_formula` (`Tptp.sml:1601`).
+    Empty when the conjecture did not split into multiple independent subgoals.
+    """
 
     def __init__(
         out self,
@@ -35,12 +39,14 @@ struct ParsedProblem(Copyable, Movable):
         var axioms: List[AxiomDef],
         has_explicit_axioms: Bool,
         var warnings: List[String] = List[String](),
+        var subgoal_clauses: List[List[List[Literal]]] = List[List[List[Literal]]](),
     ):
         self.name = name
         self.goal_clauses = goal_clauses^
         self.axioms = axioms^
         self.has_explicit_axioms = has_explicit_axioms
         self.warnings = warnings^
+        self.subgoal_clauses = subgoal_clauses^
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
@@ -48,6 +54,7 @@ struct ParsedProblem(Copyable, Movable):
         self.axioms = copy.axioms.copy()
         self.has_explicit_axioms = copy.has_explicit_axioms
         self.warnings = copy.warnings.copy()
+        self.subgoal_clauses = copy.subgoal_clauses.copy()
 
 
 def lookup_builtin_fn_sym(name: String) -> Optional[SymId]:
@@ -325,6 +332,196 @@ def _collect_clauses_vars(
     return out^
 
 
+def _collect_fnode_free_vars(
+    arena: TermArena,
+    nodes: List[FNode],
+    root: Int,
+) -> Dict[VarId, Bool]:
+    """Iteratively collect all free `VarId`s occurring in formula subtree `root`."""
+    var out = Dict[VarId, Bool]()
+    # Stack entries: (nid, shadowed_bound_vars)
+    var work = List[Tuple[Int, Dict[VarId, Bool]]]()
+    work.append((root, Dict[VarId, Bool]()))
+    while len(work) > 0:
+        var top = work.pop()
+        var nid = top[0]
+        var bound = top[1].copy()
+        if nid < 0 or nid >= len(nodes):
+            continue
+        ref nd = nodes[nid]
+        if nd.kind == FM_LIT:
+            var lvars = Dict[VarId, Bool]()
+            arena.collect_vars(nd.lit.atom, lvars)
+            for v in lvars:
+                if v not in bound:
+                    out[v] = True
+        elif nd.kind == FM_NOT:
+            work.append((nd.left, bound^))
+        elif nd.kind == FM_FORALL or nd.kind == FM_EXISTS:
+            var next_b = bound.copy()
+            next_b[nd.qvar_id] = True
+            work.append((nd.left, next_b^))
+        elif nd.kind == FM_AND or nd.kind == FM_OR or nd.kind == FM_IMP or nd.kind == FM_IFF:
+            work.append((nd.right, bound.copy()))
+            work.append((nd.left, bound^))
+    return out^
+
+
+struct _SplitGoalFrame(Copyable, Movable):
+    var nid: Int
+    var pol: Bool
+    var asms: List[Int]
+    var wrappers: List[Tuple[VarId, String, List[Int]]]
+
+    def __init__(
+        out self,
+        nid: Int,
+        pol: Bool,
+        var asms: List[Int],
+        var wrappers: List[Tuple[VarId, String, List[Int]]],
+    ):
+        self.nid = nid
+        self.pol = pol
+        self.asms = asms^
+        self.wrappers = wrappers^
+
+    def __init__(out self, *, copy: Self):
+        self.nid = copy.nid
+        self.pol = copy.pol
+        self.asms = copy.asms.copy()
+        self.wrappers = List[Tuple[VarId, String, List[Int]]](capacity=len(copy.wrappers))
+        for i in range(len(copy.wrappers)):
+            self.wrappers.append((copy.wrappers[i][0], copy.wrappers[i][1], copy.wrappers[i][2].copy()))
+
+
+def _wrap_asms(mut nodes: List[FNode], asms: List[Int], goal: Int) -> Int:
+    """Wrap `goal` in `(A1 & ... & Ak) => goal` (`Formula.sml:580-581` `add_asms`)."""
+    if len(asms) == 0:
+        return goal
+    var dummy = Literal(False, 0)
+    var conj = asms[0]
+    for i in range(1, len(asms)):
+        nodes.append(FNode(FM_AND, conj, asms[i], dummy))
+        conj = len(nodes) - 1
+    nodes.append(FNode(FM_IMP, conj, goal, dummy))
+    return len(nodes) - 1
+
+
+def split_goal_formula(mut nodes: List[FNode], root: Int) -> List[Int]:
+    """Strictly iterative port of MetiTarski 2.4 `Formula.sml:585-609` (`splitGoal`):
+    decompose a top-level conjecture into independent subgoal formula roots
+    (e.g., `! [X] : (A & B)` -> `[! [X] : A, ! [X] : (A => B)]`, `A <=> B` -> `[A => B, B => A]`).
+    """
+    var dummy = Literal(False, 0)
+    var out = List[Int]()
+    var work = List[_SplitGoalFrame]()
+    work.append(_SplitGoalFrame(root, True, List[Int](), List[Tuple[VarId, String, List[Int]]]()))
+
+    while len(work) > 0:
+        var fr = work.pop()
+        var nd = nodes[fr.nid].copy()
+        if fr.pol:
+            if nd.kind == FM_TRUE:
+                continue
+            elif nd.kind == FM_NOT:
+                work.append(_SplitGoalFrame(nd.left, False, fr.asms.copy(), fr.wrappers.copy()))
+                continue
+            elif nd.kind == FM_AND:
+                var asms2 = fr.asms.copy()
+                asms2.append(nd.left)
+                work.append(_SplitGoalFrame(nd.right, True, asms2^, fr.wrappers.copy()))
+                work.append(_SplitGoalFrame(nd.left, True, fr.asms.copy(), fr.wrappers.copy()))
+                continue
+            elif nd.kind == FM_OR:
+                nodes.append(FNode(FM_NOT, nd.left, -1, dummy))
+                var nl = len(nodes) - 1
+                var asms2 = fr.asms.copy()
+                asms2.append(nl)
+                work.append(_SplitGoalFrame(nd.right, True, asms2^, fr.wrappers.copy()))
+                continue
+            elif nd.kind == FM_IMP:
+                var asms2 = fr.asms.copy()
+                asms2.append(nd.left)
+                work.append(_SplitGoalFrame(nd.right, True, asms2^, fr.wrappers.copy()))
+                continue
+            elif nd.kind == FM_IFF:
+                var asms_r = fr.asms.copy()
+                asms_r.append(nd.right)
+                work.append(_SplitGoalFrame(nd.left, True, asms_r^, fr.wrappers.copy()))
+                var asms_l = fr.asms.copy()
+                asms_l.append(nd.left)
+                work.append(_SplitGoalFrame(nd.right, True, asms_l^, fr.wrappers.copy()))
+                continue
+            elif nd.kind == FM_FORALL:
+                var wr = List[Tuple[VarId, String, List[Int]]](capacity=len(fr.wrappers) + 1)
+                for i in range(len(fr.wrappers)):
+                    wr.append((fr.wrappers[i][0], fr.wrappers[i][1], fr.wrappers[i][2].copy()))
+                wr.append((nd.qvar_id, nd.qvar_name, fr.asms.copy()))
+                work.append(_SplitGoalFrame(nd.left, True, List[Int](), wr^))
+                continue
+        else:
+            if nd.kind == FM_FALSE:
+                continue
+            elif nd.kind == FM_NOT:
+                work.append(_SplitGoalFrame(nd.left, True, fr.asms.copy(), fr.wrappers.copy()))
+                continue
+            elif nd.kind == FM_AND:
+                var asms2 = fr.asms.copy()
+                asms2.append(nd.left)
+                work.append(_SplitGoalFrame(nd.right, False, asms2^, fr.wrappers.copy()))
+                continue
+            elif nd.kind == FM_OR:
+                nodes.append(FNode(FM_NOT, nd.left, -1, dummy))
+                var nl = len(nodes) - 1
+                var asms2 = fr.asms.copy()
+                asms2.append(nl)
+                work.append(_SplitGoalFrame(nd.right, False, asms2^, fr.wrappers.copy()))
+                work.append(_SplitGoalFrame(nd.left, False, fr.asms.copy(), fr.wrappers.copy()))
+                continue
+            elif nd.kind == FM_IMP:
+                var asms2 = fr.asms.copy()
+                asms2.append(nd.left)
+                work.append(_SplitGoalFrame(nd.right, False, asms2^, fr.wrappers.copy()))
+                work.append(_SplitGoalFrame(nd.left, True, fr.asms.copy(), fr.wrappers.copy()))
+                continue
+            elif nd.kind == FM_IFF:
+                var asms_r = fr.asms.copy()
+                asms_r.append(nd.right)
+                work.append(_SplitGoalFrame(nd.left, False, asms_r^, fr.wrappers.copy()))
+                var asms_l = fr.asms.copy()
+                asms_l.append(nd.left)
+                work.append(_SplitGoalFrame(nd.right, False, asms_l^, fr.wrappers.copy()))
+                continue
+            elif nd.kind == FM_EXISTS:
+                var wr = List[Tuple[VarId, String, List[Int]]](capacity=len(fr.wrappers) + 1)
+                for i in range(len(fr.wrappers)):
+                    wr.append((fr.wrappers[i][0], fr.wrappers[i][1], fr.wrappers[i][2].copy()))
+                wr.append((nd.qvar_id, nd.qvar_name, fr.asms.copy()))
+                work.append(_SplitGoalFrame(nd.left, False, List[Int](), wr^))
+                continue
+
+        # Unsplittable leaf: wrap with local assumptions and enclosing universal binders.
+        var leaf = fr.nid
+        if not fr.pol:
+            nodes.append(FNode(FM_NOT, leaf, -1, dummy))
+            leaf = len(nodes) - 1
+        var cur = _wrap_asms(nodes, fr.asms, leaf)
+        var wi = len(fr.wrappers) - 1
+        while wi >= 0:
+            var qvid = fr.wrappers[wi][0]
+            var qname = fr.wrappers[wi][1]
+            nodes.append(FNode(FM_FORALL, cur, -1, dummy, qvid, qname))
+            cur = len(nodes) - 1
+            cur = _wrap_asms(nodes, fr.wrappers[wi][2], cur)
+            wi -= 1
+        out.append(cur)
+
+    if len(out) == 0:
+        nodes.append(FNode(FM_TRUE, -1, -1, dummy))
+        out.append(len(nodes) - 1)
+    return out^
+
+
 def skolemize_and_cnf(
     mut arena: TermArena,
     nodes: List[FNode],
@@ -398,20 +595,41 @@ def skolemize_and_cnf(
         elif nd.kind == FM_FORALL or nd.kind == FM_EXISTS:
             # Universal iff (FORALL under positive polarity) or (EXISTS under negative polarity).
             var is_univ = (nd.kind == FM_FORALL and not fr.neg) or (nd.kind == FM_EXISTS and fr.neg)
+            var body_fvs = _collect_fnode_free_vars(arena, nodes, nd.left)
             var child_env = fr.env_univ.copy()
             var child_subst = fr.subst.copy()
-            if is_univ:
+            if nd.qvar_id not in body_fvs:
+                # Vacuous quantifier (miniscoping): drop binder without allocating vars/Skolems.
+                work.append(_NnfFrame(nd.left, fr.neg, UInt8(0), child_env^, child_subst^))
+            elif is_univ:
                 var uv = arena.mk_var(arena.fresh_var())
                 child_subst.bind(nd.qvar_id, uv)
                 child_env.append(uv)
+                work.append(_NnfFrame(nd.left, fr.neg, UInt8(0), child_env^, child_subst^))
             else:
+                # Miniscoped outer Skolemization (`Normalize.sml`): restrict Skolem function
+                # arguments strictly to enclosing universal variables occurring free in `nd.left`!
+                var used_uvs = Dict[TermId, Bool]()
+                for fv in body_fvs:
+                    if fv == nd.qvar_id:
+                        continue
+                    var bnd = fr.subst.get(fv)
+                    if case .Some(bt) = bnd:
+                        var bvars = Dict[VarId, Bool]()
+                        arena.collect_vars(bt, bvars)
+                        for bv in bvars:
+                            used_uvs[arena.mk_var(bv)] = True
+                var needed_env = List[TermId](capacity=len(child_env))
+                for ei in range(len(child_env)):
+                    if child_env[ei] in used_uvs:
+                        needed_env.append(child_env[ei])
                 var hint = nd.qvar_name if nd.qvar_name.byte_length() > 0 else "x"
-                if len(child_env) == 0:
+                if len(needed_env) == 0:
                     child_subst.bind(nd.qvar_id, arena.fresh_skolem(hint))
                 else:
                     var sk_fn = arena.fresh_skolem_fn(hint)
-                    child_subst.bind(nd.qvar_id, arena.mk_app(sk_fn, child_env))
-            work.append(_NnfFrame(nd.left, fr.neg, 0, child_env^, child_subst^))
+                    child_subst.bind(nd.qvar_id, arena.mk_app(sk_fn, needed_env))
+                work.append(_NnfFrame(nd.left, fr.neg, UInt8(0), child_env^, child_subst^))
         elif nd.kind == FM_AND or nd.kind == FM_OR or nd.kind == FM_IMP:
             var is_conj: Bool
             var neg_l: Bool

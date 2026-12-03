@@ -6,7 +6,7 @@ for variables so unification candidates are retrieved in O(bucket_size).
 """
 
 from std.collections import Dict
-from .term import TermArena, TermId
+from .term import TermArena, TermId, SYM_EQ
 from .clause import Literal, Clause, HEAD_ANY, HEAD_RAT, term_head_tag, lit_bucket_key
 from .kbo import select_maximal_literals
 
@@ -36,6 +36,10 @@ struct LiteralNet(Movable):
             if not arena.is_app(lit.atom):
                 continue
             ref nd = arena.nodes[Int(lit.atom)]
+            # MetiTarski `Active.sml:893, 1042`: skip equality atoms `=`
+            # (handled solely by paramodulation, rewriting, and reflexivity resolution).
+            if nd.sym == SYM_EQ:
+                continue
             var h0 = term_head_tag(arena, arena.arg(lit.atom, 0)) if nd.arity >= 1 else HEAD_ANY
             var h1 = term_head_tag(arena, arena.arg(lit.atom, 1)) if nd.arity >= 2 else HEAD_ANY
             var key = lit_bucket_key(lit.negated, Int(nd.sym), h0, h1)
@@ -81,6 +85,10 @@ struct LiteralNet(Movable):
             if not arena.is_app(lit.atom):
                 continue
             ref nd = arena.nodes[Int(lit.atom)]
+            # MetiTarski `Active.sml:893, 1042`: skip equality atoms `=`
+            # (handled solely by paramodulation, rewriting, and reflexivity resolution).
+            if nd.sym == SYM_EQ:
+                continue
             var target_neg = not lit.negated
             var psym = Int(nd.sym)
             var h0 = term_head_tag(arena, arena.arg(lit.atom, 0)) if nd.arity >= 1 else HEAD_ANY

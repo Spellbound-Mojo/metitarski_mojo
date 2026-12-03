@@ -16,16 +16,17 @@ from std.testing import assert_true, assert_false, assert_equal, TestSuite
 from metitarski import (
     TermArena, Literal, Clause, ProofId, MTProof, NO_PROOF,
     INF_ASSUME, INF_EQUALITY, INF_SUBST, INF_DECISION, INF_CASE_SPLIT,
-    SYM_ADD, SYM_SUB, SYM_MUL, SYM_POW, SYM_LE, SYM_EQ, SYM_SIN, SYM_EXP, SYM_PI,
+    SYM_ADD, SYM_SUB, SYM_MUL, SYM_POW, SYM_LE, SYM_EQ, SYM_SIN, SYM_EXP, SYM_ABS, SYM_PI,
     RCFEngine, RCF_SAT, RCF_UNSAT,
     RewriteSet, UnitStore,
-    SplitStack,
+    SplitStack, simplify_clause_arith,
     Prover, ProverConfig, AxiomDef, parse_tptp_conjecture,
     STATUS_PROVED, STATUS_EXHAUSTED,
 )
 from metitarski.split_stack import RestoredClause, labels_contains
 from metitarski.rewrite import rewrite_neq_convs_one_step
 from metitarski.waiting import DEFAULT_MAX_WEIGHT
+from metitarski.net import LiteralNet
 from metitarski.prover import _DerivedClause
 from metitarski_judgment import reconstruct_recipe
 
@@ -512,6 +513,109 @@ def test_round2_prover_faithful_preset_weight_and_refl() raises:
     assert_equal(pr3.waiting.max_weight, DEFAULT_MAX_WEIGHT)
     _ = rec_hit^
     print("  [PASS] Round-2 #4, #7, #9, #13: Faithful preset, max_weight, outside_limit_hit recovery verified")
+
+
+def test_round3_nonground_rcf_eq_net_factor_only_shortest_label_and_abs() raises:
+    """Round-3 #2, #3, #4, #6, #7-abs faithfulness verification.
+
+    - #2: Non-ground RCF algebraic literal deletion, subsumption, and reconstruct_recipe support
+    - #3: Equality literals skipped from binary resolution LiteralNet (`Active.sml:893, 1042`)
+    - #4: Simplified popped given clause re-queues via `Active.factorOnly` (`Resolution.sml:411-431`)
+    - #6: `_admit_step_derived` picks shortest-label empty clause across a batch (`Waiting.sml:241-266`)
+    - #7: `_is_special_split_lit` excludes `abs` alone (`Active.sml:323-331`)
+    """
+    # 1. Item #2: Non-ground RCF literal deletion + algebraic subsumption + `reconstruct_recipe`!
+    var a1 = TermArena()
+    var rcf = RCFEngine()
+    var empty_alg = List[List[Literal]]()
+    var vX = a1.mk_var_named("X")
+    var x2_p1 = a1.mk_binary(SYM_ADD, a1.mk_binary(SYM_POW, vX, a1.mk_int(2)), a1.mk_int(1))
+    var false_ng = Literal(False, a1.mk_binary(SYM_LE, x2_p1, a1.mk_int(0)))  # X^2 + 1 <= 0 (always false!)
+    var true_ng = Literal(False, a1.mk_binary(SYM_LE, a1.mk_int(0), a1.mk_binary(SYM_POW, vX, a1.mk_int(2))))  # 0 <= X^2 (always true!)
+    var sin_x = Literal(False, a1.mk_binary(SYM_LE, a1.mk_unary(SYM_SIN, vX), a1.mk_int(0)))
+    var ng_lits: List[Literal] = [false_ng, sin_x]
+    # With `ground_only=True`: unchanged. With `ground_only=False`: `X^2 + 1 <= 0` deleted!
+    var del_g = rcf.algebraic_literal_deletion_ex(a1, ng_lits, empty_alg, ground_only=True)
+    assert_equal(len(del_g[0]), 2)
+    var del_ng = rcf.algebraic_literal_deletion_ex(a1, ng_lits, empty_alg, ground_only=False)
+    assert_equal(len(del_ng[0]), 1)
+    assert_true(del_ng[0][0] == sin_x)
+    # Algebraic subsumption of `0 <= X^2 | sin(X) <= 0` under `ground_only=False`:
+    assert_false(rcf.algebraic_subsumption(a1, [true_ng, sin_x], empty_alg, ground_only=True))
+    assert_true(rcf.algebraic_subsumption(a1, [true_ng, sin_x], empty_alg, ground_only=False))
+    # Verify `reconstruct_recipe` accepts non-ground `alg_lit_del` step!
+    var ng_simp = simplify_clause_arith(a1, [false_ng]).value().copy()
+    var proof_ng = MTProof()
+    var p_g0 = proof_ng.record(INF_ASSUME, ng_simp.copy(), List[ProofId](), "goal_0")
+    var p_emp = proof_ng.record(INF_DECISION, List[Literal](), [p_g0], "alg_lit_del")
+    var rec_ng = reconstruct_recipe(a1, [[false_ng]], proof_ng, p_emp)
+    assert_true(rec_ng.verified, rec_ng.failure_reason)
+
+    # 2. Item #3: `LiteralNet` skips `SYM_EQ` literals for binary resolution!
+    var a2 = TermArena()
+    var sx = a2.fresh_skolem("x")
+    var sy = a2.fresh_skolem("y")
+    var eq_lit = Literal(False, a2.mk_binary(SYM_EQ, sx, sy))
+    var neq_lit = Literal(True, a2.mk_binary(SYM_EQ, sx, sy))
+    var le_lit = Literal(False, a2.mk_binary(SYM_LE, sx, sy))
+    var net = LiteralNet()
+    var cl_net = Clause(0, [eq_lit, le_lit], List[Int32](), True, 1.0, ProofId(0), "net_cl")
+    var cl_q_eq = Clause(1, [neq_lit], List[Int32](), True, 1.0, ProofId(1), "q_eq")
+    var cl_q_le = Clause(2, [le_lit.negate()], List[Int32](), True, 1.0, ProofId(2), "q_le")
+    net.insert_clause(a2, 0, cl_net)
+    var eq_hits = net.query_complementary(a2, cl_q_eq)
+    var le_hits = net.query_complementary(a2, cl_q_le)
+    assert_equal(len(eq_hits), 0)
+    assert_equal(len(le_hits), 1)
+
+    # 3. Item #4: When a popped given clause simplifies (`_process_popped_algebraic`),
+    #    it re-enqueues into `waiting` via `Active.factorOnly` instead of activating immediately!
+    var a3 = TermArena()
+    var s3 = a3.fresh_skolem("x")
+    var p3_sym = a3.intern_sym("p3")
+    var pr3 = Prover(ProverConfig(use_preflight_refute=False))
+    var lit_p3 = Literal(False, a3.mk_unary(p3_sym, s3))
+    var lit_not_p3 = Literal(True, a3.mk_unary(p3_sym, s3))
+    var lit_sin3 = Literal(False, a3.mk_binary(SYM_LE, a3.mk_unary(SYM_SIN, s3), a3.mk_int(0)))
+    var pid_u3 = pr3.proof.record(INF_ASSUME, [lit_not_p3], List[ProofId](), "unit_0")
+    pr3.units.add(a3, lit_not_p3, pid_u3, List[Int32]())
+    var pid3 = pr3.proof.record(INF_ASSUME, [lit_p3, lit_sin3], List[ProofId](), "goal_0")
+    var given3 = Clause(0, [lit_p3, lit_sin3], List[Int32](), True, 1.0, pid3, "goal_0")
+    var pop_res = pr3._process_popped_algebraic(a3, given3)
+    assert_false(pop_res[0])              # did NOT proceed straight to activation!
+    assert_false(Bool(pop_res[1]))        # not empty/globally proved
+    assert_false(pr3.waiting.is_empty())  # simplified clause re-queued in `waiting`!
+
+    # 4. Item #6: `_admit_step_derived` picks shortest-label empty clause across a batch!
+    var a4 = TermArena()
+    var s4 = a4.fresh_skolem("x")
+    var pr4 = Prover(ProverConfig(use_preflight_refute=False))
+    var p_l1 = Literal(False, a4.mk_binary(SYM_LE, a4.mk_unary(SYM_SIN, s4), a4.mk_int(0)))
+    var p_r1 = Literal(False, a4.mk_binary(SYM_LE, a4.mk_unary(SYM_EXP, s4), a4.mk_int(1)))
+    var p_l2 = Literal(False, a4.mk_binary(SYM_LE, a4.mk_unary(SYM_SIN, a4.mk_binary(SYM_ADD, s4, a4.mk_int(1))), a4.mk_int(0)))
+    var p_r2 = Literal(False, a4.mk_binary(SYM_LE, a4.mk_unary(SYM_EXP, a4.mk_binary(SYM_ADD, s4, a4.mk_int(1))), a4.mk_int(1)))
+    var pid_p1 = pr4.proof.record(INF_ASSUME, [p_l1, p_r1], List[ProofId](), "s1")
+    var pid_p2 = pr4.proof.record(INF_ASSUME, [p_l2, p_r2], List[ProofId](), "s2")
+    var sp1 = pr4.splits.push_split(p_l1, [p_r1], [p_l1, p_r1], List[Int32](), pid_p1, 1.0, True)
+    var sp2 = pr4.splits.push_split(p_l2, [p_r2], [p_l2, p_r2], List[Int32](), pid_p2, 1.0, True)
+    # Batch has longer-label empty clause [1, 3] FIRST, shorter-label empty clause [1] SECOND!
+    var batch = List[_DerivedClause]()
+    batch.append(_DerivedClause(List[Literal](), [sp1[0], sp2[0]], True, INF_DECISION, [pid_p2], "e_long"))
+    batch.append(_DerivedClause(List[Literal](), [sp1[0]], True, INF_DECISION, [pid_p1], "e_short"))
+    var adm = pr4._admit_step_derived(a4, batch, 1.0, [sp1[0], sp2[0]])
+    assert_false(Bool(adm))
+    # Picking shorter `[1]` MUST backjump directly past frame 3 to right frame 2 (depth 1)!
+    assert_equal(pr4.splits.depth(), 1)
+    assert_equal(Int(pr4.splits.frames[0].level), 2)
+
+    # 5. Item #7-abs: `_is_special_split_lit` excludes `abs` alone (`Active.sml:323-331`)!
+    var a5 = TermArena()
+    var s5 = a5.fresh_skolem("x")
+    var abs_lit = Literal(False, a5.mk_binary(SYM_LE, a5.mk_unary(SYM_ABS, s5), a5.mk_int(1)))
+    var exp_lit = Literal(False, a5.mk_binary(SYM_LE, a5.mk_unary(SYM_EXP, s5), a5.mk_int(1)))
+    assert_false(pr4._is_special_split_lit(a5, abs_lit))
+    assert_true(pr4._is_special_split_lit(a5, exp_lit))
+    print("  [PASS] Round-3 #2, #3, #4, #6, #7-abs: Non-ground RCF, eq-net, factorOnly, shortest-label empty, abs split verified")
 
 
 def main() raises:

@@ -93,27 +93,116 @@ def _smt2_is_number(s: String) -> Bool:
     return _is_digit(b[0]) or (b[0] == UInt8(ord(".")) and len(b) > 1 and _is_digit(b[1]))
 
 
+@fieldwise_init
+struct _SmtTermLetRestore(Copyable, Movable):
+    var vname: String
+    var had_prev: Bool
+    var prev_tid: TermId
+
+
+comptime _TFRAME_CALL: UInt8 = 0
+comptime _TFRAME_LET_BIND: UInt8 = 1
+comptime _TFRAME_LET_PAIR: UInt8 = 2
+comptime _TFRAME_LET_BODY: UInt8 = 3
+
+
+struct _SmtTermFrame(Copyable, Movable):
+    var kind: UInt8
+    var head: String
+    var start: Int
+    var let_names: List[String]
+    var restores: List[_SmtTermLetRestore]
+
+    def __init__(out self, kind: UInt8, head: String, start: Int):
+        self.kind = kind
+        self.head = head
+        self.start = start
+        self.let_names = List[String]()
+        self.restores = List[_SmtTermLetRestore]()
+
+    def __init__(out self, *, copy: Self):
+        self.kind = copy.kind
+        self.head = copy.head
+        self.start = copy.start
+        self.let_names = copy.let_names.copy()
+        self.restores = copy.restores.copy()
+
+
 def _smt2_parse_term(
     mut arena: TermArena,
     toks: List[String],
     mut pos: Int,
-    bindings: Dict[String, TermId],
+    mut bindings: Dict[String, TermId],
 ) raises -> TermId:
-    """Strictly iterative SMT-LIB2 term parser."""
-    var frame_heads = List[String]()
-    var frame_arg_starts = List[Int]()
+    """Strictly iterative SMT-LIB2 term parser supporting parallel scoped `(let ...)` bindings."""
+    var frames = List[_SmtTermFrame]()
     var vals = List[TermId]()
 
     while True:
         if pos >= len(toks):
             raise Error("SMT-LIB2 parser: unexpected EOF in term")
         var tok = toks[pos]
+
+        # Inside `(let ((v1 e1) (v2 e2) ...) body)` binding list:
+        if len(frames) > 0 and frames[len(frames) - 1].kind == _TFRAME_LET_BIND:
+            if tok == ")":
+                pos += 1
+                var lfr = frames.pop()
+                var n_b = len(lfr.let_names)
+                var base = len(vals) - n_b
+                var bvals = List[TermId](capacity=n_b)
+                for i in range(n_b):
+                    bvals.append(vals[base + i])
+                for _ in range(n_b):
+                    _ = vals.pop()
+                var body_fr = _SmtTermFrame(_TFRAME_LET_BODY, "let", len(vals))
+                for i in range(n_b):
+                    var vn = lfr.let_names[i]
+                    var had_prev = vn in bindings
+                    var prev_tid = bindings[vn] if had_prev else TermId(0)
+                    body_fr.restores.append(_SmtTermLetRestore(vn, had_prev, prev_tid))
+                for i in range(n_b):
+                    bindings[lfr.let_names[i]] = bvals[i]
+                frames.append(body_fr^)
+                continue
+            elif tok == "(":
+                pos += 1
+                if pos >= len(toks):
+                    raise Error("SMT-LIB2 parser: unexpected EOF in term let-binding")
+                var vname = toks[pos]
+                pos += 1
+                frames[len(frames) - 1].let_names.append(vname)
+                frames.append(_SmtTermFrame(_TFRAME_LET_PAIR, vname, len(vals)))
+                continue
+            else:
+                raise Error(String("SMT-LIB2 parser: expected '(' or ')' in term let-bindings, got '", tok, "'"))
+
         if tok == ")":
-            if len(frame_heads) == 0:
+            if len(frames) == 0:
                 raise Error("SMT-LIB2 parser: unexpected ')' in term")
             pos += 1
-            var head = frame_heads.pop()
-            var start = frame_arg_starts.pop()
+            var fr = frames.pop()
+            if fr.kind == _TFRAME_LET_PAIR:
+                if len(vals) != fr.start + 1:
+                    raise Error("SMT-LIB2 parser: let-binding requires exactly 1 term value")
+                continue
+            if fr.kind == _TFRAME_LET_BODY:
+                if len(vals) != fr.start + 1:
+                    raise Error("SMT-LIB2 parser: term let-body requires exactly 1 value")
+                var ri = len(fr.restores) - 1
+                while ri >= 0:
+                    var rr = fr.restores[ri].copy()
+                    if rr.had_prev:
+                        bindings[rr.vname] = rr.prev_tid
+                    else:
+                        _ = bindings.pop(rr.vname)
+                    ri -= 1
+                if len(frames) == 0:
+                    return vals.pop()
+                continue
+
+            var head = fr.head
+            var start = fr.start
             var n_args = len(vals) - start
             var args = List[TermId](capacity=n_args)
             for i in range(n_args):
@@ -156,7 +245,7 @@ def _smt2_parse_term(
                 var sym = sym_opt.value() if sym_opt else arena.intern_sym(head)
                 res = arena.mk_app(sym, args)
             vals.append(res)
-            if len(frame_heads) == 0:
+            if len(frames) == 0:
                 return vals.pop()
             continue
 
@@ -164,9 +253,15 @@ def _smt2_parse_term(
             pos += 1
             if pos >= len(toks):
                 raise Error("SMT-LIB2 parser: empty S-expression in term")
-            frame_heads.append(toks[pos])
-            frame_arg_starts.append(len(vals))
+            var head = toks[pos]
             pos += 1
+            if head == "let":
+                if pos >= len(toks) or toks[pos] != "(":
+                    raise Error("SMT-LIB2 parser: expected '(' binding list after term 'let'")
+                pos += 1
+                frames.append(_SmtTermFrame(_TFRAME_LET_BIND, "let", len(vals)))
+            else:
+                frames.append(_SmtTermFrame(_TFRAME_CALL, head, len(vals)))
             continue
 
         pos += 1
@@ -181,7 +276,7 @@ def _smt2_parse_term(
             var s = arena.intern_sym(tok, is_skolem=True)
             atom_tid = arena.mk_const(s)
         vals.append(atom_tid)
-        if len(frame_heads) == 0:
+        if len(frames) == 0:
             return vals.pop()
 
 
@@ -193,6 +288,115 @@ struct _SmtQuantVar(Copyable, Movable):
     var prev_tid: TermId
 
 
+@fieldwise_init
+struct _SmtFormLetRestore(Copyable, Movable):
+    var vname: String
+    var had_term: Bool
+    var prev_term: TermId
+    var had_form: Bool
+    var prev_form: Int
+
+
+comptime _FFRAME_OP: UInt8 = 0
+comptime _FFRAME_LET_BIND: UInt8 = 1
+comptime _FFRAME_LET_PAIR_FORM: UInt8 = 2
+comptime _FFRAME_LET_BODY: UInt8 = 3
+
+
+struct _SmtFormFrame(Copyable, Movable):
+    var kind: UInt8
+    var head: String
+    var start: Int
+    var qvars: List[_SmtQuantVar]
+    var let_term_names: List[String]
+    var let_term_vals: List[TermId]
+    var let_form_names: List[String]
+    var let_restores: List[_SmtFormLetRestore]
+
+    def __init__(out self, kind: UInt8, head: String, start: Int):
+        self.kind = kind
+        self.head = head
+        self.start = start
+        self.qvars = List[_SmtQuantVar]()
+        self.let_term_names = List[String]()
+        self.let_term_vals = List[TermId]()
+        self.let_form_names = List[String]()
+        self.let_restores = List[_SmtFormLetRestore]()
+
+    def __init__(out self, *, copy: Self):
+        self.kind = copy.kind
+        self.head = copy.head
+        self.start = copy.start
+        self.qvars = copy.qvars.copy()
+        self.let_term_names = copy.let_term_names.copy()
+        self.let_term_vals = copy.let_term_vals.copy()
+        self.let_form_names = copy.let_form_names.copy()
+        self.let_restores = copy.let_restores.copy()
+
+
+def _smt2_is_formula_head(h: String) -> Bool:
+    return (
+        h == "not" or h == "and" or h == "or" or h == "=>" or h == "iff"
+        or h == "xor" or h == "ite" or h == "forall" or h == "exists"
+        or h == "<=" or h == "<" or h == ">=" or h == ">" or h == "=" or h == "distinct"
+    )
+
+
+def _smt2_looks_like_formula(
+    toks: List[String],
+    pos: Int,
+    form_bindings: Dict[String, Int],
+) raises -> Bool:
+    """Strictly iterative lookahead to distinguish SMT-LIB2 Boolean formulas from Real terms."""
+    var local_form = Dict[String, Bool]()
+    var p = pos
+    while p < len(toks):
+        var t = toks[p]
+        if t == "true" or t == "false":
+            return True
+        if t in local_form:
+            return local_form[t]
+        if t in form_bindings:
+            return True
+        if t == "(" and p + 1 < len(toks):
+            var h = toks[p + 1]
+            if _smt2_is_formula_head(h):
+                return True
+            if h == "let":
+                p += 2
+                if p >= len(toks) or toks[p] != "(":
+                    return False
+                p += 1
+                while p < len(toks) and toks[p] != ")":
+                    if toks[p] != "(":
+                        return False
+                    p += 1
+                    if p >= len(toks):
+                        return False
+                    var bname = toks[p]
+                    p += 1
+                    var is_f = False
+                    if p < len(toks):
+                        var rt = toks[p]
+                        if rt == "true" or rt == "false":
+                            is_f = True
+                        elif rt in local_form:
+                            is_f = local_form[rt]
+                        elif rt in form_bindings:
+                            is_f = True
+                        elif rt == "(" and p + 1 < len(toks) and _smt2_is_formula_head(toks[p + 1]):
+                            is_f = True
+                    local_form[bname] = is_f
+                    _smt2_skip_sexpr(toks, p)
+                    if p < len(toks) and toks[p] == ")":
+                        p += 1
+                if p < len(toks) and toks[p] == ")":
+                    p += 1
+                continue
+        return False
+    return False
+
+
 def _smt2_parse_formula(
     mut arena: TermArena,
     toks: List[String],
@@ -200,24 +404,111 @@ def _smt2_parse_formula(
     mut bindings: Dict[String, TermId],
     mut nodes: List[FNode],
 ) raises -> Int:
-    """Strictly iterative SMT-LIB2 formula parser with polarity-aware quantifiers."""
+    """Strictly iterative SMT-LIB2 formula parser with quantifiers, `let`, `distinct`,
+    `ite`, `xor`, and Boolean `=`.
+    """
     var dummy = Literal(False, 0)
-    var frame_heads = List[String]()
-    var frame_starts = List[Int]()
-    var frame_qvars = List[List[_SmtQuantVar]]()
+    var frames = List[_SmtFormFrame]()
     var vals = List[Int]()
+    var form_bindings = Dict[String, Int]()
 
     while True:
         if pos >= len(toks):
             raise Error("SMT-LIB2 parser: unexpected EOF in formula")
         var tok = toks[pos]
+
+        # Inside `(let ((v1 e1) ...) body)` binding list:
+        if len(frames) > 0 and frames[len(frames) - 1].kind == _FFRAME_LET_BIND:
+            if tok == ")":
+                pos += 1
+                var lfr = frames.pop()
+                var n_f = len(lfr.let_form_names)
+                var base = len(vals) - n_f
+                var fvals = List[Int](capacity=n_f)
+                for i in range(n_f):
+                    fvals.append(vals[base + i])
+                for _ in range(n_f):
+                    _ = vals.pop()
+
+                var body_fr = _SmtFormFrame(_FFRAME_LET_BODY, "let", len(vals))
+                # Record restores before applying parallel bindings.
+                for i in range(len(lfr.let_term_names)):
+                    var vn = lfr.let_term_names[i]
+                    var ht = vn in bindings
+                    var pt = bindings[vn] if ht else TermId(0)
+                    var hf = vn in form_bindings
+                    var pf = form_bindings[vn] if hf else -1
+                    body_fr.let_restores.append(_SmtFormLetRestore(vn, ht, pt, hf, pf))
+                for i in range(n_f):
+                    var vn = lfr.let_form_names[i]
+                    var ht = vn in bindings
+                    var pt = bindings[vn] if ht else TermId(0)
+                    var hf = vn in form_bindings
+                    var pf = form_bindings[vn] if hf else -1
+                    body_fr.let_restores.append(_SmtFormLetRestore(vn, ht, pt, hf, pf))
+                # Apply all term & formula bindings simultaneously.
+                for i in range(len(lfr.let_term_names)):
+                    var vn = lfr.let_term_names[i]
+                    bindings[vn] = lfr.let_term_vals[i]
+                    if vn in form_bindings:
+                        _ = form_bindings.pop(vn)
+                for i in range(n_f):
+                    var vn = lfr.let_form_names[i]
+                    form_bindings[vn] = fvals[i]
+                    if vn in bindings:
+                        _ = bindings.pop(vn)
+                frames.append(body_fr^)
+                continue
+            elif tok == "(":
+                pos += 1
+                if pos >= len(toks):
+                    raise Error("SMT-LIB2 parser: unexpected EOF in formula let-binding")
+                var vname = toks[pos]
+                pos += 1
+                if _smt2_looks_like_formula(toks, pos, form_bindings):
+                    frames[len(frames) - 1].let_form_names.append(vname)
+                    frames.append(_SmtFormFrame(_FFRAME_LET_PAIR_FORM, vname, len(vals)))
+                else:
+                    var tid = _smt2_parse_term(arena, toks, pos, bindings)
+                    if pos >= len(toks) or toks[pos] != ")":
+                        raise Error("SMT-LIB2 parser: expected ')' after term let-binding")
+                    pos += 1
+                    frames[len(frames) - 1].let_term_names.append(vname)
+                    frames[len(frames) - 1].let_term_vals.append(tid)
+                continue
+            else:
+                raise Error(String("SMT-LIB2 parser: expected '(' or ')' in formula let-bindings, got '", tok, "'"))
+
         if tok == ")":
-            if len(frame_heads) == 0:
+            if len(frames) == 0:
                 raise Error("SMT-LIB2 parser: unexpected ')' in formula")
             pos += 1
-            var head = frame_heads.pop()
-            var start = frame_starts.pop()
-            var qvars = frame_qvars.pop()
+            var fr = frames.pop()
+            if fr.kind == _FFRAME_LET_PAIR_FORM:
+                if len(vals) != fr.start + 1:
+                    raise Error("SMT-LIB2 parser: formula let-binding requires 1 body")
+                continue
+            if fr.kind == _FFRAME_LET_BODY:
+                if len(vals) != fr.start + 1:
+                    raise Error("SMT-LIB2 parser: formula let-body requires 1 formula")
+                var ri = len(fr.let_restores) - 1
+                while ri >= 0:
+                    var rr = fr.let_restores[ri].copy()
+                    if rr.had_term:
+                        bindings[rr.vname] = rr.prev_term
+                    elif rr.vname in bindings:
+                        _ = bindings.pop(rr.vname)
+                    if rr.had_form:
+                        form_bindings[rr.vname] = rr.prev_form
+                    elif rr.vname in form_bindings:
+                        _ = form_bindings.pop(rr.vname)
+                    ri -= 1
+                if len(frames) == 0:
+                    return vals.pop()
+                continue
+
+            var head = fr.head
+            var start = fr.start
             var n_sub = len(vals) - start
             var items = List[Int](capacity=n_sub)
             for i in range(n_sub):
@@ -243,18 +534,53 @@ def _smt2_parse_formula(
                         acc = len(nodes) - 1
                     nid = acc
             elif head == "=>" or head == "iff":
-                if len(items) != 2:
-                    raise Error("SMT-LIB2 parser: '=>'/iff requires 2 operands")
-                nodes.append(FNode(FM_IMP if head == "=>" else FM_IFF, items[0], items[1], dummy))
+                if len(items) < 2:
+                    raise Error("SMT-LIB2 parser: '=>'/iff requires >= 2 operands")
+                if head == "=>":
+                    # Right-associative chain `(=> a b c)` == `a => (b => c)`.
+                    var acc = items[len(items) - 1]
+                    var ii = len(items) - 2
+                    while ii >= 0:
+                        nodes.append(FNode(FM_IMP, items[ii], acc, dummy))
+                        acc = len(nodes) - 1
+                        ii -= 1
+                    nid = acc
+                else:
+                    var acc = items[0]
+                    for i in range(1, len(items)):
+                        nodes.append(FNode(FM_IFF, acc, items[i], dummy))
+                        acc = len(nodes) - 1
+                    nid = acc
+            elif head == "xor" or head == "distinct_bool":
+                if len(items) < 2:
+                    raise Error("SMT-LIB2 parser: 'xor' requires >= 2 operands")
+                var acc = items[0]
+                for i in range(1, len(items)):
+                    nodes.append(FNode(FM_IFF, acc, items[i], dummy))
+                    var iff_id = len(nodes) - 1
+                    nodes.append(FNode(FM_NOT, iff_id, -1, dummy))
+                    acc = len(nodes) - 1
+                nid = acc
+            elif head == "ite":
+                if len(items) != 3:
+                    raise Error("SMT-LIB2 parser: formula 'ite' requires 3 operands")
+                # `(ite C A B)` == `(C => A) & (~C => B)`
+                nodes.append(FNode(FM_IMP, items[0], items[1], dummy))
+                var imp1 = len(nodes) - 1
+                nodes.append(FNode(FM_NOT, items[0], -1, dummy))
+                var nc = len(nodes) - 1
+                nodes.append(FNode(FM_IMP, nc, items[2], dummy))
+                var imp2 = len(nodes) - 1
+                nodes.append(FNode(FM_AND, imp1, imp2, dummy))
                 nid = len(nodes) - 1
             elif head == "forall" or head == "exists":
                 if len(items) != 1:
                     raise Error("SMT-LIB2 parser: quantifier requires 1 body")
                 var qkind = FM_FORALL if head == "forall" else FM_EXISTS
                 var acc = items[0]
-                var qi = len(qvars) - 1
+                var qi = len(fr.qvars) - 1
                 while qi >= 0:
-                    var qv = qvars[qi].copy()
+                    var qv = fr.qvars[qi].copy()
                     nodes.append(FNode(qkind, acc, -1, dummy, qv.vid, qv.vname))
                     acc = len(nodes) - 1
                     if qv.had_prev:
@@ -266,7 +592,7 @@ def _smt2_parse_formula(
             else:
                 raise Error(String("SMT-LIB2 parser: unsupported operator '", head, "'"))
             vals.append(nid)
-            if len(frame_heads) == 0:
+            if len(frames) == 0:
                 return vals.pop()
             continue
 
@@ -274,12 +600,15 @@ def _smt2_parse_formula(
             pos += 1
             if tok == "true":
                 nodes.append(FNode(FM_TRUE, -1, -1, dummy))
+                vals.append(len(nodes) - 1)
             elif tok == "false":
                 nodes.append(FNode(FM_FALSE, -1, -1, dummy))
+                vals.append(len(nodes) - 1)
+            elif tok in form_bindings:
+                vals.append(form_bindings[tok])
             else:
                 raise Error(String("SMT-LIB2 parser: unexpected atomic formula '", tok, "'"))
-            vals.append(len(nodes) - 1)
-            if len(frame_heads) == 0:
+            if len(frames) == 0:
                 return vals.pop()
             continue
 
@@ -288,16 +617,54 @@ def _smt2_parse_formula(
             raise Error("SMT-LIB2 parser: empty S-expression in formula")
         var head = toks[pos]
         pos += 1
-        if head == "not" or head == "and" or head == "or" or head == "=>" or head == "iff":
-            frame_heads.append(head)
-            frame_starts.append(len(vals))
-            frame_qvars.append(List[_SmtQuantVar]())
+        if head == "let":
+            if pos >= len(toks) or toks[pos] != "(":
+                raise Error("SMT-LIB2 parser: expected '(' binding list after 'let'")
+            pos += 1
+            frames.append(_SmtFormFrame(_FFRAME_LET_BIND, "let", len(vals)))
+            continue
+        if (
+            head == "not" or head == "and" or head == "or"
+            or head == "=>" or head == "iff" or head == "xor" or head == "ite"
+        ):
+            frames.append(_SmtFormFrame(_FFRAME_OP, head, len(vals)))
+            continue
+        if head == "=" and _smt2_looks_like_formula(toks, pos, form_bindings):
+            frames.append(_SmtFormFrame(_FFRAME_OP, "iff", len(vals)))
+            continue
+        if head == "distinct":
+            if _smt2_looks_like_formula(toks, pos, form_bindings):
+                frames.append(_SmtFormFrame(_FFRAME_OP, "distinct_bool", len(vals)))
+                continue
+            var d_terms = List[TermId]()
+            while pos < len(toks) and toks[pos] != ")":
+                d_terms.append(_smt2_parse_term(arena, toks, pos, bindings))
+            if pos >= len(toks) or toks[pos] != ")":
+                raise Error("SMT-LIB2 parser: expected ')' closing 'distinct'")
+            pos += 1
+            var dnid: Int = -1
+            for i in range(len(d_terms)):
+                for j in range(i + 1, len(d_terms)):
+                    var neq_lit = Literal(True, arena.mk_binary(SYM_EQ, d_terms[i], d_terms[j]))
+                    nodes.append(FNode(FM_LIT, -1, -1, neq_lit))
+                    var lnid = len(nodes) - 1
+                    if dnid < 0:
+                        dnid = lnid
+                    else:
+                        nodes.append(FNode(FM_AND, dnid, lnid, dummy))
+                        dnid = len(nodes) - 1
+            if dnid < 0:
+                nodes.append(FNode(FM_TRUE, -1, -1, dummy))
+                dnid = len(nodes) - 1
+            vals.append(dnid)
+            if len(frames) == 0:
+                return vals.pop()
             continue
         if head == "forall" or head == "exists":
             if pos >= len(toks) or toks[pos] != "(":
                 raise Error("SMT-LIB2 parser: expected '(' binder list")
             pos += 1
-            var qvars = List[_SmtQuantVar]()
+            var qfr = _SmtFormFrame(_FFRAME_OP, head, len(vals))
             while pos < len(toks) and toks[pos] != ")":
                 if toks[pos] != "(":
                     raise Error("SMT-LIB2 parser: expected '(' in binder")
@@ -312,11 +679,9 @@ def _smt2_parse_formula(
                 var prev_tid = bindings[vname] if had_prev else TermId(0)
                 var vid = arena.fresh_var()
                 bindings[vname] = arena.mk_var(vid)
-                qvars.append(_SmtQuantVar(vname, vid, had_prev, prev_tid))
+                qfr.qvars.append(_SmtQuantVar(vname, vid, had_prev, prev_tid))
             pos += 1  # consume `)` of binder list
-            frame_heads.append(head)
-            frame_starts.append(len(vals))
-            frame_qvars.append(qvars^)
+            frames.append(qfr^)
             continue
 
         # Atomic comparison: <=, <, >=, >, =
@@ -340,7 +705,7 @@ def _smt2_parse_formula(
             raise Error(String("SMT-LIB2 parser: unsupported predicate '", head, "'"))
         nodes.append(FNode(FM_LIT, -1, -1, lit))
         vals.append(len(nodes) - 1)
-        if len(frame_heads) == 0:
+        if len(frames) == 0:
             return vals.pop()
 
 

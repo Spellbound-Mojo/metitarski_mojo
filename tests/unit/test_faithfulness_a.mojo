@@ -24,7 +24,10 @@ from metitarski import (
 )
 from metitarski.kbo import sym_weight, sym_subterm_coeff, sym_precedence
 from metitarski.arith import lower_rfrac, spoly_to_term, LIT_KEEP, LIT_TRUE, LIT_FALSE
-from metitarski.formula import FNode, FM_LIT, FM_AND, FM_OR, skolemize_and_cnf
+from metitarski.formula import (
+    FNode, FM_LIT, FM_AND, FM_OR, FM_IFF, FM_FORALL,
+    skolemize_and_cnf, split_goal_formula,
+)
 from metitarski.waiting import WaitingQueue, clause_priority_weight, DEFAULT_MAX_WEIGHT
 from metitarski.tptp import (
     format_tstp_proof, parse_smt2_conjecture, format_smt2_clauses,
@@ -325,6 +328,120 @@ def test_round2_arith_ground_policy_and_type_preds() raises:
     print("  [PASS] Round-2 #2, #3, #8, #11: Type preds, non-ground arith policy, skip_piecewise, ground_only")
 
 
+def test_round3_power_flags_split_goal_miniscoping_and_parsers() raises:
+    # 1. Item #1 (`Poly.sml:139-145, 185`): power term flags (`x^2` pure poly, `x^(-2)` has_div,
+    #    `x^(1/2)` and `2^x` have has_special).
+    var a1 = TermArena()
+    var x = a1.fresh_skolem("x")
+    var x_sq = a1.mk_binary(SYM_POW, x, a1.mk_int(2))
+    var x_neg2 = a1.mk_binary(SYM_POW, x, a1.mk_int(-2))
+    var x_half = a1.mk_binary(SYM_POW, x, a1.mk_frac(1, 2))
+    var two_pow_x = a1.mk_binary(SYM_POW, a1.mk_int(2), x)
+    assert_true(a1.is_pure_poly_term(x_sq))
+    assert_false(a1.has_div(x_sq))
+    assert_false(a1.has_special(x_sq))
+    assert_true(a1.has_div(x_neg2))
+    assert_false(a1.has_special(x_neg2))
+    assert_false(a1.is_pure_poly_term(x_neg2))
+    assert_true(a1.has_special(x_half))
+    assert_false(a1.is_pure_poly_term(x_half))
+    assert_true(a1.has_special(two_pow_x))
+    assert_false(a1.is_pure_poly_term(two_pow_x))
+
+    # 2. Item #5 (`Formula.sml:585-609`, `Tptp.sml:1601`): goal splitting splits conjunctive
+    #    and `<=>` conjectures into independent subgoals!
+    var a2 = TermArena()
+    var dummy = Literal(False, 0)
+    var vx = a2.fresh_var()
+    var tvx = a2.mk_var(vx)
+    var l_a = Literal(False, a2.mk_binary(SYM_LE, a2.mk_int(0), tvx))
+    var l_b = Literal(False, a2.mk_binary(SYM_LE, tvx, a2.mk_int(1)))
+    var nodes = List[FNode]()
+    nodes.append(FNode(FM_LIT, -1, -1, l_a))
+    nodes.append(FNode(FM_LIT, -1, -1, l_b))
+    nodes.append(FNode(FM_AND, 0, 1, dummy))
+    nodes.append(FNode(FM_FORALL, 2, -1, dummy, vx, "X"))
+    var sgs = split_goal_formula(nodes, 3)
+    assert_equal(len(sgs), 2)
+    # `<=>` splits into `A => B` and `B => A`
+    nodes.append(FNode(FM_IFF, 0, 1, dummy))
+    var iff_nid = len(nodes) - 1
+    var iff_sgs = split_goal_formula(nodes, iff_nid)
+    assert_equal(len(iff_sgs), 2)
+
+    # Also test `parse_tptp_file` populates `subgoal_clauses` for multi-subgoal conjecture!
+    with open("/tmp/mt_split_goal.tptp", "w") as f:
+        f.write("fof(sg_conj, conjecture, ! [X] : (0 <= X^2 & 0 <= X^2 + 1)).\n")
+    var a2f = TermArena()
+    var prob_sg = parse_tptp_file(a2f, "/tmp/mt_split_goal.tptp", tptp_root="/tmp")
+    assert_equal(len(prob_sg.subgoal_clauses), 2)
+
+    # 3. Item #7 (`Poly.sml:533-534, 557`): non-`<=`/non-`=` predicate arguments are simplified!
+    var a3 = TermArena()
+    var sx = a3.fresh_skolem("x")
+    var psym = a3.intern_sym("custom_p")
+    var arg_expr = a3.mk_binary(SYM_ADD, sx, a3.mk_int(0))
+    var plit = Literal(False, a3.mk_unary(psym, arg_expr))
+    var sres = simplify_literal_arith(a3, plit)
+    assert_equal(sres[0], LIT_KEEP)
+    assert_equal(a3.arg(sres[1].atom, 0), sx)
+
+    # 4. Item #8a (`Normalize.sml`): miniscoping drops vacuous quantifiers & restricts Skolem args!
+    #    Negated `! [X] : ? [Y] : (Y <= 1)` -> `? [X] : ! [Y] : ~(Y <= 1)` (wait: let's test
+    #    conjecture `? [X] : (0 <= X | ! [Y] : (Y <= 1))` negated:
+    #    `! [X] : (~(0 <= X) & ? [Y] : ~(Y <= 1))` -> `Y` does NOT depend on `X`, so Skolem for `Y`
+    #    MUST be 0-ary constant, NOT unary `sko_Y(X)`!)
+    var a4 = TermArena()
+    var p_mini = parse_tptp_conjecture(
+        a4,
+        "fof(mini_sk, conjecture, ? [X] : ((0 <= X) | (! [Y] : (Y <= 1)))).",
+    )
+    # Clause 1 is `~(sko_Y <= 1)` where `sko_Y` is 0-ary (ground!), NOT `sko_Y(X)`!
+    var found_ground_sko_y = False
+    for ci in range(len(p_mini[1])):
+        for li in range(len(p_mini[1][ci])):
+            var at = p_mini[1][ci][li].atom
+            if a4.is_ground(at) and a4.has_skolem_const(at):
+                found_ground_sko_y = True
+    assert_true(found_ground_sko_y)
+
+    # 5. Item #8b (`Tptp.sml`): rare FOF connectives `<~>`, `~&`, `~|`, and reverse implication `<=`
+    var a5 = TermArena()
+    var p_xor = parse_tptp_conjecture(a5, "fof(c_xor, conjecture, ! [X] : ((0 <= X) <~> (X < 0))).")
+    assert_true(len(p_xor[1]) >= 2)
+    var p_nand = parse_tptp_conjecture(a5, "fof(c_nand, conjecture, ! [X] : ((X < 0) ~& (1 <= X))).")
+    assert_true(len(p_nand[1]) >= 1)
+    var p_nor = parse_tptp_conjecture(a5, "fof(c_nor, conjecture, ! [X] : ((X < 0) ~| (X < -1))).")
+    assert_true(len(p_nor[1]) >= 1)
+    # Reverse implication `<=` between formulas: `(0 <= X) <= (1 <= X)` == `(1 <= X) => (0 <= X)`!
+    var p_rimp = parse_tptp_conjecture(a5, "fof(c_rimp, conjecture, ! [X] : ((0 <= X) <= (1 <= X))).")
+    assert_equal(len(p_rimp[1]), 2)  # negated: `(1 <= sko) & ~(0 <= sko)`
+
+    # 6. Item #8c (`SMTLIB.sml`): `let` (term & formula), `distinct`, `ite`, `xor`, boolean `=`
+    var a6 = TermArena()
+    var smt_rich = """
+    (set-logic QF_NRA)
+    (declare-const x Real)
+    (declare-const y Real)
+    (assert (let ((z (+ x 1)) (b (<= x 0)))
+              (and (ite b (<= z 1) (> z 1))
+                   (distinct x y (+ x 2))
+                   (xor (<= x 0) (> x 0))
+                   (= (<= x 0) b))))
+    (check-sat)
+    """
+    var smt_p = parse_smt2_conjecture(a6, smt_rich, "smt_rich")
+    assert_true(len(smt_p.goal_clauses) >= 5)
+    # Term-level `let`: `(assert (<= (let ((u (+ x 1))) (* u u)) 0))`
+    var smt_tlet = """
+    (declare-const x Real)
+    (assert (<= (let ((u (+ x 1))) (* u u)) 0))
+    """
+    var smt_tp = parse_smt2_conjecture(a6, smt_tlet, "smt_tlet")
+    assert_equal(len(smt_tp.goal_clauses), 1)
+    print("  [PASS] Round-3 #1, #5, #7-arith, #8: Power flags, splitGoal, pred arg simp, miniscoping, TPTP & SMT2 connectives/let")
+
+
 def main() raises:
     print("=== MetiTarski Track A Faithfulness Tests ===")
     test_item2_kbo_and_atom_to_terms()
@@ -333,4 +450,5 @@ def main() raises:
     test_item8_tptp_tstp_smt2()
     test_round2_skolem_definitional_cnf_and_transitive_includes()
     test_round2_arith_ground_policy_and_type_preds()
+    test_round3_power_flags_split_goal_miniscoping_and_parsers()
     print("=== ALL TRACK A FAITHFULNESS TESTS PASSED ===")

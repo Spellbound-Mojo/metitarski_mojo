@@ -563,6 +563,19 @@ def _simplify_literal_arith_once(
         return (LIT_KEEP, lit.copy())
 
     if sym != SYM_LE and sym != SYM_EQ:
+        # MetiTarski `Poly.sml:533-534, 557`: simplify polynomial arguments of other predicates
+        # (e.g., `interval(...)`, unexpanded `lgen(...)`, or user predicates `p(2*x - x)`).
+        if ar > 0:
+            var new_args = List[TermId](capacity=ar)
+            var changed = False
+            for ai in range(ar):
+                var old_a = arena.arg(atom, ai)
+                var new_a = _simp_term_independent(arena, old_a, extra)
+                if new_a != old_a:
+                    changed = True
+                new_args.append(new_a)
+            if changed:
+                return (LIT_KEEP, Literal(lit.negated, arena.mk_app(sym, new_args)))
         return (LIT_KEEP, lit.copy())
 
     # Fast MetiTarski `simp_rel_zero` pass (`exp(t) <= 0`, `ln(t) = 0`, `sqrt(t) >= 0`, `t*r <= 0`, ...).
