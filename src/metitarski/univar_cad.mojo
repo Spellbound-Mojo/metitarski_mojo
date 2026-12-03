@@ -26,6 +26,7 @@ from .term import (
     SYM_SUB, SYM_LE, SYM_EQ, SYM_PI,
 )
 from .clause import Literal
+from .formula import rational_to_f64
 from .arith import lower_rfrac, SPoly
 
 
@@ -317,8 +318,8 @@ def _eval_coeffs_interval_f64(coeffs: List[Rational], lo: Rational, hi: Rational
     var n = len(coeffs)
     if n == 0:
         return 0
-    var xl_opt = _rat_to_f64(lo)
-    var xh_opt = _rat_to_f64(hi)
+    var xl_opt = rational_to_f64(lo)
+    var xh_opt = rational_to_f64(hi)
     if not xl_opt or not xh_opt:
         return 0
     var x_lo = xl_opt.value()
@@ -327,7 +328,7 @@ def _eval_coeffs_interval_f64(coeffs: List[Rational], lo: Rational, hi: Rational
     var dx_hi = abs(x_hi) * 1.0e-12 + 1.0e-300
     x_lo -= dx_lo
     x_hi += dx_hi
-    var ct_opt = _rat_to_f64(coeffs[n - 1])
+    var ct_opt = rational_to_f64(coeffs[n - 1])
     if not ct_opt:
         return 0
     var ct = ct_opt.value()
@@ -353,7 +354,7 @@ def _eval_coeffs_interval_f64(coeffs: List[Rational], lo: Rational, hi: Rational
             m_hi = p3
         if p4 > m_hi:
             m_hi = p4
-        var ci_opt = _rat_to_f64(coeffs[i])
+        var ci_opt = rational_to_f64(coeffs[i])
         if not ci_opt or isnan(m_lo) or isinf(m_lo) or isnan(m_hi) or isinf(m_hi):
             return 0
         var ci = ci_opt.value()
@@ -642,30 +643,6 @@ def decide_univariate_rcf(
 # ---- Phase C Gap 19: Nonlinear Branch-and-Prune Multivariate ICP (`IntvlsFP.sml`) ----
 
 
-def _int_to_f64(a: Integer) -> Optional[Float64]:
-    try:
-        return Float64(Int(a))
-    except:
-        try:
-            var v = Float64(String(a))
-            if isnan(v) or isinf(v):
-                return None
-            return v
-        except:
-            return None
-
-
-def _rat_to_f64(r: Rational) -> Optional[Float64]:
-    var nf = _int_to_f64(r.numerator())
-    var df = _int_to_f64(r.denominator())
-    if not nf or not df or df.value() == 0.0:
-        return None
-    var v = nf.value() / df.value()
-    if isnan(v) or isinf(v):
-        return None
-    return v
-
-
 def _f64_iv_add(a: Tuple[Float64, Float64], b: Tuple[Float64, Float64]) -> Tuple[Float64, Float64]:
     var lo = a[0] + b[0]
     var hi = a[1] + b[1]
@@ -724,36 +701,6 @@ def _f64_iv_pow(a: Tuple[Float64, Float64], exp: Int) -> Tuple[Float64, Float64]
     return acc
 
 
-def _eval_spoly_f64_iv(
-    p: SPoly,
-    var_ivs: Dict[TermId, Tuple[Float64, Float64]],
-) -> Optional[Tuple[Float64, Float64]]:
-    """Sound outward-rounded Float64 interval enclosure of multivariate `SPoly` over `var_ivs`."""
-    var acc: Tuple[Float64, Float64] = (0.0, 0.0)
-    for ti in range(len(p.terms)):
-        ref t = p.terms[ti]
-        var cf_opt = _rat_to_f64(t.coeff)
-        if not cf_opt:
-            return None
-        var cf = cf_opt.value()
-        var dc = abs(cf) * 1.0e-12 + 1.0e-300
-        var term_iv: Tuple[Float64, Float64] = (cf - dc, cf + dc)
-        for fi in range(len(t.mono.factors)):
-            var aid = t.mono.factors[fi].atom
-            var ex = t.mono.factors[fi].exp
-            var iv_opt = var_ivs.get(aid)
-            if not iv_opt:
-                return None
-            var pw = _f64_iv_pow(iv_opt.value(), ex)
-            term_iv = _f64_iv_mul(term_iv, pw)
-            if isnan(term_iv[0]) or isinf(term_iv[0]) or isnan(term_iv[1]) or isinf(term_iv[1]):
-                return None
-        acc = _f64_iv_add(acc, term_iv)
-        if isnan(acc[0]) or isinf(acc[0]) or isnan(acc[1]) or isinf(acc[1]):
-            return None
-    return acc
-
-
 def _eval_spoly_exact_rat(p: SPoly, model_tid: Dict[TermId, Rational]) raises -> Optional[Rational]:
     var acc = Rational(0)
     for ti in range(len(p.terms)):
@@ -795,19 +742,6 @@ struct _MultiLit(Copyable, Movable):
         self.negated = copy.negated
 
 
-def _bap_lit_provably_false(lit: _MultiLit, iv: Tuple[Float64, Float64]) -> Bool:
-    if lit.sym == SYM_LE:
-        if not lit.negated:
-            return iv[0] > 0.0
-        else:
-            return iv[1] <= 0.0
-    else:
-        if not lit.negated:
-            return iv[0] > 0.0 or iv[1] < 0.0
-        else:
-            return iv[0] == 0.0 and iv[1] == 0.0
-
-
 struct _F64Term(Copyable, Movable):
     var c_lo: Float64
     var c_hi: Float64
@@ -847,7 +781,7 @@ def _compile_f64_lit(lit: _MultiLit, tid_to_idx: Dict[TermId, Int]) -> Optional[
     var terms = List[_F64Term](capacity=len(lit.poly.terms))
     for ti in range(len(lit.poly.terms)):
         ref t = lit.poly.terms[ti]
-        var cf_opt = _rat_to_f64(t.coeff)
+        var cf_opt = rational_to_f64(t.coeff)
         if not cf_opt:
             return None
         var cf = cf_opt.value()
@@ -1017,8 +951,8 @@ def bap_multivar_icp(
     var root_lo = List[Float64](capacity=d)
     var root_hi = List[Float64](capacity=d)
     for i in range(d):
-        var fl_opt = _rat_to_f64(init_lo[i])
-        var fh_opt = _rat_to_f64(init_hi[i])
+        var fl_opt = rational_to_f64(init_lo[i])
+        var fh_opt = rational_to_f64(init_hi[i])
         if not fl_opt or not fh_opt:
             return (CAD_UNKNOWN, None)
         var fl = fl_opt.value()

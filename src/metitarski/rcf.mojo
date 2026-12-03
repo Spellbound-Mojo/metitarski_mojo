@@ -70,23 +70,53 @@ struct RCFStats(Copyable, Movable):
         self.min_ns = 0
 
 
-def _collect_ground_atoms(arena: TermArena, tid: TermId, mut syms: Dict[SymId, Bool]):
-    """Collect all 0-ary constant symbols (Skolems and `pi`) occurring in ground term `tid`."""
-    var stack: List[TermId] = [tid]
-    var seen = Dict[TermId, Bool]()
-    while len(stack) > 0:
-        var cur = stack.pop()
-        if cur in seen:
-            continue
-        seen[cur] = True
-        ref node = arena.nodes[Int(cur)]
-        if node.kind == KIND_APP:
-            if node.arity == 0:
-                syms[node.sym] = True
-            else:
-                var start = Int(node.data)
-                for i in range(Int(node.arity)):
-                    stack.append(arena.arg_pool[start + i])
+def _pi_bounds_7() raises -> Tuple[Rational, Rational]:
+    """7-digit sound rational interval `(3.1415926, 3.1415927)` enclosing `pi`."""
+    return (
+        Rational(Integer("31415926"), Integer("10000000")),
+        Rational(Integer("31415927"), Integer("10000000")),
+    )
+
+
+def _pi_bounds_14() raises -> Tuple[Rational, Rational]:
+    """14-digit sound rational interval `(3.14159265358979, 3.14159265358980)` enclosing `pi`."""
+    return (
+        Rational(Integer("314159265358979"), Integer("100000000000000")),
+        Rational(Integer("314159265358980"), Integer("100000000000000")),
+    )
+
+
+def _assert_pi_bounds_z3(ctx: Z3Context, mut solver: Z3Solver, pi_ast: Z3Ast, tight: Bool = False) raises:
+    """Assert strict sound rational bounds `lo < pi_ast < hi` into a Z3 solver."""
+    var bounds = _pi_bounds_14() if tight else _pi_bounds_7()
+    solver.assert_formula(ctx.mk_lt(ctx.mk_real(bounds[0]), pi_ast))
+    solver.assert_formula(ctx.mk_lt(pi_ast, ctx.mk_real(bounds[1])))
+
+
+def _build_nlsat_tactic(
+    ctx: Z3Context,
+    factor: Bool,
+    quick: Bool = False,
+    with_min_mag: Bool = True,
+) raises -> Z3Tactic:
+    """Build MetiTarski 2.4's `nlsat` preprocessing + solving tactic pipeline (`SMT.sml:543-606`)."""
+    var p = Z3Params(ctx)
+    if quick:
+        p.set_uint("max_conflicts", 3)
+    p.set_bool("factor", factor)
+    if with_min_mag:
+        p.set_uint("min_mag", 256)
+    p.set_uint("seed", 0)
+    return (
+        Z3Tactic("simplify", ctx)
+        .and_then(Z3Tactic("purify-arith", ctx))
+        .and_then(Z3Tactic("propagate-values", ctx))
+        .and_then(Z3Tactic("elim-term-ite", ctx))
+        .and_then(Z3Tactic("solve-eqs", ctx))
+        .and_then(Z3Tactic("simplify", ctx))
+        .and_then(Z3Tactic("tseitin-cnf", ctx))
+        .and_then(Z3Tactic("nlsat", ctx).with_params(p))
+    )
 
 
 def _eval_term_rat_memo(
@@ -543,7 +573,7 @@ def _has_explicit_pi_interval(mut arena: TermArena, clauses: List[List[Literal]]
         if psym != SYM_LE and (psym != SYM_EQ or lit.negated):
             continue
         var csyms = Dict[SymId, Bool]()
-        _collect_ground_atoms(arena, lit.atom, csyms)
+        arena.collect_ground_syms(lit.atom, csyms)
         if len(csyms) != 1 or SYM_PI not in csyms:
             continue
         var sub: List[List[Literal]] = [cl.copy()]
@@ -772,8 +802,9 @@ def _icp_and_sturm_check_unsat(
     # Sound post-pass: tight rational brackets for `x^2 = q` (e.g. `S2^2 = 2`, `S2 >= 0`),
     # 2-var linear propagation (`X <= pi/2 - 1e-7`), and `x^2 = a*y + c` (`SP^2 = 1 + X`)!
     var pi_tid = arena.mk_const(SYM_PI)
-    var pi_lo_r = Rational(Integer("31415926"), Integer("10000000"))
-    var pi_hi_r = Rational(Integer("31415927"), Integer("10000000"))
+    var pi_b7 = _pi_bounds_7()
+    var pi_lo_r = pi_b7[0]
+    var pi_hi_r = pi_b7[1]
     var pi_has_explicit = (pi_tid in boxes) and boxes[pi_tid].has_lo and boxes[pi_tid].has_hi
 
     for i in range(len(eq_sq_consts)):
@@ -943,7 +974,7 @@ def _probe_icp_box_sat(
     for i in range(len(clauses)):
         ref cl = clauses[i]
         for j in range(len(cl)):
-            _collect_ground_atoms(arena, cl[j].atom, syms)
+            arena.collect_ground_syms(cl[j].atom, syms)
     if len(syms) == 0 or len(syms) > 8:
         return None
 
@@ -956,7 +987,8 @@ def _probe_icp_box_sat(
 
     var sym_list = List[SymId](capacity=len(syms))
     var sym_pts = List[List[Rational]](capacity=len(syms))
-    var pi_rat = Rational(Integer("3141592653589795"), Integer("1000000000000000"))
+    var pi_b14 = _pi_bounds_14()
+    var pi_rat = (pi_b14[0] + pi_b14[1]) / Rational(2)
     for sid in syms:
         sym_list.append(sid)
         var has_explicit_pi_box = (sid == SYM_PI) and (sid in sym_boxes) and sym_boxes[sid].has_lo and sym_boxes[sid].has_hi
@@ -1161,66 +1193,17 @@ struct RCFEngine(Movable):
         if quick:
             if is_univariate:
                 if not self._z3_tac_univ_quick:
-                    var p = Z3Params(ctx)
-                    p.set_uint("max_conflicts", 3)
-                    p.set_bool("factor", False)
-                    p.set_uint("min_mag", 256)
-                    p.set_uint("seed", 0)
-                    var t = Z3Tactic("simplify", ctx)
-                        .and_then(Z3Tactic("purify-arith", ctx))
-                        .and_then(Z3Tactic("propagate-values", ctx))
-                        .and_then(Z3Tactic("elim-term-ite", ctx))
-                        .and_then(Z3Tactic("solve-eqs", ctx))
-                        .and_then(Z3Tactic("simplify", ctx))
-                        .and_then(Z3Tactic("tseitin-cnf", ctx))
-                        .and_then(Z3Tactic("nlsat", ctx).with_params(p))
-                    self._z3_tac_univ_quick = t^
+                    self._z3_tac_univ_quick = _build_nlsat_tactic(ctx, factor=False, quick=True, with_min_mag=True)
                 return self._z3_tac_univ_quick.value().copy()
             if not self._z3_tac_multiv_quick:
-                var p = Z3Params(ctx)
-                p.set_uint("max_conflicts", 3)
-                p.set_bool("factor", True)
-                p.set_uint("min_mag", 256)
-                p.set_uint("seed", 0)
-                var t = Z3Tactic("simplify", ctx)
-                    .and_then(Z3Tactic("purify-arith", ctx))
-                    .and_then(Z3Tactic("propagate-values", ctx))
-                    .and_then(Z3Tactic("elim-term-ite", ctx))
-                    .and_then(Z3Tactic("solve-eqs", ctx))
-                    .and_then(Z3Tactic("simplify", ctx))
-                    .and_then(Z3Tactic("tseitin-cnf", ctx))
-                    .and_then(Z3Tactic("nlsat", ctx).with_params(p))
-                self._z3_tac_multiv_quick = t^
+                self._z3_tac_multiv_quick = _build_nlsat_tactic(ctx, factor=True, quick=True, with_min_mag=True)
             return self._z3_tac_multiv_quick.value().copy()
         if is_univariate:
             if not self._z3_tac_univ:
-                var p = Z3Params(ctx)
-                p.set_bool("factor", False)
-                p.set_uint("min_mag", 256)
-                p.set_uint("seed", 0)
-                var t = Z3Tactic("simplify", ctx)
-                    .and_then(Z3Tactic("purify-arith", ctx))
-                    .and_then(Z3Tactic("propagate-values", ctx))
-                    .and_then(Z3Tactic("elim-term-ite", ctx))
-                    .and_then(Z3Tactic("solve-eqs", ctx))
-                    .and_then(Z3Tactic("simplify", ctx))
-                    .and_then(Z3Tactic("tseitin-cnf", ctx))
-                    .and_then(Z3Tactic("nlsat", ctx).with_params(p))
-                self._z3_tac_univ = t^
+                self._z3_tac_univ = _build_nlsat_tactic(ctx, factor=False, quick=False, with_min_mag=True)
             return self._z3_tac_univ.value().copy()
         if not self._z3_tac_multiv:
-            var p = Z3Params(ctx)
-            p.set_bool("factor", True)
-            p.set_uint("seed", 0)
-            var t = Z3Tactic("simplify", ctx)
-                .and_then(Z3Tactic("purify-arith", ctx))
-                .and_then(Z3Tactic("propagate-values", ctx))
-                .and_then(Z3Tactic("elim-term-ite", ctx))
-                .and_then(Z3Tactic("solve-eqs", ctx))
-                .and_then(Z3Tactic("simplify", ctx))
-                .and_then(Z3Tactic("tseitin-cnf", ctx))
-                .and_then(Z3Tactic("nlsat", ctx).with_params(p))
-            self._z3_tac_multiv = t^
+            self._z3_tac_multiv = _build_nlsat_tactic(ctx, factor=True, quick=False, with_min_mag=False)
         return self._z3_tac_multiv.value().copy()
 
     def _record_model(mut self, var m: Dict[SymId, Rational]):
@@ -1284,6 +1267,69 @@ struct RCFEngine(Movable):
                 return True
         return False
 
+    def _finish_unsat(mut self, ckey: String, clauses: List[List[Literal]]) -> UInt8:
+        self._record_cache(ckey, RCF_UNSAT)
+        self._record_unsat_core(clauses)
+        return RCF_UNSAT
+
+    def _mk_z3_const_map(
+        self,
+        ctx: Z3Context,
+        mut solver: Z3Solver,
+        sym_list: List[SymId],
+        inject_pi: Bool,
+        tight_pi: Bool = False,
+    ) raises -> Dict[SymId, Z3Ast]:
+        """Create Z3 Real constants for `sym_list` and optionally assert sound `pi` bounds."""
+        var const_map = Dict[SymId, Z3Ast]()
+        for si in range(len(sym_list)):
+            var sid = sym_list[si]
+            var ct = ctx.mk_real_const(String("c_", Int(sid)))
+            const_map[sid] = ct
+            if sid == SYM_PI and inject_pi:
+                _assert_pi_bounds_z3(ctx, solver, ct, tight=tight_pi)
+        return const_map^
+
+    def _assert_ground_clauses_z3(
+        mut self,
+        arena: TermArena,
+        ctx: Z3Context,
+        mut solver: Z3Solver,
+        clauses: List[List[Literal]],
+        const_map: Dict[SymId, Z3Ast],
+    ) raises -> UInt8:
+        """Translate and assert ground polynomial clauses into `solver`.
+
+        Returns `0` (asserted), `1` (empty clause encountered -> UNSAT), or `2` (untranslatable).
+        """
+        for i in range(len(clauses)):
+            ref cl = clauses[i]
+            if len(cl) == 0:
+                return 1
+            var z3_lits = List[Z3Ast](capacity=len(cl))
+            for j in range(len(cl)):
+                ref lit = cl[j]
+                if not arena.is_app(lit.atom):
+                    self.stats.smt_unknowns += 1
+                    return 2
+                var psym = arena.nodes[Int(lit.atom)].sym
+                if psym != SYM_LE and psym != SYM_EQ:
+                    self.stats.smt_unknowns += 1
+                    return 2
+                var lt_opt = self._translate_term(arena, arena.arg(lit.atom, 0), ctx, const_map)
+                var rt_opt = self._translate_term(arena, arena.arg(lit.atom, 1), ctx, const_map)
+                if not lt_opt or not rt_opt:
+                    self.stats.smt_unknowns += 1
+                    return 2
+                var atom_t = (
+                    ctx.mk_le(lt_opt.value(), rt_opt.value())
+                    if psym == SYM_LE
+                    else ctx.mk_eq(lt_opt.value(), rt_opt.value())
+                )
+                z3_lits.append(ctx.mk_not(atom_t) if lit.negated else atom_t)
+            solver.assert_formula(z3_lits[0] if len(z3_lits) == 1 else ctx.mk_or(z3_lits))
+        return 0
+
     def _translate_term(
         self,
         arena: TermArena,
@@ -1292,77 +1338,261 @@ struct RCFEngine(Movable):
         const_map: Dict[SymId, Z3Ast],
     ) raises -> Optional[Z3Ast]:
         """Iterative translation of ground polynomial term to `z3_mojo.Ast`."""
-        var memo = Dict[TermId, Z3Ast]()
-        var work: List[Tuple[TermId, Bool]] = [(root, False)]
-        while len(work) > 0:
-            var item = work.pop()
-            var cur = item[0]
-            var visited = item[1]
-            if cur in memo:
-                continue
-            ref node = arena.nodes[Int(cur)]
-            if node.kind == KIND_RAT:
-                memo[cur] = ctx.mk_real(arena.rat_value(cur))
-                continue
-            if node.kind == KIND_VAR:
-                return None
-            var sym = node.sym
-            var arity = Int(node.arity)
-            if arity == 0:
-                var found = const_map.get(sym)
-                if case .Some(ct) = found:
-                    memo[cur] = ct
-                    continue
-                return None
-            if not visited:
-                work.append((cur, True))
-                var start = Int(node.data)
-                for i in range(arity - 1, -1, -1):
-                    work.append((arena.arg_pool[start + i], False))
-                continue
-            var start = Int(node.data)
-            if sym == SYM_NEG and arity == 1:
-                memo[cur] = ctx.mk_neg(memo[arena.arg_pool[start]])
-            elif sym == SYM_ADD and arity == 2:
-                memo[cur] = ctx.mk_add(memo[arena.arg_pool[start]], memo[arena.arg_pool[start + 1]])
-            elif sym == SYM_SUB and arity == 2:
-                memo[cur] = ctx.mk_sub(memo[arena.arg_pool[start]], memo[arena.arg_pool[start + 1]])
-            elif sym == SYM_MUL and arity == 2:
-                memo[cur] = ctx.mk_mul(memo[arena.arg_pool[start]], memo[arena.arg_pool[start + 1]])
-            elif sym == SYM_POW and arity == 2:
-                var exp_id = arena.arg_pool[start + 1]
-                if not arena.is_rat(exp_id):
-                    return None
-                var er = arena.rat_value(exp_id)
-                if er.denominator() != Integer(1):
-                    return None
-                var ei = Int(er.numerator())
-                if ei < 0 or ei > 4096:
-                    return None
-                if ei == 0:
-                    memo[cur] = ctx.mk_real(1)
+        return self._translate_term_with_vars(arena, root, ctx, const_map, Dict[VarId, Z3Ast]())
+
+    def _try_univar_cad(
+        mut self,
+        mut arena: TermArena,
+        clauses: List[List[Literal]],
+        work_clauses: List[List[Literal]],
+        elim_defs: List[Tuple[SymId, TermId]],
+        s0: SymId,
+        sym_boxes: Dict[SymId, _Interval],
+        inject_pi_fallback: Bool,
+        pi_lo: Rational,
+        pi_hi: Rational,
+        ckey: String,
+    ) raises -> UInt8:
+        """Tier 1.5: Complete exact multi-polynomial univariate CAD (`Sturm.sml` + `RealAlg.sml`)."""
+        var bx = sym_boxes[s0].copy() if s0 in sym_boxes else _Interval()
+        if s0 == SYM_PI and inject_pi_fallback:
+            bx.tighten_lo(pi_lo, True)
+            bx.tighten_hi(pi_hi, True)
+        var t_cad0 = perf_counter_ns()
+        var cad_res = decide_univariate_rcf(
+            arena, work_clauses, s0,
+            bx.has_lo, bx.lo, bx.lo_strict,
+            bx.has_hi, bx.hi, bx.hi_strict,
+            max_deg=20,
+        )
+        self.stats.cad_ns += Int(perf_counter_ns() - t_cad0)
+        if cad_res[0] == CAD_UNSAT:
+            self.stats.sturm_unsats += 1
+            return self._finish_unsat(ckey, clauses)
+        if cad_res[0] == CAD_SAT:
+            if case .Some(qv) = cad_res[1]:
+                var m = Dict[SymId, Rational]()
+                m[s0] = qv
+                if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, m):
+                    self._record_model(m^)
+            self._record_cache(ckey, RCF_SAT)
+            return RCF_SAT
+        return RCF_UNKNOWN
+
+    def _try_pi_proj_cad(
+        mut self,
+        mut arena: TermArena,
+        clauses: List[List[Literal]],
+        work_clauses: List[List[Literal]],
+        elim_defs: List[Tuple[SymId, TermId]],
+        x_sym: SymId,
+        sym_boxes: Dict[SymId, _Interval],
+        pi_lo: Rational,
+        pi_hi: Rational,
+        ckey: String,
+    ) raises -> UInt8:
+        """Tier 1.55: Sound `pi`-projection into 1D CAD for `(X, pi)` queries."""
+        var x_only = List[List[Literal]](capacity=len(work_clauses))
+        for ci in range(len(work_clauses)):
+            var cl_syms = Dict[SymId, Bool]()
+            for li in range(len(work_clauses[ci])):
+                arena.collect_ground_syms(work_clauses[ci][li].atom, cl_syms)
+            if SYM_PI not in cl_syms:
+                x_only.append(work_clauses[ci].copy())
+        if len(x_only) == 0:
+            return RCF_UNKNOWN
+        var bx = sym_boxes[x_sym].copy() if x_sym in sym_boxes else _Interval()
+        var t_cadp = perf_counter_ns()
+        var pcad = decide_univariate_rcf(
+            arena, x_only, x_sym,
+            bx.has_lo, bx.lo, bx.lo_strict,
+            bx.has_hi, bx.hi, bx.hi_strict,
+            max_deg=20,
+        )
+        self.stats.cad_ns += Int(perf_counter_ns() - t_cadp)
+        if pcad[0] == CAD_UNSAT:
+            self.stats.sturm_unsats += 1
+            return self._finish_unsat(ckey, clauses)
+        if pcad[0] == CAD_SAT:
+            if case .Some(qv) = pcad[1]:
+                var m = Dict[SymId, Rational]()
+                m[x_sym] = qv
+                if SYM_PI in sym_boxes and sym_boxes[SYM_PI].has_lo and sym_boxes[SYM_PI].has_hi:
+                    m[SYM_PI] = (sym_boxes[SYM_PI].lo + sym_boxes[SYM_PI].hi) / Rational(2)
                 else:
-                    var base = memo[arena.arg_pool[start]]
-                    var acc = base
-                    var has_acc = False
-                    var p = base
-                    var e = ei
-                    while e > 0:
-                        if (e & 1) != 0:
-                            if not has_acc:
-                                acc = p
-                                has_acc = True
-                            else:
-                                acc = ctx.mk_mul(acc, p)
-                        e >>= 1
-                        if e > 0:
-                            p = ctx.mk_mul(p, p)
-                    memo[cur] = acc
+                    m[SYM_PI] = (pi_lo + pi_hi) / Rational(2)
+                if _model_satisfies_clauses(arena, work_clauses, m):
+                    if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, m):
+                        self._record_model(m^)
+                    self._record_cache(ckey, RCF_SAT)
+                    return RCF_SAT
+        return RCF_UNKNOWN
+
+    def _try_univ_relax_sat(
+        mut self,
+        mut arena: TermArena,
+        clauses: List[List[Literal]],
+        work_clauses: List[List[Literal]],
+        elim_defs: List[Tuple[SymId, TermId]],
+        sym_list: List[SymId],
+        sym_tids: List[TermId],
+        ckey: String,
+    ) raises -> UInt8:
+        """Tier 1.6: Univariate relaxation SAT filter (`RCF.sml:408-445` `univ_relax_fm`)."""
+        var collapsed = _collapse_to_single_sym(arena, work_clauses, sym_tids[0])
+        var u_res = decide_univariate_rcf(
+            arena, collapsed, sym_list[0],
+            False, Rational(0), False, False, Rational(0), False,
+            max_deg=12,
+        )
+        if u_res[0] == CAD_SAT:
+            if case .Some(qv) = u_res[1]:
+                var m = Dict[SymId, Rational]()
+                for si in range(len(sym_list)):
+                    m[sym_list[si]] = qv
+                if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, m):
+                    self.stats.model_hits += 1
+                    self._record_model(m^)
+            self._record_cache(ckey, RCF_SAT)
+            return RCF_SAT
+        return RCF_UNKNOWN
+
+    def _try_bap_icp(
+        mut self,
+        mut arena: TermArena,
+        clauses: List[List[Literal]],
+        work_clauses: List[List[Literal]],
+        elim_defs: List[Tuple[SymId, TermId]],
+        sym_list: List[SymId],
+        sym_tids: List[TermId],
+        sym_boxes: Dict[SymId, _Interval],
+        inject_pi_fallback: Bool,
+        pi_lo: Rational,
+        pi_hi: Rational,
+        quick: Bool,
+        ckey: String,
+    ) raises -> UInt8:
+        """Tier 1.75: Nonlinear branch-and-prune ICP (`IntvlsFP.sml` `bap_on_fml`), 1..6 variables."""
+        var init_lo = List[Rational](capacity=len(sym_list))
+        var init_hi = List[Rational](capacity=len(sym_list))
+        var all_bounded = True
+        for si in range(len(sym_list)):
+            var sid = sym_list[si]
+            if sid == SYM_PI and inject_pi_fallback:
+                var bx_pi = sym_boxes[sid].copy() if sid in sym_boxes else _Interval()
+                bx_pi.tighten_lo(pi_lo, True)
+                bx_pi.tighten_hi(pi_hi, True)
+                init_lo.append(bx_pi.lo)
+                init_hi.append(bx_pi.hi)
             else:
-                return None
-        if root in memo:
-            return memo[root]
-        return None
+                var bx = sym_boxes[sid].copy() if sid in sym_boxes else _Interval()
+                if bx.has_lo and bx.has_hi:
+                    init_lo.append(bx.lo)
+                    init_hi.append(bx.hi)
+                else:
+                    all_bounded = False
+                    var lo_f = bx.lo if bx.has_lo else (bx.hi - Rational(16) if bx.has_hi else Rational(-16))
+                    var hi_f = bx.hi if bx.has_hi else (bx.lo + Rational(16) if bx.has_lo else Rational(16))
+                    init_lo.append(lo_f)
+                    init_hi.append(hi_f)
+        if not (len(sym_list) >= 2 or all_bounded):
+            return RCF_UNKNOWN
+        var bap_depth = 10 if quick else 24
+        var bap_boxes = 128 if quick else 4096
+        var t_bap0 = perf_counter_ns()
+        var bap_res = bap_multivar_icp(
+            arena, work_clauses, sym_list, sym_tids, init_lo, init_hi, all_bounded,
+            max_depth=bap_depth, max_boxes=bap_boxes,
+        )
+        self.stats.cad_ns += Int(perf_counter_ns() - t_bap0)
+        if bap_res[0] == CAD_UNSAT:
+            self.stats.icp_unsats += 1
+            return self._finish_unsat(ckey, clauses)
+        if bap_res[0] == CAD_SAT:
+            if bap_res[1]:
+                var bm = bap_res[1].value().copy()
+                if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, bm):
+                    self.stats.model_hits += 1
+                    self._record_model(bm^)
+            self._record_cache(ckey, RCF_SAT)
+            return RCF_SAT
+        return RCF_UNKNOWN
+
+    def _solve_z3_ground(
+        mut self,
+        arena: TermArena,
+        clauses: List[List[Literal]],
+        work_clauses: List[List[Literal]],
+        elim_defs: List[Tuple[SymId, TermId]],
+        syms: Dict[SymId, Bool],
+        sym_list: List[SymId],
+        inject_pi_fallback: Bool,
+        quick: Bool,
+        eff_tlim: Int,
+        ckey: String,
+    ) raises -> UInt8:
+        """Tier 2/3: In-process `z3_mojo` QF_NRA solver with MetiTarski 2.4 `nlsat` tactics."""
+        self.stats.smt_calls += 1
+        var ctx = self._get_z3_ctx()
+        var max_atom_sz = 0
+        for i in range(len(work_clauses)):
+            for j in range(len(work_clauses[i])):
+                var sz = Int(arena.nodes[Int(work_clauses[i][j].atom)].size)
+                if sz > max_atom_sz:
+                    max_atom_sz = sz
+        var use_no_factor = (
+            len(sym_list) == 1
+            or (len(sym_list) == 2 and (SYM_PI in syms or max_atom_sz > 40))
+        )
+        var tac = self._get_z3_tactic(use_no_factor, quick=quick)
+        var hard_tlim = eff_tlim if eff_tlim > 0 else (self.tlimit_ms if self.tlimit_ms > 0 else 250)
+        var solver = tac.try_for(hard_tlim).to_solver()
+        solver.set_timeout_ms(hard_tlim)
+
+        var const_map = self._mk_z3_const_map(ctx, solver, sym_list, inject_pi_fallback, tight_pi=False)
+        var assert_rc = self._assert_ground_clauses_z3(arena, ctx, solver, work_clauses, const_map)
+        if assert_rc == 1:
+            return self._finish_unsat(ckey, clauses)
+        if assert_rc == 2:
+            return RCF_UNKNOWN
+
+        var t_smt0 = perf_counter_ns()
+        var res = solver.check()
+        self.stats.smt_ns += Int(perf_counter_ns() - t_smt0)
+        if res.is_unsat():
+            self.stats.smt_unsats += 1
+            return self._finish_unsat(ckey, clauses)
+        if res.is_sat():
+            self.stats.smt_sats += 1
+            var m_opt = solver.get_model()
+            if m_opt:
+                var new_model = Dict[SymId, Rational]()
+                var all_rat = True
+                for i in range(len(sym_list)):
+                    var sid = sym_list[i]
+                    var r_opt = m_opt.value().get_rational(const_map[sid])
+                    if not r_opt:
+                        # Irrational algebraic model (`SMT.sml:525` parity): extract exact rational
+                        # 12-digit lower bound from Z3 algebraic number; Tier 0 always verifies exact
+                        # `Rational` satisfaction via `_model_satisfies_clauses` before claiming SAT!
+                        var ev = m_opt.value().eval(const_map[sid], model_completion=True)
+                        if ev and ev.value().is_algebraic_number():
+                            var lo_ast = ctx.get_algebraic_number_lower(ev.value(), UInt32(12))
+                            r_opt = lo_ast.as_rational()
+                    if r_opt:
+                        new_model[sid] = r_opt.value()
+                    else:
+                        all_rat = False
+                        break
+                if all_rat and len(new_model) > 0:
+                    if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, new_model):
+                        self._record_model(new_model^)
+            self._record_cache(ckey, RCF_SAT)
+            return RCF_SAT
+        if not quick:
+            self.stats.smt_unknowns += 1
+            self._record_cache(ckey, RCF_UNKNOWN)
+        return RCF_UNKNOWN
 
     def check_sat(
         mut self,
@@ -1398,21 +1628,16 @@ struct RCFEngine(Movable):
         var elim = _eliminate_linear_eqs(arena, clauses)
         if elim[2]:
             self.stats.icp_unsats += 1
-            self._record_cache(ckey, RCF_UNSAT)
-            self._record_unsat_core(clauses)
-            return RCF_UNSAT
+            return self._finish_unsat(ckey, clauses)
         var work_clauses = elim[0].copy()
         var elim_defs = elim[1].copy()
 
         # Tier 1: Fast exact-rational linear + sum-of-squares + 2-var ICP box extraction.
         var boxes = Dict[TermId, _Interval]()
         var univar_polys = List[_UnivarConstraint]()
-        var fast_res = _icp_and_sturm_check_unsat(arena, work_clauses, boxes, univar_polys)
-        if fast_res == 1:
+        if _icp_and_sturm_check_unsat(arena, work_clauses, boxes, univar_polys) == 1:
             self.stats.icp_unsats += 1
-            self._record_cache(ckey, RCF_UNSAT)
-            self._record_unsat_core(clauses)
-            return RCF_UNSAT
+            return self._finish_unsat(ckey, clauses)
 
         # Tier 1.25: Exact-rational box-interior witness probing (BEFORE Sturm root isolation!).
         var probe_model = _probe_icp_box_sat(arena, work_clauses, boxes)
@@ -1437,16 +1662,14 @@ struct RCFEngine(Movable):
             self.stats.cad_ns += Int(perf_counter_ns() - t_st0)
             if sturm_hit:
                 self.stats.sturm_unsats += 1
-                self._record_cache(ckey, RCF_UNSAT)
-                self._record_unsat_core(clauses)
-                return RCF_UNSAT
+                return self._finish_unsat(ckey, clauses)
 
         # Collect distinct ground symbols in `work_clauses` for native CAD / relaxation / BAP.
         var syms = Dict[SymId, Bool]()
         for i in range(len(work_clauses)):
             ref cl = work_clauses[i]
             for j in range(len(cl)):
-                _collect_ground_atoms(arena, cl[j].atom, syms)
+                arena.collect_ground_syms(cl[j].atom, syms)
 
         # Zero-variable pure constant clauses: evaluate directly!
         if len(syms) == 0:
@@ -1458,11 +1681,8 @@ struct RCFEngine(Movable):
                 self._record_cache(ckey, RCF_SAT)
                 return RCF_SAT
             self.stats.icp_unsats += 1
-            self._record_cache(ckey, RCF_UNSAT)
-            self._record_unsat_core(clauses)
-            return RCF_UNSAT
+            return self._finish_unsat(ckey, clauses)
 
-        # Map each SymId to its TermId and ICP interval box.
         var sym_list = List[SymId](capacity=len(syms))
         var sym_tids = List[TermId](capacity=len(syms))
         var sym_boxes = Dict[SymId, _Interval]()
@@ -1474,156 +1694,50 @@ struct RCFEngine(Movable):
             sym_list.append(sid)
             sym_tids.append(arena.mk_const(sid))
 
-        # Compact sound `pi.ax` interval (3.1415926 < pi < 3.1415927): only injected when
-        # `work_clauses` does NOT already contain an explicit `pi` interval (both lo and hi bounds).
-        var pi_lo = Rational(Integer("31415926"), Integer("10000000"))
-        var pi_hi = Rational(Integer("31415927"), Integer("10000000"))
+        var pi_b7 = _pi_bounds_7()
+        var pi_lo = pi_b7[0]
+        var pi_hi = pi_b7[1]
         var inject_pi_fallback = not (
             (SYM_PI in sym_boxes) and sym_boxes[SYM_PI].has_lo and sym_boxes[SYM_PI].has_hi
         )
 
-        # Tier 1.5: Complete exact multi-polynomial univariate CAD (`Sturm.sml` + `RealAlg.sml`)!
-        # Decides 1-variable queries up to degree 20 natively with ZERO Z3 calls!
+        # Tier 1.5: Complete exact multi-polynomial univariate CAD (1 variable, deg <= 20).
         if len(sym_list) == 1:
-            var s0 = sym_list[0]
-            var bx = sym_boxes[s0].copy() if s0 in sym_boxes else _Interval()
-            if s0 == SYM_PI and inject_pi_fallback:
-                bx.tighten_lo(pi_lo, True)
-                bx.tighten_hi(pi_hi, True)
-            var t_cad0 = perf_counter_ns()
-            var cad_res = decide_univariate_rcf(
-                arena, work_clauses, s0,
-                bx.has_lo, bx.lo, bx.lo_strict,
-                bx.has_hi, bx.hi, bx.hi_strict,
-                max_deg=20,
+            var v15 = self._try_univar_cad(
+                arena, clauses, work_clauses, elim_defs,
+                sym_list[0], sym_boxes, inject_pi_fallback, pi_lo, pi_hi, ckey,
             )
-            self.stats.cad_ns += Int(perf_counter_ns() - t_cad0)
-            if cad_res[0] == CAD_UNSAT:
-                self.stats.sturm_unsats += 1
-                self._record_cache(ckey, RCF_UNSAT)
-                self._record_unsat_core(clauses)
-                return RCF_UNSAT
-            if cad_res[0] == CAD_SAT:
-                if case .Some(qv) = cad_res[1]:
-                    var m = Dict[SymId, Rational]()
-                    m[s0] = qv
-                    if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, m):
-                        self._record_model(m^)
-                self._record_cache(ckey, RCF_SAT)
-                return RCF_SAT
+            if v15 != RCF_UNKNOWN:
+                return v15
 
-        # Tier 1.55: Sound `pi`-projection into 1D CAD for `(X, pi)` queries (e.g. `sin-cos-346-a/c`)!
-        # `sym_boxes[x_sym]` already incorporates all linear `(X, pi)` bounds using `(pi_lo, pi_hi)`.
-        # Dropping `pi`-mentioning clauses is a sound UNSAT over-approximation; any 1D SAT witness is
-        # checked against the full `work_clauses` with exact `pi` midpoint before accepting `RCF_SAT`!
+        # Tier 1.55: Sound `pi`-projection into 1D CAD for `(X, pi)` queries.
         if len(sym_list) == 2 and SYM_PI in syms:
             var x_sym = sym_list[0] if sym_list[1] == SYM_PI else sym_list[1]
-            var x_only = List[List[Literal]](capacity=len(work_clauses))
-            for ci in range(len(work_clauses)):
-                var cl_syms = Dict[SymId, Bool]()
-                for li in range(len(work_clauses[ci])):
-                    _collect_ground_atoms(arena, work_clauses[ci][li].atom, cl_syms)
-                if SYM_PI not in cl_syms:
-                    x_only.append(work_clauses[ci].copy())
-            if len(x_only) > 0:
-                var bx = sym_boxes[x_sym].copy() if x_sym in sym_boxes else _Interval()
-                var t_cadp = perf_counter_ns()
-                var pcad = decide_univariate_rcf(
-                    arena, x_only, x_sym,
-                    bx.has_lo, bx.lo, bx.lo_strict,
-                    bx.has_hi, bx.hi, bx.hi_strict,
-                    max_deg=20,
-                )
-                self.stats.cad_ns += Int(perf_counter_ns() - t_cadp)
-                if pcad[0] == CAD_UNSAT:
-                    self.stats.sturm_unsats += 1
-                    self._record_cache(ckey, RCF_UNSAT)
-                    self._record_unsat_core(clauses)
-                    return RCF_UNSAT
-                if pcad[0] == CAD_SAT:
-                    if case .Some(qv) = pcad[1]:
-                        var m = Dict[SymId, Rational]()
-                        m[x_sym] = qv
-                        if SYM_PI in sym_boxes and sym_boxes[SYM_PI].has_lo and sym_boxes[SYM_PI].has_hi:
-                            m[SYM_PI] = (sym_boxes[SYM_PI].lo + sym_boxes[SYM_PI].hi) / Rational(2)
-                        else:
-                            m[SYM_PI] = Rational(Integer("314159265"), Integer("100000000"))
-                        if _model_satisfies_clauses(arena, work_clauses, m):
-                            if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, m):
-                                self._record_model(m^)
-                            self._record_cache(ckey, RCF_SAT)
-                            return RCF_SAT
-
-        # Tier 1.6: Univariate relaxation SAT filter (`RCF.sml:408-445` `univ_relax_fm`)!
-        # Collapsing all variables to `x` is a sound SAT filter: if diagonal is SAT, full formula is SAT!
-        if len(sym_list) >= 2 and SYM_PI not in syms:
-            var collapsed = _collapse_to_single_sym(arena, work_clauses, sym_tids[0])
-            var u_res = decide_univariate_rcf(
-                arena, collapsed, sym_list[0],
-                False, Rational(0), False, False, Rational(0), False,
-                max_deg=12,
+            var v155 = self._try_pi_proj_cad(
+                arena, clauses, work_clauses, elim_defs,
+                x_sym, sym_boxes, pi_lo, pi_hi, ckey,
             )
-            if u_res[0] == CAD_SAT:
-                if case .Some(qv) = u_res[1]:
-                    var m = Dict[SymId, Rational]()
-                    for si in range(len(sym_list)):
-                        m[sym_list[si]] = qv
-                    if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, m):
-                        self.stats.model_hits += 1
-                        self._record_model(m^)
-                self._record_cache(ckey, RCF_SAT)
-                return RCF_SAT
+            if v155 != RCF_UNKNOWN:
+                return v155
 
-        # Tier 1.75: Nonlinear branch-and-prune ICP (`IntvlsFP.sml` `bap_on_fml`), 1..6 variables!
-        # Also catches 1D bounded degree > 20 polynomials (e.g. `ellipse-check-1`) before Z3!
+        # Tier 1.6: Univariate relaxation SAT filter (`univ_relax_fm`).
+        if len(sym_list) >= 2 and SYM_PI not in syms:
+            var v16 = self._try_univ_relax_sat(
+                arena, clauses, work_clauses, elim_defs, sym_list, sym_tids, ckey,
+            )
+            if v16 != RCF_UNKNOWN:
+                return v16
+
+        # Tier 1.75: Nonlinear branch-and-prune ICP (`bap_on_fml`), 1..6 variables.
         if len(sym_list) >= 1 and len(sym_list) <= 6:
-            var init_lo = List[Rational](capacity=len(sym_list))
-            var init_hi = List[Rational](capacity=len(sym_list))
-            var all_bounded = True
-            for si in range(len(sym_list)):
-                var sid = sym_list[si]
-                if sid == SYM_PI and inject_pi_fallback:
-                    var bx_pi = sym_boxes[sid].copy() if sid in sym_boxes else _Interval()
-                    bx_pi.tighten_lo(pi_lo, True)
-                    bx_pi.tighten_hi(pi_hi, True)
-                    init_lo.append(bx_pi.lo)
-                    init_hi.append(bx_pi.hi)
-                else:
-                    var bx = sym_boxes[sid].copy() if sid in sym_boxes else _Interval()
-                    if bx.has_lo and bx.has_hi:
-                        init_lo.append(bx.lo)
-                        init_hi.append(bx.hi)
-                    else:
-                        all_bounded = False
-                        var lo_f = bx.lo if bx.has_lo else (bx.hi - Rational(16) if bx.has_hi else Rational(-16))
-                        var hi_f = bx.hi if bx.has_hi else (bx.lo + Rational(16) if bx.has_lo else Rational(16))
-                        init_lo.append(lo_f)
-                        init_hi.append(hi_f)
-            if len(sym_list) >= 2 or all_bounded:
-                var bap_depth = 10 if quick else 24
-                var bap_boxes = 128 if quick else 4096
-                var t_bap0 = perf_counter_ns()
-                var bap_res = bap_multivar_icp(
-                    arena, work_clauses, sym_list, sym_tids, init_lo, init_hi, all_bounded,
-                    max_depth=bap_depth, max_boxes=bap_boxes,
-                )
-                self.stats.cad_ns += Int(perf_counter_ns() - t_bap0)
-                if bap_res[0] == CAD_UNSAT:
-                    self.stats.icp_unsats += 1
-                    self._record_cache(ckey, RCF_UNSAT)
-                    self._record_unsat_core(clauses)
-                    return RCF_UNSAT
-                if bap_res[0] == CAD_SAT:
-                    if bap_res[1]:
-                        var bm = bap_res[1].value().copy()
-                        if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, bm):
-                            self.stats.model_hits += 1
-                            self._record_model(bm^)
-                    self._record_cache(ckey, RCF_SAT)
-                    return RCF_SAT
+            var v175 = self._try_bap_icp(
+                arena, clauses, work_clauses, elim_defs,
+                sym_list, sym_tids, sym_boxes, inject_pi_fallback, pi_lo, pi_hi, quick, ckey,
+            )
+            if v175 != RCF_UNKNOWN:
+                return v175
 
-        # Open-clause-first RCF (`RCF.sml:606-610`): when mixing strict (`>`, `!=`) and closed
-        # (`<=`, `=`) clauses, test the purely-open subset first before calling full Z3 on everything!
+        # Open-clause-first RCF (`RCF.sml:606-610`): test purely-open subset before full Z3.
         var eff_tlim = tlimit_override_ms if tlimit_override_ms > 0 else self.tlimit_ms
         if quick:
             if eff_tlim <= 0 or eff_tlim > 100:
@@ -1649,113 +1763,13 @@ struct RCFEngine(Movable):
                 var ov = self.check_sat(arena, open_cls, quick=False, tlimit_override_ms=open_tlim)
                 self.stats.smt_unknowns = saved_unk
                 if ov == RCF_UNSAT:
-                    self._record_cache(ckey, RCF_UNSAT)
-                    self._record_unsat_core(clauses)
-                    return RCF_UNSAT
+                    return self._finish_unsat(ckey, clauses)
 
-        # Tier 2/3: In-process `z3_mojo` QF_NRA solver using Original MetiTarski 2.4's exact
-        # univariate (`nlsat_no_factor_str`) vs multivariate (`nlsat_factor_before_str`) tactics,
-        # or `nlsat :max-conflicts 3` (`quick=True`) for speculative checks (`SMT.sml:564-606`).
-        # Treat `(X, pi)` or high-degree 2-var polys as no-factor so Z3 never stalls in `hensel_lift`!
-        self.stats.smt_calls += 1
-        var ctx = self._get_z3_ctx()
-        var max_atom_sz = 0
-        for i in range(len(work_clauses)):
-            for j in range(len(work_clauses[i])):
-                var sz = Int(arena.nodes[Int(work_clauses[i][j].atom)].size)
-                if sz > max_atom_sz:
-                    max_atom_sz = sz
-        var use_no_factor = (
-            len(sym_list) == 1
-            or (len(sym_list) == 2 and (SYM_PI in syms or max_atom_sz > 40))
+        # Tier 2/3: In-process `z3_mojo` QF_NRA solver.
+        return self._solve_z3_ground(
+            arena, clauses, work_clauses, elim_defs,
+            syms, sym_list, inject_pi_fallback, quick, eff_tlim, ckey,
         )
-        var tac = self._get_z3_tactic(use_no_factor, quick=quick)
-        var hard_tlim = eff_tlim if eff_tlim > 0 else (self.tlimit_ms if self.tlimit_ms > 0 else 250)
-        var solver = tac.try_for(hard_tlim).to_solver()
-        solver.set_timeout_ms(hard_tlim)
-
-        var const_map = Dict[SymId, Z3Ast]()
-        for si in range(len(sym_list)):
-            var sid = sym_list[si]
-            var cname = String("c_", Int(sid))
-            var ct = ctx.mk_real_const(cname)
-            const_map[sid] = ct
-            if sid == SYM_PI and inject_pi_fallback:
-                var pi_bounded = (sid in sym_boxes) and sym_boxes[sid].has_lo and sym_boxes[sid].has_hi
-                if not pi_bounded:
-                    var lo = ctx.mk_real(pi_lo)
-                    var hi = ctx.mk_real(pi_hi)
-                    solver.assert_formula(ctx.mk_lt(lo, ct))
-                    solver.assert_formula(ctx.mk_lt(ct, hi))
-
-        for i in range(len(work_clauses)):
-            ref cl = work_clauses[i]
-            if len(cl) == 0:
-                self._record_cache(ckey, RCF_UNSAT)
-                self._record_unsat_core(clauses)
-                return RCF_UNSAT
-            var z3_lits = List[Z3Ast](capacity=len(cl))
-            for j in range(len(cl)):
-                ref lit = cl[j]
-                if not arena.is_app(lit.atom):
-                    self.stats.smt_unknowns += 1
-                    return RCF_UNKNOWN
-                var psym = arena.nodes[Int(lit.atom)].sym
-                if psym != SYM_LE and psym != SYM_EQ:
-                    self.stats.smt_unknowns += 1
-                    return RCF_UNKNOWN
-                var lt_opt = self._translate_term(arena, arena.arg(lit.atom, 0), ctx, const_map)
-                var rt_opt = self._translate_term(arena, arena.arg(lit.atom, 1), ctx, const_map)
-                if not lt_opt or not rt_opt:
-                    self.stats.smt_unknowns += 1
-                    return RCF_UNKNOWN
-                var atom_t = ctx.mk_le(lt_opt.value(), rt_opt.value()) if psym == SYM_LE else ctx.mk_eq(lt_opt.value(), rt_opt.value())
-                var lit_t = ctx.mk_not(atom_t) if lit.negated else atom_t
-                z3_lits.append(lit_t)
-            if len(z3_lits) == 1:
-                solver.assert_formula(z3_lits[0])
-            else:
-                solver.assert_formula(ctx.mk_or(z3_lits))
-
-        var t_smt0 = perf_counter_ns()
-        var res = solver.check()
-        self.stats.smt_ns += Int(perf_counter_ns() - t_smt0)
-        if res.is_unsat():
-            self.stats.smt_unsats += 1
-            self._record_cache(ckey, RCF_UNSAT)
-            self._record_unsat_core(clauses)
-            return RCF_UNSAT
-        if res.is_sat():
-            self.stats.smt_sats += 1
-            var m_opt = solver.get_model()
-            if m_opt:
-                var new_model = Dict[SymId, Rational]()
-                var all_rat = True
-                for i in range(len(sym_list)):
-                    var sid = sym_list[i]
-                    var r_opt = m_opt.value().get_rational(const_map[sid])
-                    if not r_opt:
-                        # Irrational algebraic model (`SMT.sml:525` parity): extract exact rational
-                        # 12-digit lower bound from Z3 algebraic number; Tier 0 always verifies exact
-                        # `Rational` satisfaction via `_model_satisfies_clauses` before claiming SAT!
-                        var ev = m_opt.value().eval(const_map[sid], model_completion=True)
-                        if ev and ev.value().is_algebraic_number():
-                            var lo_ast = ctx.get_algebraic_number_lower(ev.value(), UInt32(12))
-                            r_opt = lo_ast.as_rational()
-                    if r_opt:
-                        new_model[sid] = r_opt.value()
-                    else:
-                        all_rat = False
-                        break
-                if all_rat and len(new_model) > 0:
-                    if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, new_model):
-                        self._record_model(new_model^)
-            self._record_cache(ckey, RCF_SAT)
-            return RCF_SAT
-        if not quick:
-            self.stats.smt_unknowns += 1
-            self._record_cache(ckey, RCF_UNKNOWN)
-        return RCF_UNKNOWN
 
     def minimize_unsat_premises(
         mut self,
@@ -2067,10 +2081,7 @@ struct RCFEngine(Movable):
             if SYM_PI in syms:
                 var ct = ctx.mk_real_const("c_pi")
                 const_map[SYM_PI] = ct
-                var lo = ctx.mk_real(Rational(Integer("31415926"), Integer("10000000")))
-                var hi = ctx.mk_real(Rational(Integer("31415927"), Integer("10000000")))
-                solver.assert_formula(ctx.mk_lt(lo, ct))
-                solver.assert_formula(ctx.mk_lt(ct, hi))
+                _assert_pi_bounds_z3(ctx, solver, ct, tight=False)
             var var_map = Dict[VarId, Z3Ast]()
             for vid in vars:
                 var_map[vid] = ctx.mk_real_const(String("v_", Int(vid)))
@@ -2102,7 +2113,7 @@ struct RCFEngine(Movable):
         for i in range(len(alg_clauses)):
             ref cl = alg_clauses[i]
             for j in range(len(cl)):
-                _collect_ground_atoms(arena, cl[j].atom, syms)
+                arena.collect_ground_syms(cl[j].atom, syms)
 
         var solver = Z3Solver(ctx)
         var q_tlim = self.tlimit_ms if (self.tlimit_ms > 0 and self.tlimit_ms < 500) else 500
@@ -2111,16 +2122,11 @@ struct RCFEngine(Movable):
             solver.set_rlimit(self.rlimit)
         solver.set_seed(0)
 
-        var inject_pi_u = not _has_explicit_pi_interval(arena, alg_clauses)
-        var const_map = Dict[SymId, Z3Ast]()
+        var sym_list = List[SymId](capacity=len(syms))
         for sid in syms:
-            var ct = ctx.mk_real_const(String("c_", Int(sid)))
-            const_map[sid] = ct
-            if sid == SYM_PI and inject_pi_u:
-                var lo = ctx.mk_real(Rational(Integer("314159265358979"), Integer("100000000000000")))
-                var hi = ctx.mk_real(Rational(Integer("314159265358980"), Integer("100000000000000")))
-                solver.assert_formula(ctx.mk_lt(lo, ct))
-                solver.assert_formula(ctx.mk_lt(ct, hi))
+            sym_list.append(sid)
+        var inject_pi_u = not _has_explicit_pi_interval(arena, alg_clauses)
+        var const_map = self._mk_z3_const_map(ctx, solver, sym_list, inject_pi_u, tight_pi=True)
 
         var var_map = Dict[VarId, Z3Ast]()
         var bvars = List[Z3Ast]()
@@ -2130,28 +2136,11 @@ struct RCFEngine(Movable):
             bvars.append(bv)
 
         # Assert ground algebraic clauses.
-        for i in range(len(alg_clauses)):
-            ref cl = alg_clauses[i]
-            if len(cl) == 0:
-                return True
-            var z3_lits = List[Z3Ast](capacity=len(cl))
-            for j in range(len(cl)):
-                ref lit = cl[j]
-                if not arena.is_app(lit.atom):
-                    self.stats.smt_unknowns += 1
-                    return False
-                var psym = arena.nodes[Int(lit.atom)].sym
-                if psym != SYM_LE and psym != SYM_EQ:
-                    self.stats.smt_unknowns += 1
-                    return False
-                var lt_opt = self._translate_term(arena, arena.arg(lit.atom, 0), ctx, const_map)
-                var rt_opt = self._translate_term(arena, arena.arg(lit.atom, 1), ctx, const_map)
-                if not lt_opt or not rt_opt:
-                    self.stats.smt_unknowns += 1
-                    return False
-                var atom_t = ctx.mk_le(lt_opt.value(), rt_opt.value()) if psym == SYM_LE else ctx.mk_eq(lt_opt.value(), rt_opt.value())
-                z3_lits.append(ctx.mk_not(atom_t) if lit.negated else atom_t)
-            solver.assert_formula(z3_lits[0] if len(z3_lits) == 1 else ctx.mk_or(z3_lits))
+        var assert_rc = self._assert_ground_clauses_z3(arena, ctx, solver, alg_clauses, const_map)
+        if assert_rc == 1:
+            return True
+        if assert_rc == 2:
+            return False
 
         # Build `(forall ((q_0 Real) ...) (or L1 ... Lk))`.
         var body_lits = List[Z3Ast](capacity=len(lits))
@@ -2234,11 +2223,11 @@ struct RCFEngine(Movable):
         for i in range(len(alg_clauses)):
             ref cl = alg_clauses[i]
             for j in range(len(cl)):
-                _collect_ground_atoms(arena, cl[j].atom, syms)
+                arena.collect_ground_syms(cl[j].atom, syms)
         for ci in range(len(univ_clauses)):
             ref ucl = univ_clauses[ci]
             for j in range(len(ucl)):
-                _collect_ground_atoms(arena, ucl[j].atom, syms)
+                arena.collect_ground_syms(ucl[j].atom, syms)
 
         self.stats.smt_calls += 1
         var ctx = self._get_z3_ctx()
@@ -2249,54 +2238,23 @@ struct RCFEngine(Movable):
             solver.set_rlimit(self.rlimit)
         solver.set_seed(0)
 
-        var inject_pi_u = not _has_explicit_pi_interval(arena, alg_clauses)
-        var const_map = Dict[SymId, Z3Ast]()
+        var sym_list = List[SymId](capacity=len(syms))
         for sid in syms:
-            var ct = ctx.mk_real_const(String("c_", Int(sid)))
-            const_map[sid] = ct
-            if sid == SYM_PI and inject_pi_u:
-                var lo = ctx.mk_real(Rational(Integer("314159265358979"), Integer("100000000000000")))
-                var hi = ctx.mk_real(Rational(Integer("314159265358980"), Integer("100000000000000")))
-                solver.assert_formula(ctx.mk_lt(lo, ct))
-                solver.assert_formula(ctx.mk_lt(ct, hi))
+            sym_list.append(sid)
+        var inject_pi_u = not _has_explicit_pi_interval(arena, alg_clauses)
+        var const_map = self._mk_z3_const_map(ctx, solver, sym_list, inject_pi_u, tight_pi=True)
 
-        for i in range(len(alg_clauses)):
-            ref cl = alg_clauses[i]
-            if len(cl) == 0:
-                return True
-            var z3_lits = List[Z3Ast](capacity=len(cl))
-            for j in range(len(cl)):
-                ref lit = cl[j]
-                if not arena.is_app(lit.atom):
-                    self.stats.smt_unknowns += 1
-                    return False
-                var psym = arena.nodes[Int(lit.atom)].sym
-                if psym != SYM_LE and psym != SYM_EQ:
-                    self.stats.smt_unknowns += 1
-                    return False
-                var lt_opt = self._translate_term(arena, arena.arg(lit.atom, 0), ctx, const_map)
-                var rt_opt = self._translate_term(arena, arena.arg(lit.atom, 1), ctx, const_map)
-                if not lt_opt or not rt_opt:
-                    self.stats.smt_unknowns += 1
-                    return False
-                var atom_t = ctx.mk_le(lt_opt.value(), rt_opt.value()) if psym == SYM_LE else ctx.mk_eq(lt_opt.value(), rt_opt.value())
-                z3_lits.append(ctx.mk_not(atom_t) if lit.negated else atom_t)
-            solver.assert_formula(z3_lits[0] if len(z3_lits) == 1 else ctx.mk_or(z3_lits))
+        var assert_rc = self._assert_ground_clauses_z3(arena, ctx, solver, alg_clauses, const_map)
+        if assert_rc == 1:
+            return True
+        if assert_rc == 2:
+            return False
 
         for ci in range(len(univ_clauses)):
             ref ucl = univ_clauses[ci]
             var vars = Dict[VarId, Bool]()
             for j in range(len(ucl)):
-                var stack: List[TermId] = [arena.arg(ucl[j].atom, 0), arena.arg(ucl[j].atom, 1)]
-                while len(stack) > 0:
-                    var cur = stack.pop()
-                    ref node = arena.nodes[Int(cur)]
-                    if node.kind == KIND_VAR:
-                        vars[node.data] = True
-                    elif node.kind == KIND_APP:
-                        var st = Int(node.data)
-                        for k in range(Int(node.arity)):
-                            stack.append(arena.arg_pool[st + k])
+                arena.collect_vars(ucl[j].atom, vars)
             var var_map = Dict[VarId, Z3Ast]()
             var bvars = List[Z3Ast]()
             for vid in vars:

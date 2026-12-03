@@ -6,26 +6,9 @@ for variables so unification candidates are retrieved in O(bucket_size).
 """
 
 from std.collections import Dict
-from .term import TermArena, TermId, KIND_VAR, KIND_RAT, KIND_APP
-from .clause import Literal, Clause
+from .term import TermArena, TermId
+from .clause import Literal, Clause, HEAD_ANY, HEAD_RAT, term_head_tag, lit_bucket_key
 from .kbo import select_maximal_literals
-
-
-comptime HEAD_ANY: Int = -1
-comptime HEAD_RAT: Int = -2
-
-
-def _head_tag(arena: TermArena, tid: TermId) -> Int:
-    ref nd = arena.nodes[Int(tid)]
-    if nd.kind == KIND_VAR:
-        return HEAD_ANY
-    if nd.kind == KIND_RAT:
-        return HEAD_RAT
-    return Int(nd.sym)
-
-
-def _bucket_key(negated: Bool, pred_sym: Int, h0: Int, h1: Int) -> String:
-    return String("1:" if negated else "0:", pred_sym, ":", h0, ":", h1)
 
 
 struct LiteralNet(Movable):
@@ -47,9 +30,9 @@ struct LiteralNet(Movable):
             if not arena.is_app(lit.atom):
                 continue
             ref nd = arena.nodes[Int(lit.atom)]
-            var h0 = _head_tag(arena, arena.arg(lit.atom, 0)) if nd.arity >= 1 else HEAD_ANY
-            var h1 = _head_tag(arena, arena.arg(lit.atom, 1)) if nd.arity >= 2 else HEAD_ANY
-            var key = _bucket_key(lit.negated, Int(nd.sym), h0, h1)
+            var h0 = term_head_tag(arena, arena.arg(lit.atom, 0)) if nd.arity >= 1 else HEAD_ANY
+            var h1 = term_head_tag(arena, arena.arg(lit.atom, 1)) if nd.arity >= 2 else HEAD_ANY
+            var key = lit_bucket_key(lit.negated, Int(nd.sym), h0, h1)
             if key in added_keys:
                 continue
             added_keys[key] = True
@@ -89,8 +72,8 @@ struct LiteralNet(Movable):
             ref nd = arena.nodes[Int(lit.atom)]
             var target_neg = not lit.negated
             var psym = Int(nd.sym)
-            var h0 = _head_tag(arena, arena.arg(lit.atom, 0)) if nd.arity >= 1 else HEAD_ANY
-            var h1 = _head_tag(arena, arena.arg(lit.atom, 1)) if nd.arity >= 2 else HEAD_ANY
+            var h0 = term_head_tag(arena, arena.arg(lit.atom, 0)) if nd.arity >= 1 else HEAD_ANY
+            var h1 = term_head_tag(arena, arena.arg(lit.atom, 1)) if nd.arity >= 2 else HEAD_ANY
 
             if h0 == HEAD_ANY or h1 == HEAD_ANY:
                 # Query literal has a variable on LHS or RHS: match any bucket with matching polarity & pred.
@@ -104,8 +87,8 @@ struct LiteralNet(Movable):
                                 out.append(idx)
             else:
                 # Query literal has concrete heads `(h0, h1)`: only 4 buckets can unify!
-                self._collect_bucket(_bucket_key(target_neg, psym, h0, h1), seen, out)
-                self._collect_bucket(_bucket_key(target_neg, psym, HEAD_ANY, h1), seen, out)
-                self._collect_bucket(_bucket_key(target_neg, psym, h0, HEAD_ANY), seen, out)
-                self._collect_bucket(_bucket_key(target_neg, psym, HEAD_ANY, HEAD_ANY), seen, out)
+                self._collect_bucket(lit_bucket_key(target_neg, psym, h0, h1), seen, out)
+                self._collect_bucket(lit_bucket_key(target_neg, psym, HEAD_ANY, h1), seen, out)
+                self._collect_bucket(lit_bucket_key(target_neg, psym, h0, HEAD_ANY), seen, out)
+                self._collect_bucket(lit_bucket_key(target_neg, psym, HEAD_ANY, HEAD_ANY), seen, out)
         return out^

@@ -24,7 +24,6 @@ from metitarski import (
     STATUS_PROVED, STATUS_EXHAUSTED,
 )
 from metitarski.split_stack import RestoredClause, labels_contains
-from metitarski.prover import _collect_nonvar_subterm_paths, _replace_at_path
 from metitarski.rewrite import rewrite_neq_convs_one_step
 from metitarski_judgment import reconstruct_recipe
 
@@ -95,8 +94,8 @@ def test_paramod_single_path_and_post_subst_ordering() raises:
     var sum_fa = a.mk_binary(SYM_ADD, fa, fa)
     var atom = a.mk_binary(SYM_LE, sum_fa, a.mk_int(0))
 
-    # `_collect_nonvar_subterm_paths` must emit DISTINCT paths for both occurrences of `f(a)`!
-    var paths = _collect_nonvar_subterm_paths(a, atom)
+    # `collect_nonvar_paths` must emit DISTINCT paths for both occurrences of `f(a)`!
+    var paths = a.collect_nonvar_paths(atom)
     var fa_paths = List[List[Int]]()
     for i in range(len(paths)):
         if paths[i][1] == fa:
@@ -104,8 +103,8 @@ def test_paramod_single_path_and_post_subst_ordering() raises:
     assert_equal(len(fa_paths), 2)
 
     # Replacing at path 0 replaces ONLY the first `f(a)`, yielding `f(b) + f(a) <= 0`!
-    var r0 = _replace_at_path(a, atom, fa_paths[0], fb)
-    var r1 = _replace_at_path(a, atom, fa_paths[1], fb)
+    var r0 = a.replace_at_path(atom, fa_paths[0], fb)
+    var r1 = a.replace_at_path(atom, fa_paths[1], fb)
     var exp0 = a.mk_binary(SYM_LE, a.mk_binary(SYM_ADD, fb, fa), a.mk_int(0))
     var exp1 = a.mk_binary(SYM_LE, a.mk_binary(SYM_ADD, fa, fb), a.mk_int(0))
     assert_equal(r0, exp0)

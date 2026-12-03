@@ -298,6 +298,12 @@ Hash-consed storage for all terms, symbols, and exact rational constants.
 | `unify` | `unify(a: TermId, b: TermId, mut subst: Subst) -> Bool` | Iterative first-order Robinson unification extending `subst` in-place (on failure, caller discards). |
 | `match_term` | `match_term(pat: TermId, target: TermId, mut subst: Subst) -> Bool` | Iterative one-way matching: find `subst` such that `apply_subst(pat, subst) == target`. |
 | `format_term` | `format_term(tid: TermId) -> String` | Iterative pretty-printer for debugging and TSTP proof output. |
+| `has_skolem_const` | `has_skolem_const(tid: TermId) -> Bool` | Iterative check: True iff `tid` contains at least one 0-ary Skolem constant. |
+| `collect_ground_syms` | `collect_ground_syms(tid: TermId, mut out: Dict[SymId, Bool])` | Iterative collection of all 0-ary constant/Skolem `SymId`s occurring in `tid`. |
+| `collect_nonvar_subterms` | `collect_nonvar_subterms(root: TermId) -> List[TermId]` | Iterative collection of all distinct non-variable application subterms of `root`. |
+| `collect_nonvar_paths` | `collect_nonvar_paths(atom: TermId) -> List[Tuple[List[Int], TermId]]` | Iterative preorder collection of all non-variable term occurrences `(path, subterm)` strictly inside `atom`'s arguments (matching `Literal.nonVarTypedSubterms`). |
+| `replace_subterm` | `replace_subterm(root: TermId, target: TermId, repl: TermId) -> TermId` | Iterative subterm replacement (`target -> repl`) inside `root`. |
+| `replace_at_path` | `replace_at_path(root: TermId, path: List[Int], repl: TermId) -> TermId` | Iterative single-occurrence subterm replacement at exact tree `path` inside `root`. |
 
 | Function | Signature | Description |
 |---|---|---|
@@ -377,6 +383,9 @@ Compact refutation proof DAG recorded during saturation.
 
 | Function | Signature | Description |
 |---|---|---|
+| `term_head_tag` | `term_head_tag(arena: TermArena, tid: TermId) -> Int` | Return top-symbol discrimination tag (`HEAD_ANY` for var, `HEAD_RAT` for rat, else `SymId`). |
+| `lit_bucket_key` | `lit_bucket_key(negated: Bool, pred_sym: Int, h0: Int, h1: Int) -> String` | Discrimination bucket key `(polarity, predicate_sym, lhs_head, rhs_head)`. |
+| `inf_rule_name` | `inf_rule_name(rule: UInt8) -> String` | Human-readable and TSTP-compatible name for an `INF_*` proof rule tag. |
 | `sort_and_dedup_lits` | `sort_and_dedup_lits(var lits: List[Literal]) -> Tuple[List[Literal], Bool]` | Sort literals canonically, deduplicate, and return `(lits, is_propositional_tautology)`. |
 | `merge_labels` | `merge_labels(a: List[Int32], b: List[Int32]) -> List[Int32]` | Return sorted deduplicated union of two split-label lists. |
 | `rename_clause_apart` | `rename_clause_apart(mut arena: TermArena, c: Clause) -> List[Literal]` | Rename all variables in `c` to fresh variables for safe resolution/paramodulation. |

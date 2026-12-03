@@ -10,7 +10,7 @@ Every demodulation, rule inter-reduction, `neq_conv`, or unit-deletion step emit
 from std.collections import Dict
 from .term import (
     TermArena, TermId, SymId, VarId, Subst,
-    KIND_VAR, KIND_APP, SYM_EQ, SYM_ABS, is_special_sym,
+    KIND_APP, SYM_EQ, SYM_ABS, is_special_sym,
 )
 from .clause import Literal, ProofId, MTProof, INF_EQUALITY
 from .kbo import kbo_compare, KBO_GREATER, KBO_LESS
@@ -31,25 +31,12 @@ def _term_contains_sym(arena: TermArena, root: TermId, target: SymId) -> Bool:
     return False
 
 
-def _collect_vars(arena: TermArena, root: TermId, mut out: Dict[VarId, Bool]):
-    var stack: List[TermId] = [root]
-    while len(stack) > 0:
-        var cur = stack.pop()
-        ref node = arena.nodes[Int(cur)]
-        if node.kind == KIND_VAR:
-            out[node.data] = True
-        elif node.kind == KIND_APP:
-            var start = Int(node.data)
-            for i in range(Int(node.arity)):
-                stack.append(arena.arg_pool[start + i])
-
-
 def _vars_subset(arena: TermArena, sub_term: TermId, sup_term: TermId) -> Bool:
     """True iff every variable occurring in `sub_term` also occurs in `sup_term`."""
     var sup_v = Dict[VarId, Bool]()
-    _collect_vars(arena, sup_term, sup_v)
+    arena.collect_vars(sup_term, sup_v)
     var sub_v = Dict[VarId, Bool]()
-    _collect_vars(arena, sub_term, sub_v)
+    arena.collect_vars(sub_term, sub_v)
     for v in sub_v:
         if v not in sup_v:
             return False
@@ -76,44 +63,6 @@ def is_def_expansion(arena: TermArena, lhs: TermId, rhs: TermId) -> Bool:
             return False
         seen_v[vid] = True
     return not _term_contains_sym(arena, rhs, node.sym) and _vars_subset(arena, rhs, lhs)
-
-
-def _replace_one_subterm(mut arena: TermArena, root: TermId, target: TermId, repl: TermId) -> TermId:
-    """Iterative subterm replacement (`target -> repl`) inside `root`."""
-    if root == target:
-        return repl
-    var memo = Dict[TermId, TermId]()
-    var work: List[Tuple[TermId, Bool]] = [(root, False)]
-    while len(work) > 0:
-        var item = work.pop()
-        var cur = item[0]
-        var visited = item[1]
-        if cur in memo:
-            continue
-        if cur == target:
-            memo[cur] = repl
-            continue
-        if arena.nodes[Int(cur)].kind != KIND_APP:
-            memo[cur] = cur
-            continue
-        var arity = Int(arena.nodes[Int(cur)].arity)
-        var start = Int(arena.nodes[Int(cur)].data)
-        var sym = arena.nodes[Int(cur)].sym
-        if not visited:
-            work.append((cur, True))
-            for i in range(arity - 1, -1, -1):
-                work.append((arena.arg_pool[start + i], False))
-        else:
-            var new_args = List[TermId](capacity=arity)
-            var changed = False
-            for i in range(arity):
-                var oc = arena.arg_pool[start + i]
-                var nc = memo.get(oc).or_else(oc)
-                if nc != oc:
-                    changed = True
-                new_args.append(nc)
-            memo[cur] = arena.mk_app(sym, new_args) if changed else cur
-    return memo.get(root).or_else(root)
 
 
 def _collect_subterms_preorder(arena: TermArena, root: TermId) -> List[TermId]:
@@ -194,7 +143,7 @@ def rewrite_neq_convs_one_step(
             if ki == ni:
                 continue
             var orig_atom = lits[ki].atom
-            var new_atom = _replace_one_subterm(arena, orig_atom, from_t, to_t)
+            var new_atom = arena.replace_subterm(orig_atom, from_t, to_t)
             if new_atom != orig_atom:
                 var out = lits.copy()
                 out[ki] = Literal(lits[ki].negated, new_atom)
@@ -375,7 +324,7 @@ struct RewriteSet(Movable):
                 # Dynamic KBO termination check for unordered rules (`Rewrite.sml:255-257`).
                 if not rule.ordered and kbo_compare(arena, sub, repl) != KBO_GREATER:
                     continue
-                var new_root = _replace_one_subterm(arena, root, sub, repl)
+                var new_root = arena.replace_subterm(root, sub, repl)
                 if new_root != root:
                     return (new_root, rule.pid)
         return None
@@ -422,7 +371,7 @@ struct RewriteSet(Movable):
                     # Dynamic KBO termination check for unordered rules (`Rewrite.sml:255-257`).
                     if not rule.ordered and kbo_compare(arena, sub, repl) != KBO_GREATER:
                         continue
-                    var new_atom = _replace_one_subterm(arena, atom, sub, repl)
+                    var new_atom = arena.replace_subterm(atom, sub, repl)
                     if new_atom == atom:
                         continue
                     var new_lits = lits.copy()
@@ -610,6 +559,12 @@ struct UnitStore(Movable):
                 self.by_key[key].append(idx)
         self.entries = kept^
 
+    def _entry_matches(self, arena: TermArena, u: UnitEntry, target_atom: TermId) -> Bool:
+        if u.is_ground:
+            return u.lit.atom == target_atom
+        var subst = Subst()
+        return arena.match_term(u.lit.atom, target_atom, subst)
+
     def check_literal(
         self,
         arena: TermArena,
@@ -626,30 +581,16 @@ struct UnitStore(Movable):
             ref b = self.by_key[pos_key]
             for i in range(len(b)):
                 ref u = self.entries[b[i]]
-                if not labels_subset(u.labels, cl_labels):
-                    continue
-                if u.is_ground:
-                    if u.lit.atom == lit.atom:
-                        return (UInt8(1), u.pid)
-                else:
-                    var subst = Subst()
-                    if arena.match_term(u.lit.atom, lit.atom, subst):
-                        return (UInt8(1), u.pid)
+                if labels_subset(u.labels, cl_labels) and self._entry_matches(arena, u, lit.atom):
+                    return (UInt8(1), u.pid)
         # 2. Check opposite-sign units (unit literal deletion).
         var neg_key = self._bucket_key(arena, lit.negate())
         if neg_key in self.by_key:
             ref b = self.by_key[neg_key]
             for i in range(len(b)):
                 ref u = self.entries[b[i]]
-                if not labels_subset(u.labels, cl_labels):
-                    continue
-                if u.is_ground:
-                    if u.lit.atom == lit.atom:
-                        return (UInt8(2), u.pid)
-                else:
-                    var subst = Subst()
-                    if arena.match_term(u.lit.atom, lit.atom, subst):
-                        return (UInt8(2), u.pid)
+                if labels_subset(u.labels, cl_labels) and self._entry_matches(arena, u, lit.atom):
+                    return (UInt8(2), u.pid)
         return (UInt8(0), ProofId(0))
 
     def check_literal_cross_level(
@@ -669,27 +610,15 @@ struct UnitStore(Movable):
             ref b = self.by_key[pos_key]
             for i in range(len(b)):
                 ref u = self.entries[b[i]]
-                if labels_subset(u.labels, cl_labels) or splits.is_deleted(u.labels):
-                    continue
-                if u.is_ground:
-                    if u.lit.atom == lit.atom:
-                        return (UInt8(1), u.pid, u.labels.copy())
-                else:
-                    var subst = Subst()
-                    if arena.match_term(u.lit.atom, lit.atom, subst):
-                        return (UInt8(1), u.pid, u.labels.copy())
+                if (not labels_subset(u.labels, cl_labels) and not splits.is_deleted(u.labels)
+                        and self._entry_matches(arena, u, lit.atom)):
+                    return (UInt8(1), u.pid, u.labels.copy())
         var neg_key = self._bucket_key(arena, lit.negate())
         if neg_key in self.by_key:
             ref b = self.by_key[neg_key]
             for i in range(len(b)):
                 ref u = self.entries[b[i]]
-                if labels_subset(u.labels, cl_labels) or splits.is_deleted(u.labels):
-                    continue
-                if u.is_ground:
-                    if u.lit.atom == lit.atom:
-                        return (UInt8(2), u.pid, u.labels.copy())
-                else:
-                    var subst = Subst()
-                    if arena.match_term(u.lit.atom, lit.atom, subst):
-                        return (UInt8(2), u.pid, u.labels.copy())
+                if (not labels_subset(u.labels, cl_labels) and not splits.is_deleted(u.labels)
+                        and self._entry_matches(arena, u, lit.atom)):
+                    return (UInt8(2), u.pid, u.labels.copy())
         return (UInt8(0), ProofId(0), List[Int32]())

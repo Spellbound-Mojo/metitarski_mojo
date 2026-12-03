@@ -575,3 +575,138 @@ struct TermArena(Movable):
                             stack.append((UInt8(0), String(", "), NO_TERM))
                     stack.append((UInt8(0), String(name, "("), NO_TERM))
         return out^
+
+    def has_skolem_const(self, tid: TermId) -> Bool:
+        """Iterative check: True iff `tid` contains at least one 0-ary Skolem constant."""
+        var stack: List[TermId] = [tid]
+        while len(stack) > 0:
+            var cur = stack.pop()
+            ref node = self.nodes[Int(cur)]
+            if node.kind == KIND_APP:
+                if Int(node.arity) == 0 and self.is_skolem_sym(node.sym):
+                    return True
+                var start = Int(node.data)
+                for i in range(Int(node.arity)):
+                    stack.append(self.arg_pool[start + i])
+        return False
+
+    def collect_ground_syms(self, tid: TermId, mut out: Dict[SymId, Bool]):
+        """Iterative collection of all 0-ary constant/Skolem `SymId`s occurring in `tid`."""
+        var stack: List[TermId] = [tid]
+        while len(stack) > 0:
+            var cur = stack.pop()
+            ref node = self.nodes[Int(cur)]
+            if node.kind == KIND_APP:
+                var ar = Int(node.arity)
+                if ar == 0:
+                    out[node.sym] = True
+                else:
+                    var start = Int(node.data)
+                    for i in range(ar):
+                        stack.append(self.arg_pool[start + i])
+
+    def collect_nonvar_subterms(self, root: TermId) -> List[TermId]:
+        """Iterative collection of all distinct non-variable application subterms of `root`."""
+        var out = List[TermId]()
+        var seen = Dict[TermId, Bool]()
+        var stack: List[TermId] = [root]
+        while len(stack) > 0:
+            var cur = stack.pop()
+            if cur in seen:
+                continue
+            seen[cur] = True
+            if self.nodes[Int(cur)].kind == KIND_APP:
+                out.append(cur)
+                var start = Int(self.nodes[Int(cur)].data)
+                for i in range(Int(self.nodes[Int(cur)].arity)):
+                    stack.append(self.arg_pool[start + i])
+        return out^
+
+    def collect_nonvar_paths(self, atom: TermId) -> List[Tuple[List[Int], TermId]]:
+        """Iterative preorder collection of all non-variable term occurrences `(path, subterm)`
+        strictly inside `atom`'s arguments (matching `Literal.nonVarTypedSubterms`).
+        """
+        var out = List[Tuple[List[Int], TermId]]()
+        if not self.is_app(atom):
+            return out^
+        var stack = List[Tuple[List[Int], TermId]]()
+        var astart = Int(self.nodes[Int(atom)].data)
+        var aarity = Int(self.nodes[Int(atom)].arity)
+        for i in range(aarity - 1, -1, -1):
+            var p: List[Int] = [i]
+            stack.append((p^, self.arg_pool[astart + i]))
+        while len(stack) > 0:
+            var item = stack.pop()
+            var path = item[0].copy()
+            var cur = item[1]
+            if self.nodes[Int(cur)].kind == KIND_APP:
+                out.append((path.copy(), cur))
+                var start = Int(self.nodes[Int(cur)].data)
+                var ar = Int(self.nodes[Int(cur)].arity)
+                for i in range(ar - 1, -1, -1):
+                    var cp = path.copy()
+                    cp.append(i)
+                    stack.append((cp^, self.arg_pool[start + i]))
+        return out^
+
+    def replace_subterm(mut self, root: TermId, target: TermId, repl: TermId) -> TermId:
+        """Iterative subterm replacement (`target -> repl`) inside `root`."""
+        if root == target:
+            return repl
+        var memo = Dict[TermId, TermId]()
+        var work: List[Tuple[TermId, Bool]] = [(root, False)]
+        while len(work) > 0:
+            var item = work.pop()
+            var cur = item[0]
+            var visited = item[1]
+            if cur in memo:
+                continue
+            if cur == target:
+                memo[cur] = repl
+                continue
+            if self.nodes[Int(cur)].kind != KIND_APP:
+                memo[cur] = cur
+                continue
+            var arity = Int(self.nodes[Int(cur)].arity)
+            var start = Int(self.nodes[Int(cur)].data)
+            var sym = self.nodes[Int(cur)].sym
+            if not visited:
+                work.append((cur, True))
+                for i in range(arity - 1, -1, -1):
+                    work.append((self.arg_pool[start + i], False))
+            else:
+                var new_args = List[TermId](capacity=arity)
+                var changed = False
+                for i in range(arity):
+                    var oc = self.arg_pool[start + i]
+                    var nc = memo.get(oc).or_else(oc)
+                    if nc != oc:
+                        changed = True
+                    new_args.append(nc)
+                memo[cur] = self.mk_app(sym, new_args) if changed else cur
+        return memo.get(root).or_else(root)
+
+    def replace_at_path(mut self, root: TermId, path: List[Int], repl: TermId) -> TermId:
+        """Iterative single-occurrence subterm replacement at exact tree `path` inside `root`."""
+        if len(path) == 0:
+            return repl
+        var trail = List[Tuple[TermId, Int]](capacity=len(path))
+        var cur = root
+        for d in range(len(path)):
+            var idx = path[d]
+            if not self.is_app(cur) or idx < 0 or idx >= Int(self.nodes[Int(cur)].arity):
+                return root
+            trail.append((cur, idx))
+            cur = self.arg(cur, idx)
+        var acc = repl
+        for d in range(len(trail) - 1, -1, -1):
+            var parent = trail[d][0]
+            var idx = trail[d][1]
+            var sym = self.nodes[Int(parent)].sym
+            var ar = Int(self.nodes[Int(parent)].arity)
+            var start = Int(self.nodes[Int(parent)].data)
+            var new_args = List[TermId](capacity=ar)
+            for i in range(ar):
+                new_args.append(acc if i == idx else self.arg_pool[start + i])
+            acc = self.mk_app(sym, new_args)
+        return acc

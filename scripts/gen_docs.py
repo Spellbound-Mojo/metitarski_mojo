@@ -927,6 +927,8 @@ def generate_mojo_api() -> str:
 def generate_prover_api() -> str:
     prover_m = parse_mojo_file(SRC_MT / "prover.mojo")
     tptp_m = parse_mojo_file(SRC_MT / "tptp.mojo")
+    smt2_m = parse_mojo_file(SRC_MT / "smt2.mojo")
+    formula_m = parse_mojo_file(SRC_MT / "formula.mojo")
     term_m = parse_mojo_file(SRC_MT / "term.mojo")
     clause_m = parse_mojo_file(SRC_MT / "clause.mojo")
 
@@ -958,11 +960,14 @@ def generate_prover_api() -> str:
     for name, items in _group_functions(prover_m.functions).items():
         lines.extend(_render_grouped_fn_card(name, items, anchors, heading_level=3))
 
-    # Section 2: TPTP Parsing
+    # Section 2: TPTP & SMT-LIB2 Parsing
     lines.extend([f"## TPTP parsing {{ #{anchors.claim('tptp-parsing')} }}", ""])
+    for st in formula_m.structs:
+        if st.name == "ParsedProblem":
+            lines.extend(_render_struct_compact(st, anchors))
     for st in tptp_m.structs:
         lines.extend(_render_struct_compact(st, anchors))
-    for name, items in _group_functions(tptp_m.functions).items():
+    for name, items in _group_functions(tptp_m.functions + smt2_m.functions).items():
         lines.extend(_render_grouped_fn_card(name, items, anchors, heading_level=3))
 
     # Section 3: Term Arena & Symbols

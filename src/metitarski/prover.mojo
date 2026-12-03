@@ -3,8 +3,8 @@
 from std.collections import Dict
 from std.time import perf_counter_ns
 from .term import (
-    TermArena, TermId, SymId, Subst,
-    KIND_APP, SYM_EQ, SYM_LE,
+    TermArena, TermId, Subst,
+    SYM_EQ, SYM_LE,
 )
 from .clause import (
     Literal, Clause, ClauseId, ProofId, NO_PROOF, MTProof,
@@ -141,143 +141,6 @@ struct ProveResult(Copyable, Movable):
 
     def is_counterexample(self) -> Bool:
         return self.status == STATUS_COUNTEREXAMPLE
-
-
-def _replace_subterm(mut arena: TermArena, root: TermId, target: TermId, repl: TermId) -> TermId:
-    """Iterative subterm replacement (`target -> repl`) inside `root`."""
-    if root == target:
-        return repl
-    var memo = Dict[TermId, TermId]()
-    var work: List[Tuple[TermId, Bool]] = [(root, False)]
-    while len(work) > 0:
-        var item = work.pop()
-        var cur = item[0]
-        var visited = item[1]
-        if cur in memo:
-            continue
-        if cur == target:
-            memo[cur] = repl
-            continue
-        if arena.nodes[Int(cur)].kind != KIND_APP:
-            memo[cur] = cur
-            continue
-        var arity = Int(arena.nodes[Int(cur)].arity)
-        var start = Int(arena.nodes[Int(cur)].data)
-        var sym = arena.nodes[Int(cur)].sym
-        if not visited:
-            work.append((cur, True))
-            for i in range(arity - 1, -1, -1):
-                work.append((arena.arg_pool[start + i], False))
-        else:
-            var new_args = List[TermId](capacity=arity)
-            var changed = False
-            for i in range(arity):
-                var oc = arena.arg_pool[start + i]
-                var nc = memo.get(oc).or_else(oc)
-                if nc != oc:
-                    changed = True
-                new_args.append(nc)
-            memo[cur] = arena.mk_app(sym, new_args) if changed else cur
-    return memo.get(root).or_else(root)
-
-
-def _collect_nonvar_subterms(arena: TermArena, root: TermId) -> List[TermId]:
-    """Iterative collection of all distinct non-variable subterms of `root`."""
-    var out = List[TermId]()
-    var seen = Dict[TermId, Bool]()
-    var stack: List[TermId] = [root]
-    while len(stack) > 0:
-        var cur = stack.pop()
-        if cur in seen:
-            continue
-        seen[cur] = True
-        if arena.nodes[Int(cur)].kind == KIND_APP:
-            out.append(cur)
-            var start = Int(arena.nodes[Int(cur)].data)
-            for i in range(Int(arena.nodes[Int(cur)].arity)):
-                stack.append(arena.arg_pool[start + i])
-    return out^
-
-
-def _collect_nonvar_subterm_paths(arena: TermArena, atom: TermId) -> List[Tuple[List[Int], TermId]]:
-    """Iterative preorder collection of ALL non-variable term occurrences `(path, subterm)`
-    strictly inside `atom`'s arguments (no deduplication across distinct paths, matching
-    `Literal.nonVarTypedSubterms` in MetiTarski 2.4 `Clause.sml:256`).
-    """
-    var out = List[Tuple[List[Int], TermId]]()
-    if not arena.is_app(atom):
-        return out^
-    var stack = List[Tuple[List[Int], TermId]]()
-    var astart = Int(arena.nodes[Int(atom)].data)
-    var aarity = Int(arena.nodes[Int(atom)].arity)
-    for i in range(aarity - 1, -1, -1):
-        var p: List[Int] = [i]
-        stack.append((p^, arena.arg_pool[astart + i]))
-    while len(stack) > 0:
-        var item = stack.pop()
-        var path = item[0].copy()
-        var cur = item[1]
-        if arena.nodes[Int(cur)].kind == KIND_APP:
-            out.append((path.copy(), cur))
-            var start = Int(arena.nodes[Int(cur)].data)
-            var ar = Int(arena.nodes[Int(cur)].arity)
-            for i in range(ar - 1, -1, -1):
-                var cp = path.copy()
-                cp.append(i)
-                stack.append((cp^, arena.arg_pool[start + i]))
-    return out^
-
-
-def _replace_at_path(mut arena: TermArena, root: TermId, path: List[Int], repl: TermId) -> TermId:
-    """Iterative single-occurrence subterm replacement at exact tree `path` inside `root`
-    (matching `Rule.rewrRule` / `Literal.replace` in MetiTarski 2.4 `Clause.sml:446`).
-    """
-    if len(path) == 0:
-        return repl
-    var trail = List[Tuple[TermId, Int]](capacity=len(path))
-    var cur = root
-    for d in range(len(path)):
-        var idx = path[d]
-        if not arena.is_app(cur) or idx < 0 or idx >= Int(arena.nodes[Int(cur)].arity):
-            return root
-        trail.append((cur, idx))
-        cur = arena.arg(cur, idx)
-    var acc = repl
-    for d in range(len(trail) - 1, -1, -1):
-        var node_tid = trail[d][0]
-        var child_idx = trail[d][1]
-        var sym = arena.nodes[Int(node_tid)].sym
-        var ar = Int(arena.nodes[Int(node_tid)].arity)
-        var start = Int(arena.nodes[Int(node_tid)].data)
-        var old_child = arena.arg_pool[start + child_idx]
-        if acc == old_child:
-            acc = node_tid
-            continue
-        var new_args = List[TermId](capacity=ar)
-        for i in range(ar):
-            if i == child_idx:
-                new_args.append(acc)
-            else:
-                new_args.append(arena.arg_pool[start + i])
-        acc = arena.mk_app(sym, new_args)
-    return acc
-
-
-def _term_has_skolem(arena: TermArena, root: TermId) -> Bool:
-    """True iff `root` contains at least one 0-ary Skolem constant (`Active.sml:117`)."""
-    var stack: List[TermId] = [root]
-    while len(stack) > 0:
-        var cur = stack.pop()
-        ref nd = arena.nodes[Int(cur)]
-        if nd.kind == KIND_APP:
-            if Int(nd.arity) == 0:
-                if arena.is_skolem_sym(nd.sym):
-                    return True
-            else:
-                var start = Int(nd.data)
-                for i in range(Int(nd.arity)):
-                    stack.append(arena.arg_pool[start + i])
-    return False
 
 
 def _idx_in_list(idx: Int, lst: List[Int]) -> Bool:
@@ -1274,7 +1137,7 @@ struct Prover(Movable):
                     continue
                 for ti in range(len(t_sel)):
                     var idx_t = t_sel[ti]
-                    var sub_paths = _collect_nonvar_subterm_paths(arena, t_lits[idx_t].atom)
+                    var sub_paths = arena.collect_nonvar_paths(t_lits[idx_t].atom)
                     for si in range(len(sub_paths)):
                         ref path = sub_paths[si][0]
                         var sub = sub_paths[si][1]
@@ -1309,7 +1172,7 @@ struct Prover(Movable):
                                 continue
 
                         # Single-occurrence replacement at exact `path` (`Clause.sml:446`).
-                        var replaced_atom = _replace_at_path(arena, sub_t_lits[idx_t].atom, path, to_sub)
+                        var replaced_atom = arena.replace_at_path(sub_t_lits[idx_t].atom, path, to_sub)
                         var out = List[Literal](capacity=len(e_lits) + len(t_lits) - 1)
                         out.append(Literal(sub_t_lits[idx_t].negated, replaced_atom))
                         for k in range(len(sub_t_lits)):
@@ -1571,15 +1434,14 @@ struct Prover(Movable):
                     return None
         return None
 
-    def prove(
+    def _seed_initial_clauses(
         mut self,
         mut arena: TermArena,
         negated_goal_clauses: List[List[Literal]],
-        use_auto_axioms: Bool = True,
-        extra_axioms: List[AxiomDef] = List[AxiomDef](),
-    ) raises -> ProveResult:
-        """Refute `negated_goal_clauses` together with auto-included special-function bound axioms."""
-        # 0. Pre-flight counterexample refutation (Gate MT-G4).
+        use_auto_axioms: Bool,
+        extra_axioms: List[AxiomDef],
+    ) raises -> Optional[ProveResult]:
+        """Run preflight counterexample check and admit negated goal + bound/division axioms."""
         self.start_ns = perf_counter_ns()
         self.limit_ns = self.config.time_limit_ms * 1_000_000 if self.config.time_limit_ms > 0 else 0
         self.eff_max_alg_syms = self.config.max_alg_clause_syms
@@ -1629,9 +1491,438 @@ struct Prover(Movable):
                 var proved = self._resolve_contradiction_loop(arena, ep[0], ep[1].copy())
                 if case .Some(pid) = proved:
                     return self._finish_proved(arena, pid)
+        return None
 
-        # 3. Main iterative given-clause loop with `LiteralNet`, `SplitStack`, `outside_sos_count`,
-        #    `unforced_backtrack`, and in-place `maxalg = 1001` retry.
+    def _try_waiting_empty_recovery(
+        mut self,
+        mut arena: TermArena,
+        outside_limit_hit: Bool,
+        mut last_retry_unknowns: Int,
+        mut outside_sos_count: Int,
+    ) raises -> Tuple[Bool, Optional[ProveResult]]:
+        """Handle empty `waiting` / `outside_sos_count` exhaustion:
+        (a) full-budget Z3 retry, (b) `unforced_backtrack`, (c) in-place `maxalg=1001` retry.
+
+        Returns `(should_continue, opt_proved_result)`.
+        """
+        if outside_limit_hit:
+            self.skipped_by_alg_or_weight = True
+
+        # (a) Full-budget RCF retry if prior Z3 timeouts occurred.
+        if (len(self.alg_clauses) > 0
+                and self.rcf.stats.smt_unknowns > last_retry_unknowns
+                and not self._timed_out()):
+            var rem_ms = (
+                (self.limit_ns - Int(perf_counter_ns() - self.start_ns)) // 1_000_000
+                if self.limit_ns > 0 else self.config.rcf_tlimit_ms * 4
+            )
+            if rem_ms > self.config.rcf_tlimit_ms:
+                var capped_ms = rem_ms - 300 if rem_ms > 600 else rem_ms
+                if capped_ms > 2000:
+                    capped_ms = 2000
+                last_retry_unknowns = self.rcf.stats.smt_unknowns
+                var saved_tlim = self.rcf.tlimit_ms
+                self.rcf.tlimit_ms = capped_ms
+                self.rcf.clear_unknown_cache()
+                var retry_res = self.rcf.check_sat(arena, self.alg_clauses)
+                self.rcf.tlimit_ms = saved_tlim
+                if retry_res == RCF_UNSAT:
+                    var empty = List[Literal]()
+                    var used_pids = self.alg_proof_ids.copy()
+                    var used_lbls = self._union_alg_labels()
+                    var ref_pid = self.proof.record(INF_DECISION, empty, used_pids^, "rcf_contradiction")
+                    var proved = self._resolve_contradiction_loop(arena, ref_pid, used_lbls^)
+                    if case .Some(pid) = proved:
+                        return (False, self._finish_proved(arena, pid))
+                    if not self.waiting.is_empty():
+                        outside_sos_count = 0
+                        return (True, None)
+
+        # (b) `unforcedBacktrack` on exhausted split branch (`SplitStack.sml:1110-1134`)!
+        if self.splits.depth() > 0:
+            var ubt = self.splits.unforced_backtrack()
+            if ubt.did_backtrack:
+                if ubt.popped_parent_proof_id != NO_PROOF:
+                    self.no_split_pids[ubt.popped_parent_proof_id] = True
+                self._purge_deleted_clauses(arena)
+                var r_emp = self._restore_clauses_list(arena, ubt.restored_clauses)
+                if r_emp:
+                    var ep = r_emp.take()
+                    var proved = self._resolve_contradiction_loop(arena, ep[0], ep[1].copy())
+                    if case .Some(pid) = proved:
+                        return (False, self._finish_proved(arena, pid))
+                outside_sos_count = 0
+                return (True, None)
+
+        # (c) In-place `maxalg = 1001` retry preserving level-0 clauses (`Resolution.sml:270-298`)!
+        if (self.config.rerun_high_max_alg and self.eff_max_alg_syms < 1000
+                and self.skipped_by_alg_or_weight and not self._timed_out()):
+            self.eff_max_alg_syms = 1001
+            self.waiting.max_weight = 0.0
+            outside_sos_count = 0
+
+            var lvl0_clauses = List[Clause]()
+            for ai in range(len(self.active)):
+                if len(self.active[ai].labels) == 0:
+                    lvl0_clauses.append(self.active[ai].copy())
+            var saved_lvl0 = self.splits.collect_level0_restored()
+            for si in range(len(saved_lvl0)):
+                ref sc = saved_lvl0[si]
+                var rcid = self.next_clause_id
+                self.next_clause_id += 1
+                lvl0_clauses.append(
+                    Clause(rcid, sc.lits.copy(), List[Int32](), sc.is_sos, sc.distance, sc.proof_id, "lvl0_retry")
+                )
+            while not self.waiting.is_empty():
+                var wopt = self.waiting.pop()
+                if wopt:
+                    var wcl = wopt.take()
+                    if len(wcl.labels) == 0:
+                        lvl0_clauses.append(wcl^)
+
+            self.active.clear()
+            self.lit_net.clear()
+            self.eq_active.clear()
+            self.alg_clauses.clear()
+            self.alg_proof_ids.clear()
+            self.alg_labels.clear()
+            self.univ_alg_clauses.clear()
+            self.univ_alg_pids.clear()
+            self.univ_alg_labels.clear()
+            self.seen_labels.clear()
+            self.no_split_pids.clear()
+            self.speculative_split_lits.clear()
+            self.units = UnitStore()
+            self.rewrites = RewriteSet()
+            self.splits = SplitStack(max_depth=self.config.max_split_depth)
+
+            var alg_added = False
+            for li in range(len(lvl0_clauses)):
+                var lcl = lvl0_clauses[li].copy()
+                var lkey = lcl.canonical_key()
+                if lkey in self.seen_labels:
+                    continue
+                self.seen_labels[lkey] = List[Int32]()
+                if len(lcl.lits) == 1:
+                    self.units.add(arena, lcl.lits[0], lcl.proof_id, lcl.labels)
+                    _ = self.rewrites.add_unit_eq(arena, lcl.lits[0], lcl.proof_id, lcl.labels)
+                if (lcl.is_algebraic(arena) and lcl.symbol_count(arena) <= self.eff_max_alg_syms
+                        and not self._has_alg_pid(lcl.proof_id)):
+                    self.alg_clauses.append(lcl.lits.copy())
+                    self.alg_proof_ids.append(lcl.proof_id)
+                    self.alg_labels.append(List[Int32]())
+                    alg_added = True
+                self.waiting.push(arena, lcl^, bypass_max_weight=True)
+            _ = self.rewrites.reduce_rules(arena, self.proof)
+            if alg_added:
+                var ref_res = self._check_alg_refutation(arena, None, NO_PROOF, List[Int32]())
+                if case .Some(rr) = ref_res:
+                    return (False, self._finish_proved(arena, rr[0]))
+            if not self.waiting.is_empty():
+                return (True, None)
+
+        return (False, None)
+
+    def _process_popped_algebraic(
+        mut self,
+        mut arena: TermArena,
+        mut given: Clause,
+    ) raises -> Tuple[Bool, Optional[ProveResult]]:
+        """Run popped-clause `checkAlgebraicClause`, lazy algebraic subsumption,
+        demodulation/neq_conv/unit simplification, and post-simplification `alg_clauses` registration.
+
+        Returns `(keep_given, opt_proved_result)`.
+        """
+        # MetiTarski `Resolution.sml:221-235, 305` `checkAlgebraicClause`:
+        # Test EVERY popped ground algebraic clause (even if `symbol_count > eff_max_alg_syms`!)
+        # against `self.alg_clauses` for immediate RCF refutation without bloating `self.alg_clauses`!
+        if (given.is_algebraic(arena) and not self._has_alg_pid(given.proof_id)
+                and not self._timed_out()):
+            var ref_res = self._check_alg_refutation(arena, given.lits.copy(), given.proof_id, given.labels)
+            if case .Some(rr) = ref_res:
+                var ref_pid = rr[0]
+                var used_lbls = rr[1].copy()
+                if not labels_subset(used_lbls, given.labels):
+                    self.splits.save_deleted_clause(
+                        used_lbls,
+                        RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos),
+                    )
+                var proved = self._resolve_contradiction_loop(arena, ref_pid, used_lbls^)
+                if case .Some(pid) = proved:
+                    return (False, self._finish_proved(arena, pid))
+                return (False, None)
+
+        # Lazy algebraic subsumption on popped `given` (`Resolution.sml:354` `clause_is_new`):
+        if (self.config.use_algebraic_subsumption
+                and (not self.config.use_sos or given.is_sos)
+                and not given.origin_name.startswith("goal_")
+                and len(self.alg_clauses) > 0 and not self._timed_out()):
+            var sub_alg_g = List[List[Literal]]()
+            var has_deeper_g = False
+            for ak in range(len(self.alg_clauses)):
+                if self.alg_proof_ids[ak] == given.proof_id:
+                    continue
+                if labels_subset(self.alg_labels[ak], given.labels):
+                    sub_alg_g.append(self.alg_clauses[ak].copy())
+                else:
+                    has_deeper_g = True
+            if len(sub_alg_g) > 0 and self.rcf.algebraic_subsumption(
+                arena, given.lits, sub_alg_g, quick=self.config.quick_alg_simp
+            ):
+                return (False, None)
+            if has_deeper_g and self.splits.depth() > 0:
+                var all_alg_g = List[List[Literal]]()
+                for ak in range(len(self.alg_clauses)):
+                    if self.alg_proof_ids[ak] != given.proof_id:
+                        all_alg_g.append(self.alg_clauses[ak].copy())
+                if len(all_alg_g) > 0 and self.rcf.algebraic_subsumption(
+                    arena, given.lits, all_alg_g, quick=self.config.quick_alg_simp
+                ):
+                    var alg_lbl = merge_labels(given.labels, self._union_alg_labels())
+                    self.splits.save_deleted_clause(
+                        alg_lbl,
+                        RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos),
+                    )
+                    return (False, None)
+
+        # Simplify popped `given` BEFORE `caseSplitClause` (`Resolution.sml:411`):
+        # demodulation (NOT hard-gated on `given.is_sos` when `use_sos=False`), `mkNeqConvs`,
+        # and unit reduction against rules/units added after `given` was enqueued!
+        var pre_pid = given.proof_id
+        if ((not self.config.use_sos or given.is_sos)
+                and given.origin_name != "equals_split"
+                and len(self.rewrites.rules) > 0):
+            if not self._demodulate_clause(arena, given.lits, given.labels, given.proof_id, given.proof_id):
+                return (False, None)
+            if given.is_empty():
+                var proved = self._resolve_contradiction_loop(arena, given.proof_id, given.labels.copy())
+                if case .Some(pid) = proved:
+                    return (False, self._finish_proved(arena, pid))
+                return (False, None)
+
+        if len(given.lits) >= 2:
+            if not self._apply_neq_convs(arena, given.lits, given.proof_id):
+                return (False, None)
+            if given.is_empty():
+                var proved = self._resolve_contradiction_loop(arena, given.proof_id, given.labels.copy())
+                if case .Some(pid) = proved:
+                    return (False, self._finish_proved(arena, pid))
+                return (False, None)
+
+        # Unit reduction on popped `given` against units added after `given` was enqueued (`Resolution.sml:411`).
+        if len(self.units.entries) > 0 and len(given.lits) > 0:
+            var unit_dropped = False
+            var ui = 0
+            while ui < len(given.lits):
+                var chk = self.units.check_literal(arena, given.lits[ui], given.labels)
+                if chk[0] == 1 and chk[1] != given.proof_id:
+                    unit_dropped = True
+                    break
+                if chk[0] == 2:
+                    _ = given.lits.pop(ui)
+                    var rp: List[ProofId] = [chk[1], given.proof_id]
+                    given.proof_id = self.proof.record(INF_RESOLVE, given.lits, rp^, "unit_del")
+                    if given.is_empty():
+                        break
+                else:
+                    ui += 1
+            if unit_dropped:
+                return (False, None)
+            if given.is_empty():
+                var proved = self._resolve_contradiction_loop(arena, given.proof_id, given.labels.copy())
+                if case .Some(pid) = proved:
+                    return (False, self._finish_proved(arena, pid))
+                return (False, None)
+
+        if given.proof_id != pre_pid:
+            var dkey = given.canonical_key()
+            if dkey in self.seen_labels:
+                ref prev_lbls = self.seen_labels[dkey]
+                if not self.splits.is_deleted(prev_lbls) and labels_subset(prev_lbls, given.labels):
+                    return (False, None)
+            self.seen_labels[dkey] = given.labels.copy()
+            if len(given.lits) == 1:
+                self.units.add(arena, given.lits[0], given.proof_id, given.labels)
+                if len(given.labels) == 0:
+                    var bd_emp = self._register_unit_rewrite_and_back_demod(
+                        arena, given.lits[0], given.proof_id, given.labels
+                    )
+                    if bd_emp:
+                        var ep = bd_emp.take()
+                        var proved = self._resolve_contradiction_loop(arena, ep[0], ep[1].copy())
+                        if case .Some(pid) = proved:
+                            return (False, self._finish_proved(arena, pid))
+                        return (False, None)
+            if (given.is_algebraic(arena) and given.symbol_count(arena) <= self.eff_max_alg_syms
+                    and not self._has_alg_pid(given.proof_id)):
+                self.alg_clauses.append(given.lits.copy())
+                self.alg_proof_ids.append(given.proof_id)
+                self.alg_labels.append(given.labels.copy())
+                var ref_res = self._check_alg_refutation(arena, None, NO_PROOF, given.labels)
+                if case .Some(rr) = ref_res:
+                    var proved = self._resolve_contradiction_loop(arena, rr[0], rr[1].copy())
+                    if case .Some(pid) = proved:
+                        return (False, self._finish_proved(arena, pid))
+                    return (False, None)
+
+        return (True, None)
+
+    def _collect_given_inferences(
+        self,
+        mut arena: TermArena,
+        given: Clause,
+        given_has_eq: Bool,
+        mut step_derived: List[_DerivedClause],
+    ) raises -> Bool:
+        """Collect all deductions of `given` (`Active.deduce`): splits, reflexivity, Sturm bounds,
+        indexed binary resolution, and paramodulation. Returns `False` if timed out.
+        """
+        var max_part = _split_lits_by_max(arena, given.lits)
+        ref max_lits = max_part[0]
+        ref non_max_lits = max_part[1]
+
+        # 1. Product sign-splitting restricted to `largestLiterals` (`Active.sml:103`).
+        var p_splits = product_split_clause(arena, max_lits)
+        for si in range(len(p_splits)):
+            var br = p_splits[si].copy()
+            for ni in range(len(non_max_lits)):
+                br.append(non_max_lits[ni])
+            var parents: List[ProofId] = [given.proof_id]
+            step_derived.append(_DerivedClause(br^, given.labels.copy(), given.is_sos, INF_SPLIT, parents^, "product_split"))
+
+        # 2. Ground quotient sign-splitting restricted to `largestLiterals` (guarded by config toggle).
+        if self.config.use_quotient_zero_split and (not self.config.use_sos or given.is_sos):
+            var q_splits = quotient_zero_split_clause(arena, max_lits)
+            for si in range(len(q_splits)):
+                var br = q_splits[si].copy()
+                for ni in range(len(non_max_lits)):
+                    br.append(non_max_lits[ni])
+                var parents: List[ProofId] = [given.proof_id]
+                step_derived.append(_DerivedClause(br^, given.labels.copy(), given.is_sos, INF_SPLIT, parents^, "quotient_split"))
+
+        # 3. Equality splitting restricted to `largestLiterals` + Skolem check (`Active.sml:117, 134`).
+        if not self.config.use_sos or given.is_sos:
+            var eq_cands = List[Literal]()
+            var eq_rest = non_max_lits.copy()
+            for mi in range(len(max_lits)):
+                ref ml = max_lits[mi]
+                if (not ml.negated and arena.is_app(ml.atom)
+                        and arena.nodes[Int(ml.atom)].sym == SYM_EQ
+                        and arena.has_skolem_const(ml.atom)):
+                    eq_cands.append(ml)
+                else:
+                    eq_rest.append(ml)
+            if len(eq_cands) > 0:
+                var eq_splits = equals_split_clause(arena, eq_cands)
+                for si in range(len(eq_splits)):
+                    var br = eq_splits[si].copy()
+                    for ni in range(len(eq_rest)):
+                        br.append(eq_rest[ni])
+                    var parents: List[ProofId] = [given.proof_id]
+                    step_derived.append(
+                        _DerivedClause(
+                            br^, given.labels.copy(), given.is_sos, INF_SPLIT,
+                            parents^, "equals_split", skip_rewrite_pid=given.proof_id,
+                        )
+                    )
+
+            # 4. Square/product-zero splitting restricted to `largestLiterals` (`Active.sml:236`).
+            var sq_splits = square_split_clause(arena, max_lits)
+            for si in range(len(sq_splits)):
+                var br = sq_splits[si].copy()
+                for ni in range(len(non_max_lits)):
+                    br.append(non_max_lits[ni])
+                var parents: List[ProofId] = [given.proof_id]
+                step_derived.append(_DerivedClause(br^, given.labels.copy(), given.is_sos, INF_SPLIT, parents^, "square_split"))
+
+        # 5. Reflexivity resolution (`Clause.sml`).
+        self._collect_reflexivity_resolve(arena, given, step_derived)
+
+        # 6. Exact Sturm nonlinear special-function bound deduction (guarded by config toggle).
+        if self.config.use_sturm_deduce and (not self.config.use_sos or given.is_sos):
+            var sf_bounds = sturm_deduce_sf_bounds(arena, given.lits)
+            for bi in range(len(sf_bounds)):
+                var parents: List[ProofId] = [given.proof_id]
+                step_derived.append(
+                    _DerivedClause(sf_bounds[bi].copy(), given.labels.copy(), given.is_sos, INF_DECISION, parents^, "sturm_sf_bound")
+                )
+
+        # 7. Indexed binary resolution via `LiteralNet`.
+        var given_is_lgen_or_gen = (
+            not given.is_sos
+            and (
+                given.origin_name.endswith("_le")
+                or given.origin_name.endswith("_lt")
+                or given.origin_name.startswith("leq_")
+            )
+        )
+        var cand_indices = self.lit_net.query_complementary(arena, given)
+        for ci in range(len(cand_indices)):
+            if self._timed_out():
+                return False
+            var ai = cand_indices[ci]
+            if ai >= len(self.active):
+                continue
+            var partner = self.active[ai].copy()
+            if self.splits.is_deleted(partner.labels):
+                continue
+            if self.config.use_sos and not given.is_sos and not partner.is_sos:
+                continue
+            # In Original MetiTarski 2.4, `lgen` bound axioms all have positive `lgen` heads
+            # and `general.ax` uses `<=` (distinct predicate from `lgen`), so expanded `_le`/`_lt`
+            # bound axioms and `leq_*` division axioms never cross-resolve outside SOS.
+            if given_is_lgen_or_gen and not partner.is_sos:
+                var p_is_lgen_or_gen = (
+                    partner.origin_name.endswith("_le")
+                    or partner.origin_name.endswith("_lt")
+                    or partner.origin_name.startswith("leq_")
+                )
+                if p_is_lgen_or_gen:
+                    continue
+            self._collect_resolve_pair(arena, given, partner, step_derived)
+
+        # 8. Paramodulation: active positive equations into `given`.
+        for ei in range(len(self.eq_active)):
+            if self._timed_out():
+                return False
+            var ai = self.eq_active[ei]
+            if ai >= len(self.active):
+                continue
+            var eq_cl = self.active[ai].copy()
+            if self.splits.is_deleted(eq_cl.labels):
+                continue
+            if self.config.use_sos and not given.is_sos and not eq_cl.is_sos:
+                continue
+            self._collect_paramodulate(arena, eq_cl, given, step_derived)
+
+        # 9. Paramodulation: `given` (if positive equation) into active clauses.
+        if given_has_eq:
+            for ai in range(len(self.active)):
+                if self._timed_out():
+                    return False
+                var target = self.active[ai].copy()
+                if self.splits.is_deleted(target.labels):
+                    continue
+                if self.config.use_sos and not given.is_sos and not target.is_sos:
+                    continue
+                self._collect_paramodulate(arena, given, target, step_derived)
+
+        return True
+
+    def prove(
+        mut self,
+        mut arena: TermArena,
+        negated_goal_clauses: List[List[Literal]],
+        use_auto_axioms: Bool = True,
+        extra_axioms: List[AxiomDef] = List[AxiomDef](),
+    ) raises -> ProveResult:
+        """Refute `negated_goal_clauses` together with auto-included special-function bound axioms."""
+        var seeded = self._seed_initial_clauses(arena, negated_goal_clauses, use_auto_axioms, extra_axioms)
+        if seeded:
+            return seeded.take()
+
+        # Main iterative given-clause loop with `LiteralNet`, `SplitStack`, `outside_sos_count`,
+        # `unforced_backtrack`, and in-place `maxalg = 1001` retry.
         var last_retry_unknowns = 0
         var outside_sos_count = 0
 
@@ -1646,122 +1937,13 @@ struct Prover(Movable):
                 and outside_sos_count > self.config.max_run_outside_sos
             )
             if self.waiting.is_empty() or outside_limit_hit:
-                if outside_limit_hit:
-                    self.skipped_by_alg_or_weight = True
-
-                # (a) Full-budget RCF retry if prior Z3 timeouts occurred.
-                if (len(self.alg_clauses) > 0
-                        and self.rcf.stats.smt_unknowns > last_retry_unknowns
-                        and not self._timed_out()):
-                    var rem_ms = (
-                        (self.limit_ns - Int(perf_counter_ns() - self.start_ns)) // 1_000_000
-                        if self.limit_ns > 0 else self.config.rcf_tlimit_ms * 4
-                    )
-                    if rem_ms > self.config.rcf_tlimit_ms:
-                        var capped_ms = rem_ms - 300 if rem_ms > 600 else rem_ms
-                        if capped_ms > 2000:
-                            capped_ms = 2000
-                        last_retry_unknowns = self.rcf.stats.smt_unknowns
-                        var saved_tlim = self.rcf.tlimit_ms
-                        self.rcf.tlimit_ms = capped_ms
-                        self.rcf.clear_unknown_cache()
-                        var retry_res = self.rcf.check_sat(arena, self.alg_clauses)
-                        self.rcf.tlimit_ms = saved_tlim
-                        if retry_res == RCF_UNSAT:
-                            var empty = List[Literal]()
-                            var used_pids = self.alg_proof_ids.copy()
-                            var used_lbls = self._union_alg_labels()
-                            var ref_pid = self.proof.record(INF_DECISION, empty, used_pids^, "rcf_contradiction")
-                            var proved = self._resolve_contradiction_loop(arena, ref_pid, used_lbls^)
-                            if case .Some(pid) = proved:
-                                return self._finish_proved(arena, pid)
-                            if not self.waiting.is_empty():
-                                outside_sos_count = 0
-                                continue
-
-                # (b) `unforcedBacktrack` on exhausted split branch (`SplitStack.sml:1110-1134`)!
-                if self.splits.depth() > 0:
-                    var ubt = self.splits.unforced_backtrack()
-                    if ubt.did_backtrack:
-                        if ubt.popped_parent_proof_id != NO_PROOF:
-                            self.no_split_pids[ubt.popped_parent_proof_id] = True
-                        self._purge_deleted_clauses(arena)
-                        var r_emp = self._restore_clauses_list(arena, ubt.restored_clauses)
-                        if r_emp:
-                            var ep = r_emp.take()
-                            var proved = self._resolve_contradiction_loop(arena, ep[0], ep[1].copy())
-                            if case .Some(pid) = proved:
-                                return self._finish_proved(arena, pid)
-                        outside_sos_count = 0
-                        continue
-
-                # (c) In-place `maxalg = 1001` retry preserving level-0 clauses (`Resolution.sml:270-298`)!
-                if (self.config.rerun_high_max_alg and self.eff_max_alg_syms < 1000
-                        and self.skipped_by_alg_or_weight and not self._timed_out()):
-                    self.eff_max_alg_syms = 1001
-                    self.waiting.max_weight = 0.0
-                    outside_sos_count = 0
-
-                    var lvl0_clauses = List[Clause]()
-                    for ai in range(len(self.active)):
-                        if len(self.active[ai].labels) == 0:
-                            lvl0_clauses.append(self.active[ai].copy())
-                    var saved_lvl0 = self.splits.collect_level0_restored()
-                    for si in range(len(saved_lvl0)):
-                        ref sc = saved_lvl0[si]
-                        var rcid = self.next_clause_id
-                        self.next_clause_id += 1
-                        lvl0_clauses.append(
-                            Clause(rcid, sc.lits.copy(), List[Int32](), sc.is_sos, sc.distance, sc.proof_id, "lvl0_retry")
-                        )
-                    while not self.waiting.is_empty():
-                        var wopt = self.waiting.pop()
-                        if wopt:
-                            var wcl = wopt.take()
-                            if len(wcl.labels) == 0:
-                                lvl0_clauses.append(wcl^)
-
-                    self.active.clear()
-                    self.lit_net.clear()
-                    self.eq_active.clear()
-                    self.alg_clauses.clear()
-                    self.alg_proof_ids.clear()
-                    self.alg_labels.clear()
-                    self.univ_alg_clauses.clear()
-                    self.univ_alg_pids.clear()
-                    self.univ_alg_labels.clear()
-                    self.seen_labels.clear()
-                    self.no_split_pids.clear()
-                    self.speculative_split_lits.clear()
-                    self.units = UnitStore()
-                    self.rewrites = RewriteSet()
-                    self.splits = SplitStack(max_depth=self.config.max_split_depth)
-
-                    var alg_added = False
-                    for li in range(len(lvl0_clauses)):
-                        var lcl = lvl0_clauses[li].copy()
-                        var lkey = lcl.canonical_key()
-                        if lkey in self.seen_labels:
-                            continue
-                        self.seen_labels[lkey] = List[Int32]()
-                        if len(lcl.lits) == 1:
-                            self.units.add(arena, lcl.lits[0], lcl.proof_id, lcl.labels)
-                            _ = self.rewrites.add_unit_eq(arena, lcl.lits[0], lcl.proof_id, lcl.labels)
-                        if (lcl.is_algebraic(arena) and lcl.symbol_count(arena) <= self.eff_max_alg_syms
-                                and not self._has_alg_pid(lcl.proof_id)):
-                            self.alg_clauses.append(lcl.lits.copy())
-                            self.alg_proof_ids.append(lcl.proof_id)
-                            self.alg_labels.append(List[Int32]())
-                            alg_added = True
-                        self.waiting.push(arena, lcl^, bypass_max_weight=True)
-                    _ = self.rewrites.reduce_rules(arena, self.proof)
-                    if alg_added:
-                        var ref_res = self._check_alg_refutation(arena, None, NO_PROOF, List[Int32]())
-                        if case .Some(rr) = ref_res:
-                            return self._finish_proved(arena, rr[0])
-                    if not self.waiting.is_empty():
-                        continue
-
+                var rec = self._try_waiting_empty_recovery(
+                    arena, outside_limit_hit, last_retry_unknowns, outside_sos_count
+                )
+                if case .Some(res) = rec[1]:
+                    return res.copy()
+                if rec[0]:
+                    continue
                 break
 
             var given_opt = self.waiting.pop()
@@ -1798,142 +1980,15 @@ struct Prover(Movable):
                     return self._finish_proved(arena, pid)
                 continue
 
-            # MetiTarski `Resolution.sml:221-235, 305` `checkAlgebraicClause`:
-            # Test EVERY popped ground algebraic clause (even if `symbol_count > eff_max_alg_syms`!)
-            # against `self.alg_clauses` for immediate RCF refutation without bloating `self.alg_clauses`!
-            if (given.is_algebraic(arena) and not self._has_alg_pid(given.proof_id)
-                    and not self._timed_out()):
-                var ref_res = self._check_alg_refutation(arena, given.lits.copy(), given.proof_id, given.labels)
-                if case .Some(rr) = ref_res:
-                    var ref_pid = rr[0]
-                    var used_lbls = rr[1].copy()
-                    if not labels_subset(used_lbls, given.labels):
-                        self.splits.save_deleted_clause(
-                            used_lbls,
-                            RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos),
-                        )
-                    var proved = self._resolve_contradiction_loop(arena, ref_pid, used_lbls^)
-                    if case .Some(pid) = proved:
-                        return self._finish_proved(arena, pid)
-                    continue
-
-            # Lazy algebraic subsumption on popped `given` (`Resolution.sml:354` `clause_is_new`):
-            if (self.config.use_algebraic_subsumption
-                    and (not self.config.use_sos or given.is_sos)
-                    and not given.origin_name.startswith("goal_")
-                    and len(self.alg_clauses) > 0 and not self._timed_out()):
-                var sub_alg_g = List[List[Literal]]()
-                var has_deeper_g = False
-                for ak in range(len(self.alg_clauses)):
-                    if self.alg_proof_ids[ak] == given.proof_id:
-                        continue
-                    if labels_subset(self.alg_labels[ak], given.labels):
-                        sub_alg_g.append(self.alg_clauses[ak].copy())
-                    else:
-                        has_deeper_g = True
-                if len(sub_alg_g) > 0 and self.rcf.algebraic_subsumption(
-                    arena, given.lits, sub_alg_g, quick=self.config.quick_alg_simp
-                ):
-                    continue
-                if has_deeper_g and self.splits.depth() > 0:
-                    var all_alg_g = List[List[Literal]]()
-                    for ak in range(len(self.alg_clauses)):
-                        if self.alg_proof_ids[ak] != given.proof_id:
-                            all_alg_g.append(self.alg_clauses[ak].copy())
-                    if len(all_alg_g) > 0 and self.rcf.algebraic_subsumption(
-                        arena, given.lits, all_alg_g, quick=self.config.quick_alg_simp
-                    ):
-                        var alg_lbl = merge_labels(given.labels, self._union_alg_labels())
-                        self.splits.save_deleted_clause(
-                            alg_lbl,
-                            RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos),
-                        )
-                        continue
-
-            # Simplify popped `given` BEFORE `caseSplitClause` (`Resolution.sml:411`):
-            # demodulation (NOT hard-gated on `given.is_sos` when `use_sos=False`), `mkNeqConvs`,
-            # and unit reduction against rules/units added after `given` was enqueued!
-            var pre_pid = given.proof_id
-            if ((not self.config.use_sos or given.is_sos)
-                    and given.origin_name != "equals_split"
-                    and len(self.rewrites.rules) > 0):
-                if not self._demodulate_clause(arena, given.lits, given.labels, given.proof_id, given.proof_id):
-                    continue
-                if given.is_empty():
-                    var proved = self._resolve_contradiction_loop(arena, given.proof_id, given.labels.copy())
-                    if case .Some(pid) = proved:
-                        return self._finish_proved(arena, pid)
-                    continue
-
-            if len(given.lits) >= 2:
-                if not self._apply_neq_convs(arena, given.lits, given.proof_id):
-                    continue
-                if given.is_empty():
-                    var proved = self._resolve_contradiction_loop(arena, given.proof_id, given.labels.copy())
-                    if case .Some(pid) = proved:
-                        return self._finish_proved(arena, pid)
-                    continue
-
-            # Unit reduction on popped `given` against units added after `given` was enqueued (`Resolution.sml:411`).
-            if len(self.units.entries) > 0 and len(given.lits) > 0:
-                var unit_dropped = False
-                var ui = 0
-                while ui < len(given.lits):
-                    var chk = self.units.check_literal(arena, given.lits[ui], given.labels)
-                    if chk[0] == 1 and chk[1] != given.proof_id:
-                        unit_dropped = True
-                        break
-                    if chk[0] == 2:
-                        _ = given.lits.pop(ui)
-                        var rp: List[ProofId] = [chk[1], given.proof_id]
-                        given.proof_id = self.proof.record(INF_RESOLVE, given.lits, rp^, "unit_del")
-                        if given.is_empty():
-                            break
-                    else:
-                        ui += 1
-                if unit_dropped:
-                    continue
-                if given.is_empty():
-                    var proved = self._resolve_contradiction_loop(arena, given.proof_id, given.labels.copy())
-                    if case .Some(pid) = proved:
-                        return self._finish_proved(arena, pid)
-                    continue
-
-            if given.proof_id != pre_pid:
-                var dkey = given.canonical_key()
-                if dkey in self.seen_labels:
-                    ref prev_lbls = self.seen_labels[dkey]
-                    if not self.splits.is_deleted(prev_lbls) and labels_subset(prev_lbls, given.labels):
-                        continue
-                self.seen_labels[dkey] = given.labels.copy()
-                if len(given.lits) == 1:
-                    self.units.add(arena, given.lits[0], given.proof_id, given.labels)
-                    if len(given.labels) == 0:
-                        var bd_emp = self._register_unit_rewrite_and_back_demod(
-                            arena, given.lits[0], given.proof_id, given.labels
-                        )
-                        if bd_emp:
-                            var ep = bd_emp.take()
-                            var proved = self._resolve_contradiction_loop(arena, ep[0], ep[1].copy())
-                            if case .Some(pid) = proved:
-                                return self._finish_proved(arena, pid)
-                            continue
-                if (given.is_algebraic(arena) and given.symbol_count(arena) <= self.eff_max_alg_syms
-                        and not self._has_alg_pid(given.proof_id)):
-                    self.alg_clauses.append(given.lits.copy())
-                    self.alg_proof_ids.append(given.proof_id)
-                    self.alg_labels.append(given.labels.copy())
-                    var ref_res = self._check_alg_refutation(arena, None, NO_PROOF, given.labels)
-                    if case .Some(rr) = ref_res:
-                        var proved = self._resolve_contradiction_loop(arena, rr[0], rr[1].copy())
-                        if case .Some(pid) = proved:
-                            return self._finish_proved(arena, pid)
-                        continue
+            var pop_res = self._process_popped_algebraic(arena, given)
+            if case .Some(res) = pop_res[1]:
+                return res.copy()
+            if not pop_res[0]:
+                continue
 
             # MetiTarski `Resolution.sml:393-431` & `Active.sml:361-369` ground case-splitting (`SplitStack`):
             # 1) Normal split on ground clause with >= 2 special `<=` literals, OR
-            # 2) Speculative split fallback when algebraic literal deletion returned `RCF_UNKNOWN`
-            #    (`SplitStack.sml:999-1001`).
+            # 2) Speculative split fallback when algebraic literal deletion returned `RCF_UNKNOWN`.
             # Process `clLeft` straight into `active` in the SAME iteration (not via `waiting`)!
             if (self.config.use_splitting and self.splits.can_split()
                     and len(given.lits) >= 2 and given.is_ground(arena)
@@ -1994,137 +2049,9 @@ struct Prover(Movable):
             # Collect all consequences of `given` in one batch (`Active.deduce`), then admit with
             # utility sorting and uniform step distance `given.distance + ((k + 1) // 2)`!
             var step_derived = List[_DerivedClause]()
-            var max_part = _split_lits_by_max(arena, given.lits)
-            ref max_lits = max_part[0]
-            ref non_max_lits = max_part[1]
+            if not self._collect_given_inferences(arena, given, given_has_eq, step_derived):
+                return self._make_result(STATUS_LIMIT, NO_PROOF)
 
-            # 1. Product sign-splitting restricted to `largestLiterals` (`Active.sml:103`).
-            var p_splits = product_split_clause(arena, max_lits)
-            for si in range(len(p_splits)):
-                var br = p_splits[si].copy()
-                for ni in range(len(non_max_lits)):
-                    br.append(non_max_lits[ni])
-                var parents: List[ProofId] = [given.proof_id]
-                step_derived.append(_DerivedClause(br^, given.labels.copy(), given.is_sos, INF_SPLIT, parents^, "product_split"))
-
-            # 2. Ground quotient sign-splitting restricted to `largestLiterals` (guarded by config toggle).
-            if self.config.use_quotient_zero_split and (not self.config.use_sos or given.is_sos):
-                var q_splits = quotient_zero_split_clause(arena, max_lits)
-                for si in range(len(q_splits)):
-                    var br = q_splits[si].copy()
-                    for ni in range(len(non_max_lits)):
-                        br.append(non_max_lits[ni])
-                    var parents: List[ProofId] = [given.proof_id]
-                    step_derived.append(_DerivedClause(br^, given.labels.copy(), given.is_sos, INF_SPLIT, parents^, "quotient_split"))
-
-            # 3. Equality splitting restricted to `largestLiterals` + Skolem check (`Active.sml:117, 134`).
-            if not self.config.use_sos or given.is_sos:
-                var eq_cands = List[Literal]()
-                var eq_rest = non_max_lits.copy()
-                for mi in range(len(max_lits)):
-                    ref ml = max_lits[mi]
-                    if (not ml.negated and arena.is_app(ml.atom)
-                            and arena.nodes[Int(ml.atom)].sym == SYM_EQ
-                            and _term_has_skolem(arena, ml.atom)):
-                        eq_cands.append(ml)
-                    else:
-                        eq_rest.append(ml)
-                if len(eq_cands) > 0:
-                    var eq_splits = equals_split_clause(arena, eq_cands)
-                    for si in range(len(eq_splits)):
-                        var br = eq_splits[si].copy()
-                        for ni in range(len(eq_rest)):
-                            br.append(eq_rest[ni])
-                        var parents: List[ProofId] = [given.proof_id]
-                        step_derived.append(
-                            _DerivedClause(
-                                br^, given.labels.copy(), given.is_sos, INF_SPLIT,
-                                parents^, "equals_split", skip_rewrite_pid=given.proof_id,
-                            )
-                        )
-
-                # 4. Square/product-zero splitting restricted to `largestLiterals` (`Active.sml:236`).
-                var sq_splits = square_split_clause(arena, max_lits)
-                for si in range(len(sq_splits)):
-                    var br = sq_splits[si].copy()
-                    for ni in range(len(non_max_lits)):
-                        br.append(non_max_lits[ni])
-                    var parents: List[ProofId] = [given.proof_id]
-                    step_derived.append(_DerivedClause(br^, given.labels.copy(), given.is_sos, INF_SPLIT, parents^, "square_split"))
-
-            # 5. Reflexivity resolution (`Clause.sml`).
-            self._collect_reflexivity_resolve(arena, given, step_derived)
-
-            # 6. Exact Sturm nonlinear special-function bound deduction (guarded by config toggle).
-            if self.config.use_sturm_deduce and (not self.config.use_sos or given.is_sos):
-                var sf_bounds = sturm_deduce_sf_bounds(arena, given.lits)
-                for bi in range(len(sf_bounds)):
-                    var parents: List[ProofId] = [given.proof_id]
-                    step_derived.append(
-                        _DerivedClause(sf_bounds[bi].copy(), given.labels.copy(), given.is_sos, INF_DECISION, parents^, "sturm_sf_bound")
-                    )
-
-            # 7. Indexed binary resolution via `LiteralNet`.
-            var given_is_lgen_or_gen = (
-                not given.is_sos
-                and (
-                    given.origin_name.endswith("_le")
-                    or given.origin_name.endswith("_lt")
-                    or given.origin_name.startswith("leq_")
-                )
-            )
-            var cand_indices = self.lit_net.query_complementary(arena, given)
-            for ci in range(len(cand_indices)):
-                if self._timed_out():
-                    return self._make_result(STATUS_LIMIT, NO_PROOF)
-                var ai = cand_indices[ci]
-                if ai >= len(self.active):
-                    continue
-                var partner = self.active[ai].copy()
-                if self.splits.is_deleted(partner.labels):
-                    continue
-                if self.config.use_sos and not given.is_sos and not partner.is_sos:
-                    continue
-                # In Original MetiTarski 2.4, `lgen` bound axioms all have positive `lgen` heads
-                # and `general.ax` uses `<=` (distinct predicate from `lgen`), so expanded `_le`/`_lt`
-                # bound axioms and `leq_*` division axioms never cross-resolve outside SOS.
-                if given_is_lgen_or_gen and not partner.is_sos:
-                    var p_is_lgen_or_gen = (
-                        partner.origin_name.endswith("_le")
-                        or partner.origin_name.endswith("_lt")
-                        or partner.origin_name.startswith("leq_")
-                    )
-                    if p_is_lgen_or_gen:
-                        continue
-                self._collect_resolve_pair(arena, given, partner, step_derived)
-
-            # 8. Paramodulation: active positive equations into `given`.
-            for ei in range(len(self.eq_active)):
-                if self._timed_out():
-                    return self._make_result(STATUS_LIMIT, NO_PROOF)
-                var ai = self.eq_active[ei]
-                if ai >= len(self.active):
-                    continue
-                var eq_cl = self.active[ai].copy()
-                if self.splits.is_deleted(eq_cl.labels):
-                    continue
-                if self.config.use_sos and not given.is_sos and not eq_cl.is_sos:
-                    continue
-                self._collect_paramodulate(arena, eq_cl, given, step_derived)
-
-            # 9. Paramodulation: `given` (if positive equation) into active clauses.
-            if given_has_eq:
-                for ai in range(len(self.active)):
-                    if self._timed_out():
-                        return self._make_result(STATUS_LIMIT, NO_PROOF)
-                    var target = self.active[ai].copy()
-                    if self.splits.is_deleted(target.labels):
-                        continue
-                    if self.config.use_sos and not given.is_sos and not target.is_sos:
-                        continue
-                    self._collect_paramodulate(arena, given, target, step_derived)
-
-            # Admit the full derived batch with utility sorting + uniform step distance!
             var proved = self._admit_step_derived(arena, step_derived, given.distance, given.labels)
             if case .Some(pid) = proved:
                 return self._finish_proved(arena, pid)

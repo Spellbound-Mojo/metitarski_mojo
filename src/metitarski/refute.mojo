@@ -22,6 +22,7 @@ from .term import (
     SYM_SQRT, SYM_CBRT, SYM_ABS, SYM_MIN, SYM_MAX, SYM_PI,
 )
 from .clause import Literal
+from .formula import rational_to_f64
 
 
 comptime _PI_F64: Float64 = 3.14159265358979323846
@@ -33,52 +34,19 @@ def _abs_f64(x: Float64) -> Float64:
     return -x if x < 0.0 else x
 
 
-def _rat_to_f64(arena: TermArena, tid: TermId) -> Optional[Float64]:
-    var r = arena.rat_value(tid)
-    try:
-        var nf = Float64(Int(r.numerator()))
-        var df = Float64(Int(r.denominator()))
-        if df == 0.0:
-            return None
-        return nf / df
-    except:
-        # Fallback for big integers: parse decimal string via Float64.
-        try:
-            var nf = Float64(String(r.numerator()))
-            var df = Float64(String(r.denominator()))
-            if df == 0.0 or isnan(nf) or isinf(nf) or isnan(df) or isinf(df):
-                return None
-            return nf / df
-        except:
-            return None
-
-
 def _collect_skolems_for_refute(
     arena: TermArena,
     clauses: List[List[Literal]],
 ) -> List[SymId]:
     var seen = Dict[SymId, Bool]()
-    var out = List[SymId]()
     for ci in range(len(clauses)):
         ref cl = clauses[ci]
         for li in range(len(cl)):
-            var stack: List[TermId] = [cl[li].atom]
-            var visited = Dict[TermId, Bool]()
-            while len(stack) > 0:
-                var cur = stack.pop()
-                if cur in visited:
-                    continue
-                visited[cur] = True
-                ref nd = arena.nodes[Int(cur)]
-                if nd.kind == KIND_APP:
-                    if nd.arity == 0 and nd.sym != SYM_PI:
-                        if nd.sym not in seen:
-                            seen[nd.sym] = True
-                            out.append(nd.sym)
-                    else:
-                        var start = Int(nd.data)
-                        for k in range(Int(nd.arity)):
-                            stack.append(arena.arg_pool[start + k])
+            arena.collect_ground_syms(cl[li].atom, seen)
+    var out = List[SymId](capacity=len(seen))
+    for entry in seen.items():
+        if entry.key != SYM_PI:
+            out.append(entry.key)
     return out^
 
 
@@ -100,7 +68,7 @@ def _eval_f64_strict(
         if nd.kind == KIND_VAR:
             return None
         if nd.kind == KIND_RAT:
-            var fv = _rat_to_f64(arena, cur)
+            var fv = rational_to_f64(arena.rat_value(cur))
             if not fv:
                 return None
             memo[cur] = fv.value()

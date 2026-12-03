@@ -21,10 +21,6 @@ from metitarski.arith import (
 )
 from metitarski.rcf import RCFEngine, RCF_UNSAT, sturm_deduce_sf_bounds
 from metitarski.axioms import AxiomDef, auto_include_axioms
-from metitarski.prover import (
-    _collect_nonvar_subterms, _replace_subterm,
-    _collect_nonvar_subterm_paths, _replace_at_path,
-)
 
 
 # Exact `judgment_shell.DependencyClass` codes (matching `judgment_shell/dependency_class.mojo`).
@@ -223,7 +219,7 @@ def _verify_paramod_step(
             if arena.is_var(from_t):
                 continue
             for ti in range(len(tgt_lits)):
-                var sub_paths = _collect_nonvar_subterm_paths(arena, tgt_lits[ti].atom)
+                var sub_paths = arena.collect_nonvar_paths(tgt_lits[ti].atom)
                 for si in range(len(sub_paths)):
                     ref path = sub_paths[si][0]
                     var sub = sub_paths[si][1]
@@ -236,8 +232,8 @@ def _verify_paramod_step(
                     var sub_inst = arena.apply_subst(sub, subst)
                     var to_inst = arena.apply_subst(to_t, subst)
                     var repl_variants: List[TermId] = [
-                        _replace_at_path(arena, tgt_sub_atom, path, to_inst),
-                        _replace_subterm(arena, tgt_sub_atom, sub_inst, to_inst),
+                        arena.replace_at_path(tgt_sub_atom, path, to_inst),
+                        arena.replace_subterm(tgt_sub_atom, sub_inst, to_inst),
                     ]
                     for vi in range(len(repl_variants)):
                         var out = List[Literal](capacity=len(e_ren) + len(tgt_lits) - 1)
@@ -279,7 +275,7 @@ def _verify_neq_conv_step(
             for ki in range(len(p0)):
                 if ki == ni:
                     continue
-                var new_atom = _replace_subterm(arena, p0[ki].atom, from_t, to_t)
+                var new_atom = arena.replace_subterm(p0[ki].atom, from_t, to_t)
                 if new_atom == p0[ki].atom:
                     continue
                 var out = p0.copy()

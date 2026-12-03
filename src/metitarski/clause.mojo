@@ -3,6 +3,7 @@
 from std.collections import Dict
 from .term import (
     TermArena, TermId, VarId, SymId, Subst,
+    KIND_VAR, KIND_RAT,
     SYM_LE, SYM_EQ, SYM_LGEN,
 )
 
@@ -10,6 +11,26 @@ from .term import (
 comptime ProofId = UInt32
 comptime ClauseId = UInt32
 comptime NO_PROOF: ProofId = UInt32(0xFFFFFFFF)
+
+# Shared top-symbol discrimination tags for `LiteralNet` and `UnitStore`.
+comptime HEAD_ANY: Int = -1
+comptime HEAD_RAT: Int = -2
+
+
+def term_head_tag(arena: TermArena, tid: TermId) -> Int:
+    """Return top-symbol discrimination tag (`HEAD_ANY` for var, `HEAD_RAT` for rat, else `SymId`)."""
+    ref nd = arena.nodes[Int(tid)]
+    if nd.kind == KIND_VAR:
+        return HEAD_ANY
+    if nd.kind == KIND_RAT:
+        return HEAD_RAT
+    return Int(nd.sym)
+
+
+def lit_bucket_key(negated: Bool, pred_sym: Int, h0: Int, h1: Int) -> String:
+    """Discrimination bucket key `(polarity, predicate_sym, lhs_head, rhs_head)`."""
+    return String("1:" if negated else "0:", pred_sym, ":", h0, ":", h1)
+
 
 # MetiTarski proof inference tags (mirroring Proof.sml).
 comptime INF_AXIOM: UInt8 = 0
@@ -22,6 +43,31 @@ comptime INF_SUBST: UInt8 = 6
 comptime INF_RESOLVE: UInt8 = 7
 comptime INF_REFL: UInt8 = 8
 comptime INF_EQUALITY: UInt8 = 9
+
+
+def inf_rule_name(rule: UInt8) -> String:
+    """Human-readable and TSTP-compatible name for an `INF_*` proof rule tag."""
+    if rule == INF_AXIOM:
+        return "axiom"
+    if rule == INF_ASSUME:
+        return "assume"
+    if rule == INF_ARITH:
+        return "arith"
+    if rule == INF_DECISION:
+        return "decision"
+    if rule == INF_SPLIT:
+        return "split"
+    if rule == INF_CASE_SPLIT:
+        return "case_split"
+    if rule == INF_SUBST:
+        return "factor"
+    if rule == INF_RESOLVE:
+        return "resolve"
+    if rule == INF_REFL:
+        return "refl"
+    if rule == INF_EQUALITY:
+        return "paramod"
+    return "step"
 
 
 @fieldwise_init
