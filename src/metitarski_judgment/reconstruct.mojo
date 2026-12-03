@@ -8,7 +8,7 @@ root, independently re-checking every single inference step (`ASSUME`, `AXIOM`, 
 """
 
 from std.collections import Dict
-from metitarski.term import TermArena, TermId, Subst, KIND_APP, SYM_EQ
+from metitarski.term import TermArena, TermId, VarId, Subst, KIND_VAR, KIND_RAT, KIND_APP, SYM_EQ
 from metitarski.clause import (
     Literal, Clause, ProofId, ProofStep, MTProof,
     INF_AXIOM, INF_ASSUME, INF_ARITH, INF_DECISION, INF_SPLIT, INF_CASE_SPLIT,
@@ -134,8 +134,8 @@ def _lits_key(lits: List[Literal]) -> String:
     return out^
 
 
-def _rcf_query_key(clauses: List[List[Literal]]) -> String:
-    """Canonical key for an RCF query so Z3 cache hits preserve `DEP_EXTERNAL` provenance."""
+def _sorted_clause_keys(clauses: List[List[Literal]]) -> List[String]:
+    """Return sorted deduplicated canonical clause keys for subset-cache provenance matching."""
     var keys = List[String](capacity=len(clauses))
     for i in range(len(clauses)):
         keys.append(_lits_key(clauses[i]))
@@ -146,16 +146,37 @@ def _rcf_query_key(clauses: List[List[Literal]]) -> String:
             keys[j + 1] = keys[j]
             j -= 1
         keys[j + 1] = k
-    var out = String()
+    var uniq = List[String](capacity=len(keys))
     for i in range(len(keys)):
-        if i > 0:
-            out += ";;"
-        out += keys[i]
-    return out^
+        if i == 0 or keys[i] != keys[i - 1]:
+            uniq.append(keys[i])
+    return uniq^
+
+
+def _is_subset_sorted_keys(core: List[String], query: List[String]) -> Bool:
+    """True iff sorted key list `core` is a subset of sorted key list `query`."""
+    var ci = 0
+    var qi = 0
+    while ci < len(core) and qi < len(query):
+        if core[ci] == query[qi]:
+            ci += 1
+            qi += 1
+        elif core[ci] > query[qi]:
+            qi += 1
+        else:
+            return False
+    return ci == len(core)
+
+
+def _has_ext_core_subset(ext_cores: List[List[String]], qkeys: List[String]) -> Bool:
+    for i in range(len(ext_cores)):
+        if _is_subset_sorted_keys(ext_cores[i], qkeys):
+            return True
+    return False
 
 
 def _has_proof_cycle(proof: MTProof, root: ProofId) raises -> Bool:
-    """Iterative 3-color cycle check on `proof` reachable from `root` (defensive against malformed DAGs)."""
+    """Iterative 3-color cycle & `step.id == index` check on `proof` reachable from `root`."""
     if Int(root) < 0 or Int(root) >= len(proof.steps):
         return True
     var color = Dict[ProofId, UInt8]()  # 1 = visiting (gray), 2 = done (black)
@@ -165,6 +186,8 @@ def _has_proof_cycle(proof: MTProof, root: ProofId) raises -> Bool:
         var pid = item[0]
         var finishing = item[1]
         if Int(pid) < 0 or Int(pid) >= len(proof.steps):
+            return True
+        if proof.steps[Int(pid)].id != pid:
             return True
         if finishing:
             color[pid] = 2
@@ -179,6 +202,8 @@ def _has_proof_cycle(proof: MTProof, root: ProofId) raises -> Bool:
         for i in range(len(parents) - 1, -1, -1):
             var pp = parents[i]
             if Int(pp) < 0 or Int(pp) >= len(proof.steps):
+                return True
+            if proof.steps[Int(pp)].id != pp:
                 return True
             if pp in color:
                 if color[pp] == 1:
@@ -241,21 +266,165 @@ def _lit_in_list(lit: Literal, lits: List[Literal]) -> Bool:
     return False
 
 
+def _terms_alpha_match(
+    arena: TermArena,
+    t1: TermId,
+    t2: TermId,
+    mut fwd: Dict[VarId, VarId],
+    mut rev: Dict[VarId, VarId],
+) raises -> Bool:
+    """Iterative bijective variable-renaming check between `t1` and `t2`."""
+    var stack: List[Tuple[TermId, TermId]] = [(t1, t2)]
+    while len(stack) > 0:
+        var pair = stack.pop()
+        var a = pair[0]
+        var b = pair[1]
+        ref na = arena.nodes[Int(a)]
+        ref nb = arena.nodes[Int(b)]
+        if na.kind != nb.kind:
+            return False
+        if na.kind == KIND_VAR:
+            var va = na.data
+            var vb = nb.data
+            if va in fwd:
+                if fwd[va] != vb:
+                    return False
+            else:
+                if vb in rev:
+                    return False
+                fwd[va] = vb
+                rev[vb] = va
+        elif na.kind == KIND_RAT:
+            if a != b:
+                return False
+        else:
+            if na.sym != nb.sym or na.arity != nb.arity:
+                return False
+            var ar = Int(na.arity)
+            var sa = Int(na.data)
+            var sb = Int(nb.data)
+            for k in range(ar - 1, -1, -1):
+                stack.append((arena.arg_pool[sa + k], arena.arg_pool[sb + k]))
+    return True
+
+
+def _lits_alpha_match(
+    arena: TermArena,
+    l1: Literal,
+    l2: Literal,
+    mut fwd: Dict[VarId, VarId],
+    mut rev: Dict[VarId, VarId],
+) raises -> Bool:
+    """True iff `l1` and `l2` match under a consistent bijective variable renaming (modulo `=` symmetry)."""
+    if l1.negated != l2.negated:
+        return False
+    var f1 = fwd.copy()
+    var r1 = rev.copy()
+    if _terms_alpha_match(arena, l1.atom, l2.atom, f1, r1):
+        fwd = f1^
+        rev = r1^
+        return True
+    if (arena.is_app(l1.atom) and arena.nodes[Int(l1.atom)].sym == SYM_EQ and Int(arena.nodes[Int(l1.atom)].arity) == 2
+            and arena.is_app(l2.atom) and arena.nodes[Int(l2.atom)].sym == SYM_EQ and Int(arena.nodes[Int(l2.atom)].arity) == 2):
+        var f2 = fwd.copy()
+        var r2 = rev.copy()
+        if (_terms_alpha_match(arena, arena.arg(l1.atom, 0), arena.arg(l2.atom, 1), f2, r2)
+                and _terms_alpha_match(arena, arena.arg(l1.atom, 1), arena.arg(l2.atom, 0), f2, r2)):
+            fwd = f2^
+            rev = r2^
+            return True
+    return False
+
+
+struct _AlphaState(Copyable, Movable):
+    var idx: Int
+    var used: List[Bool]
+    var fwd: Dict[VarId, VarId]
+    var rev: Dict[VarId, VarId]
+
+    def __init__(
+        out self,
+        idx: Int,
+        var used: List[Bool],
+        var fwd: Dict[VarId, VarId],
+        var rev: Dict[VarId, VarId],
+    ):
+        self.idx = idx
+        self.used = used^
+        self.fwd = fwd^
+        self.rev = rev^
+
+    def __init__(out self, *, copy: Self):
+        self.idx = copy.idx
+        self.used = copy.used.copy()
+        self.fwd = copy.fwd.copy()
+        self.rev = copy.rev.copy()
+
+
+def _clauses_alpha_equiv(
+    arena: TermArena,
+    c1: List[Literal],
+    c2: List[Literal],
+) raises -> Bool:
+    """Strictly iterative check whether deduplicated `c1` and `c2` are clause variants
+    (1-to-1 literal bijection + bijective variable renaming modulo `SYM_EQ` symmetry).
+    """
+    var d1 = sort_and_dedup_lits(c1.copy())
+    var d2 = sort_and_dedup_lits(c2.copy())
+    if d1[1] or d2[1]:
+        return False
+    ref a = d1[0]
+    ref b = d2[0]
+    var n = len(a)
+    if n != len(b):
+        return False
+    if n == 0:
+        return True
+    if _lits_key(a) == _lits_key(b):
+        return True
+    if n > 16:
+        return False
+
+    var init_used = List[Bool](capacity=n)
+    for _ in range(n):
+        init_used.append(False)
+    var stack = List[_AlphaState]()
+    stack.append(_AlphaState(0, init_used^, Dict[VarId, VarId](), Dict[VarId, VarId]()))
+    var steps = 0
+    while len(stack) > 0 and steps < 256:
+        steps += 1
+        var st = stack.pop()
+        if st.idx == n:
+            return True
+        ref la = a[st.idx]
+        for j in range(n):
+            if st.used[j]:
+                continue
+            var nf = st.fwd.copy()
+            var nr = st.rev.copy()
+            if _lits_alpha_match(arena, la, b[j], nf, nr):
+                var nu = st.used.copy()
+                nu[j] = True
+                stack.append(_AlphaState(st.idx + 1, nu^, nf^, nr^))
+    return False
+
+
 def _matches_expected_arith(
     mut arena: TermArena,
     lits: List[Literal],
+    expected_lits: List[Literal],
     expected_key: String,
 ) raises -> Bool:
-    """True iff `lits` matches `expected_key` directly or after `simplify_clause_arith`
-    (with either `ground_only=False` or `ground_only=True`, matching `prover.mojo:679`).
+    """True iff `lits` matches `expected_lits` (directly or up to bijective alpha-equivalence
+    and `SYM_EQ` symmetry) either raw or after `simplify_clause_arith` (`ground_only=False`/`True`).
     """
-    if _lits_key(lits) == expected_key:
+    if _lits_key(lits) == expected_key or _clauses_alpha_equiv(arena, lits, expected_lits):
         return True
     var simp = simplify_clause_arith(arena, lits)
-    if simp and _lits_key(simp.value()) == expected_key:
+    if simp and (_lits_key(simp.value()) == expected_key or _clauses_alpha_equiv(arena, simp.value(), expected_lits)):
         return True
     var simp_g = simplify_clause_arith(arena, lits, ground_only=True)
-    if simp_g and _lits_key(simp_g.value()) == expected_key:
+    if simp_g and (_lits_key(simp_g.value()) == expected_key or _clauses_alpha_equiv(arena, simp_g.value(), expected_lits)):
         return True
     return False
 
@@ -264,9 +433,10 @@ def _verify_resolve_step(
     mut arena: TermArena,
     p0: List[Literal],
     p1: List[Literal],
+    expected_lits: List[Literal],
     expected_key: String,
 ) raises -> Bool:
-    """Independently check whether ANY valid binary resolution of `p0` and `p1` produces `expected_key`."""
+    """Independently check whether ANY valid binary resolution of `p0` and `p1` produces `expected_lits`."""
     var c1 = Clause(0, p1.copy(), List[Int32](), False, 0.0, 0)
     var p1_ren = rename_clause_apart(arena, c1)
     for i in range(len(p0)):
@@ -297,7 +467,7 @@ def _verify_resolve_step(
                 for k in range(len(p1_ren)):
                     if k != j:
                         res.append(Literal(p1_ren[k].negated, arena.apply_subst(p1_ren[k].atom, subst)))
-                if _matches_expected_arith(arena, res, expected_key):
+                if _matches_expected_arith(arena, res, expected_lits, expected_key):
                     return True
     return False
 
@@ -306,16 +476,19 @@ def _verify_paramod_step(
     mut arena: TermArena,
     eq_lits: List[Literal],
     tgt_lits: List[Literal],
+    expected_lits: List[Literal],
     expected_key: String,
 ) raises -> Bool:
     """Independently check whether paramodulating a positive equation from `eq_lits` into `tgt_lits`
-    (either at a single subterm path or across all occurrences of the unified subterm) yields `expected_key`.
+    (either at a single subterm path or across all occurrences of the unified subterm) yields `expected_lits`.
     """
     var c_eq = Clause(0, eq_lits.copy(), List[Int32](), False, 0.0, 0)
     var e_ren = rename_clause_apart(arena, c_eq)
     for ei in range(len(e_ren)):
         ref le = e_ren[ei]
-        if le.negated or not arena.is_app(le.atom) or arena.nodes[Int(le.atom)].sym != SYM_EQ:
+        if (le.negated or not arena.is_app(le.atom)
+                or arena.nodes[Int(le.atom)].sym != SYM_EQ
+                or Int(arena.nodes[Int(le.atom)].arity) != 2):
             continue
         var lhs = arena.arg(le.atom, 0)
         var rhs = arena.arg(le.atom, 1)
@@ -353,7 +526,7 @@ def _verify_paramod_step(
                         for k in range(len(e_ren)):
                             if k != ei:
                                 out.append(Literal(e_ren[k].negated, arena.apply_subst(e_ren[k].atom, subst)))
-                        if _matches_expected_arith(arena, out, expected_key):
+                        if _matches_expected_arith(arena, out, expected_lits, expected_key):
                             return True
     return False
 
@@ -361,10 +534,11 @@ def _verify_paramod_step(
 def _verify_neq_conv_step(
     mut arena: TermArena,
     p0: List[Literal],
+    expected_lits: List[Literal],
     expected_key: String,
 ) raises -> Bool:
     """Independently check whether using an in-clause negative equality `~(l = r)` to rewrite
-    a sibling literal in `p0` yields `expected_key` (`Rewrite.sml:272-397` `mkNeqConvs`).
+    a sibling literal in `p0` yields `expected_lits` (`Rewrite.sml:272-397` `mkNeqConvs`).
     """
     for ni in range(len(p0)):
         ref nlit = p0[ni]
@@ -386,13 +560,7 @@ def _verify_neq_conv_step(
                     continue
                 var out = p0.copy()
                 out[ki] = Literal(p0[ki].negated, new_atom)
-                if _lits_key(out) == expected_key:
-                    return True
-                var simp = simplify_clause_arith(arena, out)
-                if simp and _lits_key(simp.value()) == expected_key:
-                    return True
-                var simp_g = simplify_clause_arith(arena, out, ground_only=True)
-                if simp_g and _lits_key(simp_g.value()) == expected_key:
+                if _matches_expected_arith(arena, out, expected_lits, expected_key):
                     return True
     return False
 
@@ -400,10 +568,11 @@ def _verify_neq_conv_step(
 def _verify_factor_step(
     mut arena: TermArena,
     p0: List[Literal],
+    expected_lits: List[Literal],
     expected_key: String,
 ) raises -> Bool:
     """Independently check whether unifying two same-sign literals of `p0` (including symmetric
-    `SYM_EQ` orientation, `Rule.sml:702`) yields `expected_key`.
+    `SYM_EQ` orientation, `Rule.sml:702`) yields `expected_lits`.
     """
     for i in range(len(p0)):
         ref li = p0[i]
@@ -435,13 +604,7 @@ def _verify_factor_step(
                 for k in range(len(p0)):
                     if k != j:
                         out.append(Literal(p0[k].negated, arena.apply_subst(p0[k].atom, subst)))
-                if _lits_key(out) == expected_key:
-                    return True
-                var simp = simplify_clause_arith(arena, out)
-                if simp and _lits_key(simp.value()) == expected_key:
-                    return True
-                var simp_g = simplify_clause_arith(arena, out, ground_only=True)
-                if simp_g and _lits_key(simp_g.value()) == expected_key:
+                if _matches_expected_arith(arena, out, expected_lits, expected_key):
                     return True
     return False
 
@@ -449,14 +612,17 @@ def _verify_factor_step(
 def _verify_refl_resolve_step(
     mut arena: TermArena,
     p0: List[Literal],
+    expected_lits: List[Literal],
     expected_key: String,
 ) raises -> Bool:
-    """Independently check whether unifying `lhs = rhs` in a negative equality literal yields `expected_key`
+    """Independently check whether unifying `lhs = rhs` in a negative equality literal yields `expected_lits`
     (covers both reflexivity resolution and `Rule.expandAbbrevs`).
     """
     for i in range(len(p0)):
         ref lit = p0[i]
-        if not lit.negated or not arena.is_app(lit.atom) or arena.nodes[Int(lit.atom)].sym != SYM_EQ:
+        if (not lit.negated or not arena.is_app(lit.atom)
+                or arena.nodes[Int(lit.atom)].sym != SYM_EQ
+                or Int(arena.nodes[Int(lit.atom)].arity) != 2):
             continue
         var lhs = arena.arg(lit.atom, 0)
         var rhs = arena.arg(lit.atom, 1)
@@ -467,13 +633,7 @@ def _verify_refl_resolve_step(
         for k in range(len(p0)):
             if k != i:
                 out.append(Literal(p0[k].negated, arena.apply_subst(p0[k].atom, subst)))
-        if _lits_key(out) == expected_key:
-            return True
-        var simp = simplify_clause_arith(arena, out)
-        if simp and _lits_key(simp.value()) == expected_key:
-            return True
-        var simp_g = simplify_clause_arith(arena, out, ground_only=True)
-        if simp_g and _lits_key(simp_g.value()) == expected_key:
+        if _matches_expected_arith(arena, out, expected_lits, expected_key):
             return True
     return False
 
@@ -556,10 +716,14 @@ def reconstruct_recipe(
     var dep_flags = Dict[UInt8, Bool]()
     var ext_claims = List[ExternalClaimRecord]()
     var checker_rcf = RCFEngine(rlimit=200_000, tlimit_ms=1000)
-    var cached_rcf_external = Dict[String, Bool]()
+    var ext_unsat_cores = List[List[String]]()
 
     for ci in range(len(cone)):
         ref st = cone[ci]
+        if Int(st.id) < 0 or Int(st.id) >= len(proof.steps) or proof.steps[Int(st.id)].id != st.id:
+            return _fail_recipe(String("Step ", Int(st.id), ": mismatched step id in proof table"))
+        if st.id in verified_lits:
+            return _fail_recipe(String("Step ", Int(st.id), ": duplicate step id in proof cone"))
         var exp_key = _lits_key(st.conclusion)
         if exp_key == "__TAUT__":
             return _fail_recipe(String("Step ", Int(st.id), ": refutation step concludes a tautology"))
@@ -602,7 +766,7 @@ def reconstruct_recipe(
                 return _fail_recipe(String("Step ", Int(st.id), ": INF_RESOLVE requires exactly 2 parents"))
             var p0 = verified_lits[st.parents[0]].copy()
             var p1 = verified_lits[st.parents[1]].copy()
-            if not _verify_resolve_step(arena, p0, p1, exp_key):
+            if not _verify_resolve_step(arena, p0, p1, st.conclusion, exp_key):
                 return _fail_recipe(String("Step ", Int(st.id), ": INF_RESOLVE conclusion does not follow from parents"))
             ops.append(RecipeOp(OP_RESOLVE, st.id, st.parents.copy(), st.conclusion.copy(), DEP_CORE, st.note))
             dep_flags[DEP_CORE] = True
@@ -612,14 +776,14 @@ def reconstruct_recipe(
                 if len(st.parents) != 1:
                     return _fail_recipe(String("Step ", Int(st.id), ": INF_EQUALITY neq_conv requires 1 parent"))
                 var p0 = verified_lits[st.parents[0]].copy()
-                if not _verify_neq_conv_step(arena, p0, exp_key):
+                if not _verify_neq_conv_step(arena, p0, st.conclusion, exp_key):
                     return _fail_recipe(String("Step ", Int(st.id), ": INF_EQUALITY neq_conv check failed"))
             else:
                 if len(st.parents) != 2:
                     return _fail_recipe(String("Step ", Int(st.id), ": INF_EQUALITY requires exactly 2 parents"))
                 var p0 = verified_lits[st.parents[0]].copy()
                 var p1 = verified_lits[st.parents[1]].copy()
-                if not _verify_paramod_step(arena, p0, p1, exp_key):
+                if not _verify_paramod_step(arena, p0, p1, st.conclusion, exp_key):
                     return _fail_recipe(String("Step ", Int(st.id), ": INF_EQUALITY paramodulation check failed"))
             ops.append(RecipeOp(OP_PARAMOD, st.id, st.parents.copy(), st.conclusion.copy(), DEP_CORE, st.note))
             dep_flags[DEP_CORE] = True
@@ -628,7 +792,7 @@ def reconstruct_recipe(
             if len(st.parents) != 1:
                 return _fail_recipe(String("Step ", Int(st.id), ": INF_SUBST requires 1 parent"))
             var p0 = verified_lits[st.parents[0]].copy()
-            if not _verify_factor_step(arena, p0, exp_key):
+            if not _verify_factor_step(arena, p0, st.conclusion, exp_key):
                 return _fail_recipe(String("Step ", Int(st.id), ": INF_SUBST factor verification failed"))
             ops.append(RecipeOp(OP_RESOLVE, st.id, st.parents.copy(), st.conclusion.copy(), DEP_CORE, st.note))
             dep_flags[DEP_CORE] = True
@@ -637,7 +801,7 @@ def reconstruct_recipe(
             if len(st.parents) != 1:
                 return _fail_recipe(String("Step ", Int(st.id), ": INF_REFL requires 1 parent"))
             var p0 = verified_lits[st.parents[0]].copy()
-            if not _verify_refl_resolve_step(arena, p0, exp_key):
+            if not _verify_refl_resolve_step(arena, p0, st.conclusion, exp_key):
                 return _fail_recipe(String("Step ", Int(st.id), ": INF_REFL reflexivity resolution check failed"))
             ops.append(RecipeOp(OP_RESOLVE, st.id, st.parents.copy(), st.conclusion.copy(), DEP_CORE, st.note))
             dep_flags[DEP_CORE] = True
@@ -663,7 +827,7 @@ def reconstruct_recipe(
                     for k in range(len(p0)):
                         if k != li:
                             full_br.append(p0[k])
-                    if _matches_expected_arith(arena, full_br, exp_key):
+                    if _matches_expected_arith(arena, full_br, st.conclusion, exp_key):
                         matched = True
                         break
                 if matched:
@@ -678,10 +842,14 @@ def reconstruct_recipe(
                 if len(st.parents) != 1:
                     return _fail_recipe(String("Step ", Int(st.id), ": split_left requires 1 parent"))
                 var p0 = verified_lits[st.parents[0]].copy()
+                # Case splitting is ONLY sound on ground clauses (not universally quantified clauses!).
+                for gi in range(len(p0)):
+                    if not arena.is_ground(p0[gi].atom):
+                        return _fail_recipe(String("Step ", Int(st.id), ": split_left parent clause must be ground"))
                 var matched_idx = -1
                 for li in range(len(p0)):
                     var unit: List[Literal] = [p0[li]]
-                    if _matches_expected_arith(arena, unit, exp_key):
+                    if _matches_expected_arith(arena, unit, st.conclusion, exp_key):
                         matched_idx = li
                         break
                 if matched_idx < 0:
@@ -693,6 +861,9 @@ def reconstruct_recipe(
                 if len(st.parents) != 2:
                     return _fail_recipe(String("Step ", Int(st.id), ": ", st.note, " requires 2 parents"))
                 var p0 = verified_lits[st.parents[0]].copy()
+                for gi in range(len(p0)):
+                    if not arena.is_ground(p0[gi].atom):
+                        return _fail_recipe(String("Step ", Int(st.id), ": ", st.note, " parent clause must be ground"))
                 var p_empty = verified_lits[st.parents[1]].copy()
                 if len(p_empty) != 0:
                     return _fail_recipe(String("Step ", Int(st.id), ": ", st.note, " second parent must be empty clause []"))
@@ -701,7 +872,7 @@ def reconstruct_recipe(
                 if st.note == "split_learn":
                     for li in range(len(p0)):
                         var neg_u: List[Literal] = [p0[li].negate()]
-                        if _matches_expected_arith(arena, neg_u, exp_key):
+                        if _matches_expected_arith(arena, neg_u, st.conclusion, exp_key):
                             var cand_ak = _assump_key(st.parents[0], p0[li])
                             if matched_idx < 0 or _contains_assump(empty_assumps, cand_ak):
                                 matched_idx = li
@@ -713,7 +884,7 @@ def reconstruct_recipe(
                         for k in range(len(p0)):
                             if k != li:
                                 rest.append(p0[k])
-                        if _matches_expected_arith(arena, rest, exp_key):
+                        if _matches_expected_arith(arena, rest, st.conclusion, exp_key):
                             var cand_ak = _assump_key(st.parents[0], p0[li])
                             if matched_idx < 0 or _contains_assump(empty_assumps, cand_ak):
                                 matched_idx = li
@@ -749,7 +920,7 @@ def reconstruct_recipe(
                 var bounds = sturm_deduce_sf_bounds(arena, p0)
                 var matched = False
                 for bi in range(len(bounds)):
-                    if _matches_expected_arith(arena, bounds[bi], exp_key):
+                    if _matches_expected_arith(arena, bounds[bi], st.conclusion, exp_key):
                         matched = True
                         break
                 if not matched:
@@ -788,14 +959,14 @@ def reconstruct_recipe(
                         if st.conclusion[si].is_algebraic(arena, ground_only=False):
                             var neg_u: List[Literal] = [st.conclusion[si].negate()]
                             q.append(neg_u^)
-                    var qkey = _rcf_query_key(q)
+                    var qkeys = _sorted_clause_keys(q)
                     var smt_before = checker_rcf.stats.smt_calls
                     if checker_rcf.check_sat_with_vars(arena, q) != RCF_UNSAT:
                         return _fail_recipe(String("Step ", Int(st.id), ": alg_lit_del deleted literal is NOT RCF-unsat"))
                     if checker_rcf.stats.smt_calls > smt_before:
-                        cached_rcf_external[qkey] = True
+                        ext_unsat_cores.append(qkeys^)
                         used_ext = True
-                    elif qkey in cached_rcf_external and cached_rcf_external[qkey]:
+                    elif _has_ext_core_subset(ext_unsat_cores, qkeys):
                         used_ext = True
                 if used_ext:
                     ops.append(RecipeOp(OP_RCF_EXTERNAL_CLAIM, st.id, st.parents.copy(), st.conclusion.copy(), DEP_EXTERNAL, st.note))
@@ -817,15 +988,15 @@ def reconstruct_recipe(
                         if not pl[li].is_algebraic(arena, ground_only=True):
                             return _fail_recipe(String("Step ", Int(st.id), ": rcf_contradiction premise contains non-ground or non-algebraic literal"))
                     q.append(pl^)
-                var qkey = _rcf_query_key(q)
+                var qkeys = _sorted_clause_keys(q)
                 var smt_before = checker_rcf.stats.smt_calls
                 if checker_rcf.check_sat(arena, q) != RCF_UNSAT:
                     return _fail_recipe(String("Step ", Int(st.id), ": rcf_contradiction premises are NOT RCF-unsat"))
                 var used_ext = False
                 if checker_rcf.stats.smt_calls > smt_before:
-                    cached_rcf_external[qkey] = True
+                    ext_unsat_cores.append(qkeys^)
                     used_ext = True
-                elif qkey in cached_rcf_external and cached_rcf_external[qkey]:
+                elif _has_ext_core_subset(ext_unsat_cores, qkeys):
                     used_ext = True
                 if used_ext:
                     ops.append(RecipeOp(OP_RCF_EXTERNAL_CLAIM, st.id, st.parents.copy(), st.conclusion.copy(), DEP_EXTERNAL, st.note))

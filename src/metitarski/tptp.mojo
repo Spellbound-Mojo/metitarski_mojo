@@ -1185,7 +1185,6 @@ def _parse_tptp_stream(
                     else:
                         goal_clauses.append(cnf[i].copy())
             else:
-                has_explicit_axioms = True
                 var cnf = skolemize_and_cnf(arena, nodes, root, False)
                 for i in range(len(cnf)):
                     var is_ground_hyp = not is_included_file
@@ -1199,8 +1198,10 @@ def _parse_tptp_stream(
                         goal_clauses.append(cl_g.copy())
                         ground_hyps.append(cl_g^)
                     elif expand_lgen:
+                        has_explicit_axioms = True
                         _expand_lgen_clause(arena, name, cnf[i], axioms)
                     else:
+                        has_explicit_axioms = True
                         axioms.append(AxiomDef(name, cnf[i].copy()))
             continue
 

@@ -8,12 +8,13 @@ prover runs.
 """
 
 from std.collections import Dict
-from apn_mojo import Rational
+from apn_mojo import Integer, Rational
 from metitarski.term import (
     TermArena, TermId, SymId,
-    KIND_APP,
-    SYM_DIV, SYM_LE, SYM_EQ, SYM_LGEN,
-    SYM_LN, SYM_LOG, SYM_SQRT, SYM_ARCSIN, SYM_ARCCOS, SYM_PI,
+    KIND_RAT, KIND_APP,
+    SYM_ADD, SYM_SUB, SYM_MUL, SYM_DIV, SYM_NEG, SYM_POW,
+    SYM_LE, SYM_EQ, SYM_LGEN,
+    SYM_LN, SYM_LOG, SYM_TAN, SYM_SQRT, SYM_NTHRT, SYM_ARCSIN, SYM_ARCCOS, SYM_PI,
     SYM_FIRST_USER,
 )
 from metitarski.clause import Literal
@@ -138,51 +139,150 @@ def _collect_required_real_syms(
     return out^
 
 
+comptime _CVAL_UNKNOWN: UInt8 = 0
+comptime _CVAL_RAT: UInt8 = 1
+comptime _CVAL_PI_MUL: UInt8 = 2
+
+
+@fieldwise_init
+struct _ConstVal(Copyable, Movable):
+    var kind: UInt8
+    var rat: Rational
+
+
 def _find_constant_domain_violation(
     arena: TermArena,
     clauses: List[List[Literal]],
 ) -> String:
-    """Detect obvious out-of-domain constant subterms (div-by-0, sqrt(<0), ln/log(<=0), asin/acos(|c|>1))."""
-    var vis = Dict[TermId, Bool]()
-    var stack = List[TermId]()
+    """Iteratively fold constant arithmetic/pi subterms and detect partial-function domain violations:
+    div-by-0, `0^e (e <= 0)`, negative base with non-integer power, `sqrt(<0)`, `ln/log(<=0)`,
+    `arcsin/arccos(|c| > 1)`, `nthrt(0, _)`, `nthrt(<0, 0)`, even `nthrt(2k, <0)`, and `tan((2k+1)*pi/2)`.
+    """
+    var memo = Dict[TermId, _ConstVal]()
+    var work = List[Tuple[TermId, Bool]]()
     for ci in range(len(clauses)):
         ref cl = clauses[ci]
         for li in range(len(cl)):
-            stack.append(cl[li].atom)
-    while len(stack) > 0:
-        var cur = stack.pop()
-        if cur in vis:
+            work.append((cl[li].atom, False))
+
+    var zero_r = Rational(0)
+    var one_r = Rational(1)
+    var neg_one_r = Rational(-1)
+    var one_i = Integer(1)
+    var two_i = Integer(2)
+
+    while len(work) > 0:
+        var item = work.pop()
+        var cur = item[0]
+        var vis = item[1]
+        if cur in memo:
             continue
-        vis[cur] = True
         ref nd = arena.nodes[Int(cur)]
+        if nd.kind == KIND_RAT:
+            memo[cur] = _ConstVal(_CVAL_RAT, arena.rat_value(cur))
+            continue
         if nd.kind != KIND_APP:
+            memo[cur] = _ConstVal(_CVAL_UNKNOWN, zero_r)
             continue
         var ar = Int(nd.arity)
         var sym = nd.sym
-        if sym == SYM_DIV and ar == 2:
-            var den = arena.arg(cur, 1)
-            if arena.is_rat(den) and arena.rat_value(den).sign() == 0:
-                return "Domain refusal: constant division by zero"
-        elif sym == SYM_SQRT and ar == 1:
-            var arg0 = arena.arg(cur, 0)
-            if arena.is_rat(arg0) and arena.rat_value(arg0).sign() < 0:
-                return "Domain refusal: sqrt applied to negative constant"
-        elif (sym == SYM_LN or sym == SYM_LOG) and ar == 1:
-            var arg0 = arena.arg(cur, 0)
-            if arena.is_rat(arg0) and arena.rat_value(arg0).sign() <= 0:
-                return "Domain refusal: logarithm applied to non-positive constant"
-        elif (sym == SYM_ARCSIN or sym == SYM_ARCCOS) and ar == 1:
-            var arg0 = arena.arg(cur, 0)
-            if arena.is_rat(arg0):
-                var rv = arena.rat_value(arg0)
-                try:
-                    if rv < Rational(-1) or rv > Rational(1):
-                        return "Domain refusal: arcsin/arccos applied to constant outside [-1, 1]"
-                except:
-                    pass
-        var start = Int(nd.data)
-        for k in range(ar):
-            stack.append(arena.arg_pool[start + k])
+        if ar == 0:
+            if sym == SYM_PI:
+                memo[cur] = _ConstVal(_CVAL_PI_MUL, one_r)
+            else:
+                memo[cur] = _ConstVal(_CVAL_UNKNOWN, zero_r)
+            continue
+        if not vis:
+            work.append((cur, True))
+            var start = Int(nd.data)
+            for k in range(ar - 1, -1, -1):
+                var ch = arena.arg_pool[start + k]
+                if ch not in memo:
+                    work.append((ch, False))
+            continue
+
+        var unk = _ConstVal(_CVAL_UNKNOWN, zero_r)
+        var out = unk.copy()
+        var v0 = memo.get(arena.arg(cur, 0)).or_else(unk.copy()) if ar >= 1 else unk.copy()
+        var v1 = memo.get(arena.arg(cur, 1)).or_else(unk.copy()) if ar >= 2 else unk.copy()
+        try:
+            if sym == SYM_NEG and ar == 1:
+                if v0.kind == _CVAL_RAT:
+                    out = _ConstVal(_CVAL_RAT, -v0.rat)
+                elif v0.kind == _CVAL_PI_MUL:
+                    out = _ConstVal(_CVAL_PI_MUL, -v0.rat)
+            elif (sym == SYM_ADD or sym == SYM_SUB) and ar == 2:
+                if v0.kind == _CVAL_RAT and v1.kind == _CVAL_RAT:
+                    out = _ConstVal(_CVAL_RAT, v0.rat + v1.rat if sym == SYM_ADD else v0.rat - v1.rat)
+                elif v0.kind == _CVAL_PI_MUL and v1.kind == _CVAL_PI_MUL:
+                    var r = v0.rat + v1.rat if sym == SYM_ADD else v0.rat - v1.rat
+                    if r.sign() == 0:
+                        out = _ConstVal(_CVAL_RAT, zero_r)
+                    else:
+                        out = _ConstVal(_CVAL_PI_MUL, r)
+            elif sym == SYM_MUL and ar == 2:
+                if v0.kind == _CVAL_RAT and v1.kind == _CVAL_RAT:
+                    out = _ConstVal(_CVAL_RAT, v0.rat * v1.rat)
+                elif v0.kind == _CVAL_RAT and v1.kind == _CVAL_PI_MUL:
+                    var r = v0.rat * v1.rat
+                    out = _ConstVal(_CVAL_RAT, zero_r) if r.sign() == 0 else _ConstVal(_CVAL_PI_MUL, r)
+                elif v0.kind == _CVAL_PI_MUL and v1.kind == _CVAL_RAT:
+                    var r = v0.rat * v1.rat
+                    out = _ConstVal(_CVAL_RAT, zero_r) if r.sign() == 0 else _ConstVal(_CVAL_PI_MUL, r)
+            elif sym == SYM_DIV and ar == 2:
+                if v1.kind == _CVAL_RAT and v1.rat.sign() == 0:
+                    return "Domain refusal: constant division by zero"
+                if v0.kind == _CVAL_RAT and v1.kind == _CVAL_RAT:
+                    out = _ConstVal(_CVAL_RAT, v0.rat / v1.rat)
+                elif v0.kind == _CVAL_PI_MUL and v1.kind == _CVAL_RAT:
+                    out = _ConstVal(_CVAL_PI_MUL, v0.rat / v1.rat)
+                elif v0.kind == _CVAL_PI_MUL and v1.kind == _CVAL_PI_MUL and v1.rat.sign() != 0:
+                    out = _ConstVal(_CVAL_RAT, v0.rat / v1.rat)
+            elif sym == SYM_POW and ar == 2:
+                if v0.kind == _CVAL_RAT and v1.kind == _CVAL_RAT:
+                    if v0.rat.sign() == 0 and v1.rat.sign() <= 0:
+                        return "Domain refusal: zero raised to non-positive constant power"
+                    if v0.rat.sign() < 0 and v1.rat.denominator() != one_i:
+                        return "Domain refusal: negative constant raised to non-integer power"
+                    if v1.rat.denominator() == one_i:
+                        var ei = Int(v1.rat.numerator())
+                        if ei >= -64 and ei <= 64:
+                            var acc = one_r
+                            var ae = ei if ei >= 0 else -ei
+                            var b = v0.rat
+                            while ae > 0:
+                                if (ae & 1) != 0:
+                                    acc = acc * b
+                                ae >>= 1
+                                if ae > 0:
+                                    b = b * b
+                            if ei < 0:
+                                acc = one_r / acc
+                            out = _ConstVal(_CVAL_RAT, acc)
+            elif sym == SYM_SQRT and ar == 1:
+                if v0.kind == _CVAL_RAT and v0.rat.sign() < 0:
+                    return "Domain refusal: sqrt applied to negative constant"
+            elif (sym == SYM_LN or sym == SYM_LOG) and ar == 1:
+                if v0.kind == _CVAL_RAT and v0.rat.sign() <= 0:
+                    return "Domain refusal: logarithm applied to non-positive constant"
+            elif (sym == SYM_ARCSIN or sym == SYM_ARCCOS) and ar == 1:
+                if v0.kind == _CVAL_RAT and (v0.rat < neg_one_r or v0.rat > one_r):
+                    return "Domain refusal: arcsin/arccos applied to constant outside [-1, 1]"
+            elif sym == SYM_NTHRT and ar == 2:
+                if v0.kind == _CVAL_RAT:
+                    if v0.rat.sign() == 0:
+                        return "Domain refusal: 0-th root is undefined"
+                    if v1.kind == _CVAL_RAT:
+                        if v0.rat.sign() < 0 and v1.rat.sign() == 0:
+                            return "Domain refusal: negative root of zero"
+                        if v0.rat.denominator() == one_i and (v0.rat.numerator() % two_i == Integer(0)) and v1.rat.sign() < 0:
+                            return "Domain refusal: even root of negative constant"
+            elif sym == SYM_TAN and ar == 1:
+                if v0.kind == _CVAL_PI_MUL and v0.rat.denominator() == two_i:
+                    return "Domain refusal: tan applied to odd multiple of pi/2"
+        except:
+            pass
+        memo[cur] = out^
     return ""
 
 

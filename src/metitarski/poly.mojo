@@ -67,25 +67,38 @@ struct Monomial(Copyable, Movable, Equatable):
             out += String(self.factors[i].atom, "^", self.factors[i].exp)
         return out^
 
-    def mul(self, other: Self) -> Self:
+    def mul(self, other: Self) -> Optional[Self]:
+        comptime MAX_MONO_EXP: Int = 65536
         var out = List[MonoFactor](capacity=len(self.factors) + len(other.factors))
         var i = 0
         var j = 0
         while i < len(self.factors) and j < len(other.factors):
             if self.factors[i].atom < other.factors[j].atom:
+                if self.factors[i].exp <= 0 or self.factors[i].exp > MAX_MONO_EXP:
+                    return None
                 out.append(self.factors[i].copy())
                 i += 1
             elif other.factors[j].atom < self.factors[i].atom:
+                if other.factors[j].exp <= 0 or other.factors[j].exp > MAX_MONO_EXP:
+                    return None
                 out.append(other.factors[j].copy())
                 j += 1
             else:
-                out.append(MonoFactor(self.factors[i].atom, self.factors[i].exp + other.factors[j].exp))
+                var e1 = self.factors[i].exp
+                var e2 = other.factors[j].exp
+                if e1 <= 0 or e2 <= 0 or e1 > MAX_MONO_EXP - e2:
+                    return None
+                out.append(MonoFactor(self.factors[i].atom, e1 + e2))
                 i += 1
                 j += 1
         while i < len(self.factors):
+            if self.factors[i].exp <= 0 or self.factors[i].exp > MAX_MONO_EXP:
+                return None
             out.append(self.factors[i].copy())
             i += 1
         while j < len(other.factors):
+            if other.factors[j].exp <= 0 or other.factors[j].exp > MAX_MONO_EXP:
+                return None
             out.append(other.factors[j].copy())
             j += 1
         return Monomial(out^)
@@ -557,7 +570,10 @@ def spoly_mul(a: SPoly, b: SPoly, max_terms: Int = 512) raises -> Optional[SPoly
     var acc = Dict[String, SPolyTerm]()
     for i in range(len(a.terms)):
         for j in range(len(b.terms)):
-            var m = a.terms[i].mono.mul(b.terms[j].mono)
+            var m_opt = a.terms[i].mono.mul(b.terms[j].mono)
+            if not m_opt:
+                return None
+            var m = m_opt.take()
             var c = a.terms[i].coeff * b.terms[j].coeff
             var k = m.key()
             if k in acc:
@@ -670,18 +686,14 @@ def kbo_or_term_gt(arena: TermArena, a: TermId, b: TermId) -> Bool:
 
 def _horner_priority_gt(arena: TermArena, a: TermId, b: TermId) -> Bool:
     """MetiTarski 2.4 `Poly.sml:55-69` `priority`:
-    quotients (`SYM_DIV`) strictly outweigh unary functions; otherwise KBO with `Term.compare` tie-break.
+    strict total order putting quotients (`SYM_DIV`) above all non-quotient atoms, then KBO with `Term.compare` tie-break.
     """
     if a == b:
         return False
     var a_div = arena.is_app(a) and arena.nodes[Int(a)].sym == SYM_DIV and Int(arena.nodes[Int(a)].arity) == 2
     var b_div = arena.is_app(b) and arena.nodes[Int(b)].sym == SYM_DIV and Int(arena.nodes[Int(b)].arity) == 2
-    var a_unary = arena.is_app(a) and Int(arena.nodes[Int(a)].arity) == 1
-    var b_unary = arena.is_app(b) and Int(arena.nodes[Int(b)].arity) == 1
-    if a_div and b_unary:
-        return True
-    if a_unary and b_div:
-        return False
+    if a_div != b_div:
+        return a_div
     return kbo_or_term_gt(arena, a, b)
 
 

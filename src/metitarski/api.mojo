@@ -1316,7 +1316,18 @@ def check_sat(mut rcf: RCFEngine, formulas: List[Formula]) raises -> UInt8:
     if len(formulas) == 0:
         raise Error("metitarski: check_sat() requires at least one Formula")
     var clauses = _formulas_to_positive_clauses(formulas)
-    return rcf.check_sat(formulas[0]._owner[].arena, clauses)
+    ref arena = formulas[0]._owner[].arena
+    var has_vars = False
+    for ci in range(len(clauses)):
+        for li in range(len(clauses[ci])):
+            if not arena.is_ground(clauses[ci][li].atom):
+                has_vars = True
+                break
+        if has_vars:
+            break
+    if has_vars:
+        return rcf.check_sat_with_vars(arena, clauses)
+    return rcf.check_sat(arena, clauses)
 
 
 def check_sat(formulas: List[Formula]) raises -> UInt8:

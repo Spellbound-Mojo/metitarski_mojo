@@ -4,7 +4,7 @@ and unsigned maximal literal selection (ported faithfully from MetiTarski 2.4
 """
 
 from std.collections import Dict
-from apn_mojo import Integer
+from apn_mojo import Integer, Rational
 from .term import (
     TermArena, TermId, VarId, SymId, Subst,
     KIND_VAR, KIND_RAT, KIND_APP,
@@ -137,23 +137,54 @@ def sym_precedence(
     return 1 if na > nb else -1
 
 
+def _kbo_topo_order(arena: TermArena, root: TermId) -> List[TermId]:
+    """Iterative postorder DAG traversal: every parent appears AFTER all of its children."""
+    var topo = List[TermId]()
+    var seen = Dict[TermId, Bool]()
+    var work: List[Tuple[TermId, Bool]] = [(root, False)]
+    while len(work) > 0:
+        var item = work.pop()
+        var cur = item[0]
+        var vis = item[1]
+        if vis:
+            topo.append(cur)
+            continue
+        if cur in seen:
+            continue
+        seen[cur] = True
+        work.append((cur, True))
+        ref node = arena.nodes[Int(cur)]
+        if node.kind == KIND_APP:
+            var ar = Int(node.arity)
+            var start = Int(node.data)
+            for i in range(ar - 1, -1, -1):
+                var child = arena.arg_pool[start + i]
+                if child not in seen:
+                    work.append((child, False))
+    return topo^
+
+
 def _kbo_stats_fast(
     arena: TermArena,
     tid: TermId,
     mut var_coeffs: Dict[VarId, Int],
     sign: Int,
 ) -> Tuple[Int, Bool]:
-    """Fast `Int` weighted term weight and signed variable coefficients.
+    """DAG-linear `Int` weighted term weight and signed variable coefficients.
 
-    Returns `(total_weight, overflowed)`. When `overflowed == True`, caller falls back
-    to exact arbitrary-precision `_kbo_stats_exact` (`apn_mojo.Integer`).
+    Uses reverse-topological multiplicity accumulation (`O(V + E)` even on exponentially
+    shared hash-consed DAGs). Returns `(total_weight, overflowed)`; when `overflowed == True`,
+    caller falls back to exact arbitrary-precision `_kbo_stats_exact`.
     """
+    var topo = _kbo_topo_order(arena, tid)
+    var node_mult = Dict[TermId, Int]()
+    node_mult[tid] = 1
     var total_weight = 0
-    var stack: List[Tuple[TermId, Int]] = [(tid, 1)]
-    while len(stack) > 0:
-        var top = stack.pop()
-        var cur = top[0]
-        var mult = top[1]
+    for idx in range(len(topo) - 1, -1, -1):
+        var cur = topo[idx]
+        var mult = node_mult.get(cur).or_else(0)
+        if mult == 0:
+            continue
         ref node = arena.nodes[Int(cur)]
         if node.kind == KIND_VAR:
             if total_weight > _KBO_FAST_MULT_CAP or mult > _KBO_FAST_MULT_CAP:
@@ -179,7 +210,11 @@ def _kbo_stats_fast(
             var child_mult = mult * sc
             var start = Int(node.data)
             for i in range(ar):
-                stack.append((arena.arg_pool[start + i], child_mult))
+                var child = arena.arg_pool[start + i]
+                var cm_prev = node_mult.get(child).or_else(0)
+                if cm_prev > _KBO_FAST_MULT_CAP - child_mult:
+                    return (0, True)
+                node_mult[child] = cm_prev + child_mult
     return (total_weight, False)
 
 
@@ -189,18 +224,24 @@ def _kbo_stats_exact(
     mut var_coeffs: Dict[VarId, Integer],
     sign: Int,
 ) -> Integer:
-    """Exact arbitrary-precision (`apn_mojo.Integer`) KBO weight & variable coefficients,
-    matching Original's `IntInf` without artificial multiplier clamping.
+    """DAG-linear exact arbitrary-precision (`apn_mojo.Integer`) KBO weight & variable coefficients,
+    matching Original's `IntInf` in `O(V + E)` time even on exponentially shared DAGs.
     """
     var total_weight = Integer(0)
     try:
-        var stack = List[Tuple[TermId, Integer]]()
-        stack.append((tid, Integer(1)))
+        var topo = _kbo_topo_order(arena, tid)
+        var node_mult = Dict[TermId, Integer]()
+        node_mult[tid] = Integer(1)
         var sign_int = Integer(sign)
-        while len(stack) > 0:
-            var top = stack.pop()
-            var cur = top[0]
-            var mult = top[1].copy()
+        var zero = Integer(0)
+        for idx in range(len(topo) - 1, -1, -1):
+            var cur = topo[idx]
+            var mult_opt = node_mult.get(cur)
+            if not mult_opt:
+                continue
+            var mult = mult_opt.take()
+            if mult == zero:
+                continue
             ref node = arena.nodes[Int(cur)]
             if node.kind == KIND_VAR:
                 total_weight = total_weight + mult
@@ -216,10 +257,40 @@ def _kbo_stats_exact(
                 var child_mult = mult * Integer(sc) if sc != 1 else mult.copy()
                 var start = Int(node.data)
                 for i in range(ar):
-                    stack.append((arena.arg_pool[start + i], child_mult.copy()))
+                    var child = arena.arg_pool[start + i]
+                    var cm_prev = node_mult.get(child).or_else(Integer(0))
+                    node_mult[child] = cm_prev + child_mult
     except:
         pass
     return total_weight^
+
+
+def _rat_wf_gt(ra: Rational, rb: Rational) -> Bool:
+    """Well-founded strict total order on `Q` for equal-weight `KIND_RAT` KBO ties.
+
+    Orders rationals by `(abs(num) + den, den, abs(num), is_neg)` with unique minimum `0 = 0/1`,
+    eliminating infinite descending chains (`0 > -1 > -2 > ...` and `1 > 1/2 > 1/3 > ...`).
+    """
+    try:
+        var na = ra.numerator()
+        var da = ra.denominator()
+        var nb = rb.numerator()
+        var db = rb.denominator()
+        var neg_a = ra.sign() < 0
+        var neg_b = rb.sign() < 0
+        var abs_na = -na if neg_a else na
+        var abs_nb = -nb if neg_b else nb
+        var sum_a = abs_na + da
+        var sum_b = abs_nb + db
+        if sum_a != sum_b:
+            return sum_a > sum_b
+        if da != db:
+            return da > db
+        if abs_na != abs_nb:
+            return abs_na > abs_nb
+        return neg_a and not neg_b
+    except:
+        return False
 
 
 def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) -> Int:
@@ -300,18 +371,13 @@ def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) -> Int:
         if wt_cmp < 0:
             return KBO_LESS if allow_lt else KBO_INCOMPARABLE
 
-        # Equal weight: compare heads / rationals (`KnuthBendixOrder.sml:205-215`).
+        # Equal weight: compare heads / rationals (`KnuthBendixOrder.sml:205-215`, well-founded on Q).
         if ka == KIND_RAT and kb == KIND_RAT:
             var ra = arena.rat_value(a)
             var rb = arena.rat_value(b)
             if ra == rb:
                 continue
-            var gt: Bool
-            try:
-                gt = ra > rb
-            except:
-                gt = a > b
-            if gt:
+            if _rat_wf_gt(ra, rb):
                 return KBO_GREATER if allow_gt else KBO_INCOMPARABLE
             return KBO_LESS if allow_lt else KBO_INCOMPARABLE
         if ka == KIND_RAT:

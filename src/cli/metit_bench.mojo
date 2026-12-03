@@ -6,7 +6,7 @@ from metitarski import (
     TermArena, Prover, ProverConfig, ProveResult, prove_staged, parse_tptp_file,
     STATUS_PROVED, STATUS_EXHAUSTED, STATUS_LIMIT, STATUS_COUNTEREXAMPLE,
 )
-from metitarski.clause import Literal, MTProof, NO_PROOF
+from metitarski.clause import Literal, ProofId, MTProof, NO_PROOF
 from metitarski.axioms import AxiomDef
 from metitarski.rcf import RCFStats
 from metitarski.tptp import format_tstp_proof, parse_smt2_file, ParsedProblem
@@ -149,6 +149,7 @@ def main() raises:
                 continue
 
             var res: ProveResult
+            var subgoal_proofs = List[Tuple[MTProof, ProofId]]()
             var use_explicit = parsed.has_explicit_axioms and not force_auto
             if len(parsed.subgoal_clauses) > 1:
                 # Faithful MetiTarski 2.4 `Tptp.sml:1601`: solve each split subgoal
@@ -195,7 +196,9 @@ def main() raises:
                     last_status = sres.status
                     last_root = sres.proof_root
                     last_proof = sres.proof.copy()
-                    if last_status != STATUS_PROVED:
+                    if last_status == STATUS_PROVED:
+                        subgoal_proofs.append((sres.proof.copy(), sres.proof_root))
+                    else:
                         break
                 res = ProveResult(
                     last_status,
@@ -217,6 +220,8 @@ def main() raises:
                     time_ms,
                     trace,
                 )
+                if res.is_proved():
+                    subgoal_proofs.append((res.proof.copy(), res.proof_root))
             var dt_ms = Float64(perf_counter_ns() - t0) / 1.0e6
             total_ms += dt_ms
             var tag: String
@@ -232,7 +237,10 @@ def main() raises:
             else:
                 limited += 1
                 tag = "LIMIT    "
-            var cone_len = len(res.proof.extract_cone(res.proof_root)) if res.is_proved() else 0
+            var cone_len = 0
+            if res.is_proved():
+                for spi in range(len(subgoal_proofs)):
+                    cone_len += len(subgoal_proofs[spi][0].extract_cone(subgoal_proofs[spi][1]))
             print(
                 tag, "|", parsed.name,
                 "| ms:", Int(dt_ms),
@@ -244,7 +252,18 @@ def main() raises:
                 "| ax:", len(parsed.axioms),
             )
             if show_tstp and res.is_proved():
-                print(format_tstp_proof(arena, parsed.name, res.proof, res.proof_root))
+                if len(subgoal_proofs) == 1:
+                    print(format_tstp_proof(arena, parsed.name, subgoal_proofs[0][0], subgoal_proofs[0][1]))
+                else:
+                    for spi in range(len(subgoal_proofs)):
+                        print(
+                            format_tstp_proof(
+                                arena,
+                                String(parsed.name, "_subgoal_", spi),
+                                subgoal_proofs[spi][0],
+                                subgoal_proofs[spi][1],
+                            )
+                        )
             if show_stats:
                 print(
                     "  STATS | gen:", res.clauses_generated,

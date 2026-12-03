@@ -599,17 +599,23 @@ def _simplify_literal_arith_once(
         if sname == "$real":
             return (LIT_FALSE if lit.negated else LIT_TRUE, lit.copy())
         if sname == "$rat":
-            var a0 = arena.arg(atom, 0)
+            var orig_a0 = arena.arg(atom, 0)
+            var a0 = _simp_term_independent(arena, orig_a0, extra)
             if arena.is_rat(a0):
                 return (LIT_FALSE if lit.negated else LIT_TRUE, lit.copy())
+            if a0 != orig_a0:
+                return (LIT_KEEP, Literal(lit.negated, arena.mk_unary(sym, a0)))
             return (LIT_KEEP, lit.copy())
         if sname == "$int":
-            var a0 = arena.arg(atom, 0)
+            var orig_a0 = arena.arg(atom, 0)
+            var a0 = _simp_term_independent(arena, orig_a0, extra)
             if arena.is_rat(a0):
                 var holds = (arena.rat_value(a0).denominator() == Integer(1))
                 if lit.negated:
                     holds = not holds
                 return (LIT_TRUE if holds else LIT_FALSE, lit.copy())
+            if a0 != orig_a0:
+                return (LIT_KEEP, Literal(lit.negated, arena.mk_unary(sym, a0)))
             return (LIT_KEEP, lit.copy())
 
     # Concrete lgen elimination: lgen(0, X, Y) <=> X <= Y; lgen(1, X, Y) <=> ~(Y <= X).

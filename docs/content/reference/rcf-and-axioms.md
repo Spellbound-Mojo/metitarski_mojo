@@ -339,6 +339,7 @@ def handle_empty_clause(
 | `labels_remove` | `labels_remove(labels: List[Int32], lvl: Int32) -> List[Int32]` | Return a copy of `labels` with split level `lvl` removed. |
 | `labels_subset` | `labels_subset(sub: List[Int32], sup: List[Int32]) -> Bool` | True iff every split label in `sub` also appears in `sup` (both sorted ascending). |
 | `labels_has_deleted` | `labels_has_deleted(labels: List[Int32], deleted: Dict[Int32, Bool]) -> Bool` | Return `True` if any level in `labels` is marked deleted. |
+| `empty_labels_better` | `empty_labels_better(cand: List[Int32], best: List[Int32]) -> Bool` | True iff empty-clause label list `cand` is strictly preferred over `best`. |
 | `is_left_level` | `is_left_level(lvl: Int32) -> Bool` | MetiTarski `SplitStack.sml:897`: left split levels are positive odd integers. |
 | `is_right_level` | `is_right_level(lvl: Int32) -> Bool` | MetiTarski `SplitStack.sml:898`: right split levels are positive even integers. |
 
@@ -454,8 +455,8 @@ with rule inter-reduction (`Rewrite.sml:493-640`) and label-subset hygiene.
 | `rewrite_one_step_from` | `rewrite_one_step_from(mut arena: TermArena, lits: List[Literal], cl_labels: List[Int32], skip_pid: ProofId, start_li: Int = 0, poly_def_only: Bool = False) raises -> Optional[Tuple[List[Literal], ProofId, Int]]` | Apply ONE matching rewrite rule (`rule.labels subset cl_labels`) to ONE subterm of `lits[start_li..]`, returning `Some((new_lits, rule_pid, matched_li))` or `None`. |
 | `rewrite_one_step` | `rewrite_one_step(mut arena: TermArena, lits: List[Literal], cl_labels: List[Int32], skip_pid: ProofId, poly_def_only: Bool = False) raises -> Optional[Tuple[List[Literal], ProofId]]` | Apply ONE matching rewrite rule (`rule.labels subset cl_labels`) to ONE subterm of `lits`. |
 | `is_clause_rewritable` | `is_clause_rewritable(mut arena: TermArena, lits: List[Literal], cl_labels: List[Int32], skip_pid: ProofId) raises -> Bool` | True iff any rule in `self` can rewrite a subterm in `lits` (`Active.sml:1124`). |
-| `reduce_rules_with_labels` | `reduce_rules_with_labels(mut arena: TermArena, mut proof: MTProof) raises -> List[Tuple[ProofId, List[Int32]]]` | Inter-reduce existing rules in `self` (`Rewrite.sml:493-640`), recording valid `INF_EQUALITY` steps in `proof`. Returns `(new_pid, labels)` for EVERY newly reduced non-trivial equation (including equations that could not be re-oriented as rewrite rules, e.g. `1 = 0`). |
-| `reduce_rules` | `reduce_rules(mut arena: TermArena, mut proof: MTProof) raises -> List[ProofId]` | Inter-reduce existing rules in `self`, returning newly reduced rule `ProofId`s. |
+| `reduce_rules_with_labels` | `reduce_rules_with_labels(mut arena: TermArena, mut proof: MTProof, ground_only: Bool = False) raises -> List[Tuple[ProofId, List[Int32]]]` | Inter-reduce existing rules in `self` (`Rewrite.sml:493-640`), rewriting the whole original equality atom from `proof.steps[cur_pid]` and simplifying via `simplify_clause_arith(..., ground_only=ground_only)` BEFORE recording `INF_EQUALITY` (`rw_reduce`) and BEFORE re-inserting into `self.rules`. Returns `(new_pid, labels)` for every non-tautological reduced clause (including empty `[]` from `1 = 0`). |
+| `reduce_rules` | `reduce_rules(mut arena: TermArena, mut proof: MTProof, ground_only: Bool = False) raises -> List[ProofId]` | Inter-reduce existing rules in `self`, returning newly reduced rule `ProofId`s. |
 
 ### `UnitStore` { #unitstore .api-name }
 

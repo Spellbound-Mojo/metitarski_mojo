@@ -37,11 +37,33 @@ def _slice_str(bytes: Span[UInt8, _], start: Int, end: Int) -> String:
     return out^
 
 
-def _smt2_tokenize(src: String) -> List[String]:
+comptime _STK_LPAREN: UInt8 = 0
+comptime _STK_RPAREN: UInt8 = 1
+comptime _STK_ATOM: UInt8 = 2
+comptime _STK_QUOTED: UInt8 = 3
+comptime _STK_STR: UInt8 = 4
+
+
+@fieldwise_init
+struct _SmtTok(Copyable, Movable):
+    var kind: UInt8
+    var text: String
+
+    def is_lparen(self) -> Bool:
+        return self.kind == _STK_LPAREN
+
+    def is_rparen(self) -> Bool:
+        return self.kind == _STK_RPAREN
+
+    def is_atom(self, s: String) -> Bool:
+        return self.kind == _STK_ATOM and self.text == s
+
+
+def _smt2_tokenize(src: String) raises -> List[_SmtTok]:
     """Tokenize SMT-LIB2 S-expressions (`; ...` comments, `(`, `)`, `|quoted|`, `"strings"`, atoms)."""
     var b = src.as_bytes()
     var n = len(b)
-    var out = List[String]()
+    var out = List[_SmtTok]()
     var i = 0
     while i < n:
         var c = b[i]
@@ -53,11 +75,11 @@ def _smt2_tokenize(src: String) -> List[String]:
                 i += 1
             continue
         if c == UInt8(ord("(")):
-            out.append("(")
+            out.append(_SmtTok(_STK_LPAREN, "("))
             i += 1
             continue
         if c == UInt8(ord(")")):
-            out.append(")")
+            out.append(_SmtTok(_STK_RPAREN, ")"))
             i += 1
             continue
         # SMT-LIB2 quoted symbol `|...|` (`SMTLIB.sml:33`).
@@ -66,14 +88,16 @@ def _smt2_tokenize(src: String) -> List[String]:
             var st = i
             while i < n and b[i] != UInt8(ord("|")):
                 i += 1
-            out.append(_slice_str(b, st, i))
-            if i < n:
-                i += 1
+            if i >= n:
+                raise Error("SMT-LIB2 parser: unterminated quoted symbol '|'")
+            out.append(_SmtTok(_STK_QUOTED, _slice_str(b, st, i)))
+            i += 1
             continue
         # SMT-LIB2 string literal `"..."` (with `""` escape, `SMTLIB.sml:31`).
         if c == UInt8(ord("\"")):
             i += 1
             var s = String()
+            var closed = False
             while i < n:
                 if b[i] == UInt8(ord("\"")):
                     if i + 1 < n and b[i + 1] == UInt8(ord("\"")):
@@ -81,31 +105,34 @@ def _smt2_tokenize(src: String) -> List[String]:
                         i += 2
                         continue
                     i += 1
+                    closed = True
                     break
                 s += chr(Int(b[i]))
                 i += 1
-            out.append(s^)
+            if not closed:
+                raise Error("SMT-LIB2 parser: unterminated string literal")
+            out.append(_SmtTok(_STK_STR, s^))
             continue
         var st = i
         while (i < n and not _is_space(b[i]) and b[i] != UInt8(ord("("))
                 and b[i] != UInt8(ord(")")) and b[i] != UInt8(ord(";"))
                 and b[i] != UInt8(ord("|")) and b[i] != UInt8(ord("\""))):
             i += 1
-        out.append(_slice_str(b, st, i))
+        out.append(_SmtTok(_STK_ATOM, _slice_str(b, st, i)))
     return out^
 
 
-def _smt2_skip_sexpr(toks: List[String], mut pos: Int) raises:
+def _smt2_skip_sexpr(toks: List[_SmtTok], mut pos: Int) raises:
     if pos >= len(toks):
         return
-    if toks[pos] != "(":
+    if not toks[pos].is_lparen():
         pos += 1
         return
     var depth = 0
     while pos < len(toks):
-        if toks[pos] == "(":
+        if toks[pos].is_lparen():
             depth += 1
-        elif toks[pos] == ")":
+        elif toks[pos].is_rparen():
             depth -= 1
             if depth == 0:
                 pos += 1
@@ -158,7 +185,7 @@ struct _SmtTermFrame(Copyable, Movable):
 
 def _smt2_parse_term(
     mut arena: TermArena,
-    toks: List[String],
+    toks: List[_SmtTok],
     mut pos: Int,
     mut bindings: Dict[String, TermId],
 ) raises -> TermId:
@@ -169,11 +196,11 @@ def _smt2_parse_term(
     while True:
         if pos >= len(toks):
             raise Error("SMT-LIB2 parser: unexpected EOF in term")
-        var tok = toks[pos]
+        var tok = toks[pos].copy()
 
         # Inside `(let ((v1 e1) (v2 e2) ...) body)` binding list:
         if len(frames) > 0 and frames[len(frames) - 1].kind == _TFRAME_LET_BIND:
-            if tok == ")":
+            if tok.is_rparen():
                 pos += 1
                 var lfr = frames.pop()
                 var n_b = len(lfr.let_names)
@@ -193,19 +220,19 @@ def _smt2_parse_term(
                     bindings[lfr.let_names[i]] = bvals[i]
                 frames.append(body_fr^)
                 continue
-            elif tok == "(":
+            elif tok.is_lparen():
                 pos += 1
-                if pos >= len(toks):
-                    raise Error("SMT-LIB2 parser: unexpected EOF in term let-binding")
-                var vname = toks[pos]
+                if pos >= len(toks) or (toks[pos].kind != _STK_ATOM and toks[pos].kind != _STK_QUOTED):
+                    raise Error("SMT-LIB2 parser: expected variable name in term let-binding")
+                var vname = toks[pos].text
                 pos += 1
                 frames[len(frames) - 1].let_names.append(vname)
                 frames.append(_SmtTermFrame(_TFRAME_LET_PAIR, vname, len(vals)))
                 continue
             else:
-                raise Error(String("SMT-LIB2 parser: expected '(' or ')' in term let-bindings, got '", tok, "'"))
+                raise Error(String("SMT-LIB2 parser: expected '(' or ')' in term let-bindings, got '", tok.text, "'"))
 
-        if tok == ")":
+        if tok.is_rparen():
             if len(frames) == 0:
                 raise Error("SMT-LIB2 parser: unexpected ')' in term")
             pos += 1
@@ -282,31 +309,33 @@ def _smt2_parse_term(
                 return vals.pop()
             continue
 
-        if tok == "(":
+        if tok.is_lparen():
             pos += 1
             if pos >= len(toks):
                 raise Error("SMT-LIB2 parser: empty S-expression in term")
-            var head = toks[pos]
+            var htok = toks[pos].copy()
             pos += 1
-            if head == "let":
-                if pos >= len(toks) or toks[pos] != "(":
+            if htok.is_atom("let"):
+                if pos >= len(toks) or not toks[pos].is_lparen():
                     raise Error("SMT-LIB2 parser: expected '(' binding list after term 'let'")
                 pos += 1
                 frames.append(_SmtTermFrame(_TFRAME_LET_BIND, "let", len(vals)))
+            elif htok.is_atom("ite"):
+                raise Error("SMT-LIB2 parser: term-valued 'ite' is not supported")
             else:
-                frames.append(_SmtTermFrame(_TFRAME_CALL, head, len(vals)))
+                frames.append(_SmtTermFrame(_TFRAME_CALL, htok.text, len(vals)))
             continue
 
         pos += 1
         var atom_tid: TermId
-        if tok == "pi":
+        if tok.text in bindings:
+            atom_tid = bindings[tok.text]
+        elif tok.is_atom("pi"):
             atom_tid = arena.mk_const(SYM_PI)
-        elif _smt2_is_number(tok):
-            atom_tid = arena.mk_rat(parse_exact_rational(tok))
-        elif tok in bindings:
-            atom_tid = bindings[tok]
+        elif tok.kind == _STK_ATOM and _smt2_is_number(tok.text):
+            atom_tid = arena.mk_rat(parse_exact_rational(tok.text))
         else:
-            var s = arena.intern_sym(tok, is_skolem=True)
+            var s = arena.intern_sym(tok.text, is_skolem=True)
             atom_tid = arena.mk_const(s)
         vals.append(atom_tid)
         if len(frames) == 0:
@@ -319,6 +348,8 @@ struct _SmtQuantVar(Copyable, Movable):
     var vid: VarId
     var had_prev: Bool
     var prev_tid: TermId
+    var had_form: Bool
+    var prev_form: Int
 
 
 @fieldwise_init
@@ -367,64 +398,128 @@ struct _SmtFormFrame(Copyable, Movable):
         self.let_restores = copy.let_restores.copy()
 
 
-def _smt2_is_formula_head(h: String) -> Bool:
+def _smt2_is_formula_head(tok: _SmtTok) -> Bool:
+    if tok.kind != _STK_ATOM:
+        return False
+    var h = tok.text
     return (
         h == "not" or h == "and" or h == "or" or h == "=>" or h == "iff" or h == "<=>"
-        or h == "xor" or h == "ite" or h == "forall" or h == "exists"
+        or h == "xor" or h == "forall" or h == "exists"
         or h == "<=" or h == "<" or h == ">=" or h == ">" or h == "=" or h == "distinct"
     )
 
 
 def _smt2_looks_like_formula(
-    toks: List[String],
+    toks: List[_SmtTok],
     pos: Int,
     form_bindings: Dict[String, Int],
 ) raises -> Bool:
-    """Strictly iterative lookahead to distinguish SMT-LIB2 Boolean formulas from Real terms."""
-    var local_form = Dict[String, Bool]()
+    """Strictly iterative lookahead to distinguish SMT-LIB2 Boolean formulas from Real terms,
+    handling parallel `(let ...)` scoping, nested `let` RHSs, and real- vs Boolean-valued `ite`.
+    """
+    var base_env = Dict[String, Bool]()
+    for entry in form_bindings.items():
+        base_env[entry.key] = True
+
+    # Explicit iterative stack of `(expr_pos, env)` — resolves `ite` then-branch and nested `let` RHSs.
     var p = pos
-    while p < len(toks):
-        var t = toks[p]
-        if t == "true" or t == "false":
+    var env = base_env^
+    var steps = 0
+    while p < len(toks) and steps < 512:
+        steps += 1
+        ref t = toks[p]
+        if t.is_atom("true") or t.is_atom("false"):
             return True
-        if t in local_form:
-            return local_form[t]
-        if t in form_bindings:
-            return True
-        if t == "(" and p + 1 < len(toks):
-            var h = toks[p + 1]
+        if t.text in env:
+            return env[t.text]
+        if t.is_lparen() and p + 1 < len(toks):
+            ref h = toks[p + 1]
             if _smt2_is_formula_head(h):
                 return True
-            if h == "let":
+            if h.is_atom("ite"):
+                # `(ite cond then_branch else_branch)`: inspect `then_branch`!
                 p += 2
-                if p >= len(toks) or toks[p] != "(":
+                _smt2_skip_sexpr(toks, p)
+                continue
+            if h.is_atom("let"):
+                p += 2
+                if p >= len(toks) or not toks[p].is_lparen():
                     return False
                 p += 1
-                while p < len(toks) and toks[p] != ")":
-                    if toks[p] != "(":
+                # Evaluate all binding RHSs against outer `env` (parallel SMT-LIB2 `let` semantics!).
+                var staged = Dict[String, Bool]()
+                while p < len(toks) and not toks[p].is_rparen():
+                    if not toks[p].is_lparen():
                         return False
                     p += 1
                     if p >= len(toks):
                         return False
-                    var bname = toks[p]
+                    var bname = toks[p].text
                     p += 1
-                    var is_f = False
-                    if p < len(toks):
-                        var rt = toks[p]
-                        if rt == "true" or rt == "false":
-                            is_f = True
-                        elif rt in local_form:
-                            is_f = local_form[rt]
-                        elif rt in form_bindings:
-                            is_f = True
-                        elif rt == "(" and p + 1 < len(toks) and _smt2_is_formula_head(toks[p + 1]):
-                            is_f = True
-                    local_form[bname] = is_f
+                    # Classify binding RHS iteratively against current outer `env`.
+                    var rhs_p = p
+                    var rhs_env = env.copy()
+                    var rhs_is_f = False
+                    var r_steps = 0
+                    while rhs_p < len(toks) and r_steps < 128:
+                        r_steps += 1
+                        ref rt = toks[rhs_p]
+                        if rt.is_atom("true") or rt.is_atom("false"):
+                            rhs_is_f = True
+                            break
+                        if rt.text in rhs_env:
+                            rhs_is_f = rhs_env[rt.text]
+                            break
+                        if rt.is_lparen() and rhs_p + 1 < len(toks):
+                            ref rh = toks[rhs_p + 1]
+                            if _smt2_is_formula_head(rh):
+                                rhs_is_f = True
+                                break
+                            if rh.is_atom("ite"):
+                                rhs_p += 2
+                                _smt2_skip_sexpr(toks, rhs_p)
+                                continue
+                            if rh.is_atom("let"):
+                                rhs_p += 2
+                                if rhs_p >= len(toks) or not toks[rhs_p].is_lparen():
+                                    break
+                                rhs_p += 1
+                                var inner_staged = Dict[String, Bool]()
+                                while rhs_p < len(toks) and not toks[rhs_p].is_rparen():
+                                    if not toks[rhs_p].is_lparen():
+                                        break
+                                    rhs_p += 1
+                                    if rhs_p >= len(toks):
+                                        break
+                                    var ibn = toks[rhs_p].text
+                                    rhs_p += 1
+                                    var ir_f = False
+                                    if rhs_p < len(toks):
+                                        ref irt = toks[rhs_p]
+                                        if irt.is_atom("true") or irt.is_atom("false"):
+                                            ir_f = True
+                                        elif irt.text in rhs_env:
+                                            ir_f = rhs_env[irt.text]
+                                        elif irt.is_lparen() and rhs_p + 1 < len(toks) and _smt2_is_formula_head(toks[rhs_p + 1]):
+                                            ir_f = True
+                                    inner_staged[ibn] = ir_f
+                                    _smt2_skip_sexpr(toks, rhs_p)
+                                    if rhs_p < len(toks) and toks[rhs_p].is_rparen():
+                                        rhs_p += 1
+                                if rhs_p < len(toks) and toks[rhs_p].is_rparen():
+                                    rhs_p += 1
+                                for ie in inner_staged.items():
+                                    rhs_env[ie.key] = ie.value
+                                continue
+                        break
+                    staged[bname] = rhs_is_f
                     _smt2_skip_sexpr(toks, p)
-                    if p < len(toks) and toks[p] == ")":
+                    if p < len(toks) and toks[p].is_rparen():
                         p += 1
-                if p < len(toks) and toks[p] == ")":
+                if p < len(toks) and toks[p].is_rparen():
                     p += 1
+                for se in staged.items():
+                    env[se.key] = se.value
                 continue
         return False
     return False
@@ -432,7 +527,7 @@ def _smt2_looks_like_formula(
 
 def _smt2_parse_formula(
     mut arena: TermArena,
-    toks: List[String],
+    toks: List[_SmtTok],
     mut pos: Int,
     mut bindings: Dict[String, TermId],
     mut nodes: List[FNode],
@@ -448,11 +543,11 @@ def _smt2_parse_formula(
     while True:
         if pos >= len(toks):
             raise Error("SMT-LIB2 parser: unexpected EOF in formula")
-        var tok = toks[pos]
+        var tok = toks[pos].copy()
 
         # Inside `(let ((v1 e1) ...) body)` binding list:
         if len(frames) > 0 and frames[len(frames) - 1].kind == _FFRAME_LET_BIND:
-            if tok == ")":
+            if tok.is_rparen():
                 pos += 1
                 var lfr = frames.pop()
                 var n_f = len(lfr.let_form_names)
@@ -492,27 +587,27 @@ def _smt2_parse_formula(
                         _ = bindings.pop(vn)
                 frames.append(body_fr^)
                 continue
-            elif tok == "(":
+            elif tok.is_lparen():
                 pos += 1
-                if pos >= len(toks):
-                    raise Error("SMT-LIB2 parser: unexpected EOF in formula let-binding")
-                var vname = toks[pos]
+                if pos >= len(toks) or (toks[pos].kind != _STK_ATOM and toks[pos].kind != _STK_QUOTED):
+                    raise Error("SMT-LIB2 parser: expected variable name in formula let-binding")
+                var vname = toks[pos].text
                 pos += 1
                 if _smt2_looks_like_formula(toks, pos, form_bindings):
                     frames[len(frames) - 1].let_form_names.append(vname)
                     frames.append(_SmtFormFrame(_FFRAME_LET_PAIR_FORM, vname, len(vals)))
                 else:
                     var tid = _smt2_parse_term(arena, toks, pos, bindings)
-                    if pos >= len(toks) or toks[pos] != ")":
+                    if pos >= len(toks) or not toks[pos].is_rparen():
                         raise Error("SMT-LIB2 parser: expected ')' after term let-binding")
                     pos += 1
                     frames[len(frames) - 1].let_term_names.append(vname)
                     frames[len(frames) - 1].let_term_vals.append(tid)
                 continue
             else:
-                raise Error(String("SMT-LIB2 parser: expected '(' or ')' in formula let-bindings, got '", tok, "'"))
+                raise Error(String("SMT-LIB2 parser: expected '(' or ')' in formula let-bindings, got '", tok.text, "'"))
 
-        if tok == ")":
+        if tok.is_rparen():
             if len(frames) == 0:
                 raise Error("SMT-LIB2 parser: unexpected ')' in formula")
             pos += 1
@@ -634,8 +729,12 @@ def _smt2_parse_formula(
                     acc = len(nodes) - 1
                     if qv.had_prev:
                         bindings[qv.vname] = qv.prev_tid
-                    else:
+                    elif qv.vname in bindings:
                         _ = bindings.pop(qv.vname)
+                    if qv.had_form:
+                        form_bindings[qv.vname] = qv.prev_form
+                    elif qv.vname in form_bindings:
+                        _ = form_bindings.pop(qv.vname)
                     qi -= 1
                 nid = acc
             else:
@@ -645,18 +744,18 @@ def _smt2_parse_formula(
                 return vals.pop()
             continue
 
-        if tok != "(":
+        if not tok.is_lparen():
             pos += 1
-            if tok == "true":
+            if tok.is_atom("true"):
                 nodes.append(FNode(FM_TRUE, -1, -1, dummy))
                 vals.append(len(nodes) - 1)
-            elif tok == "false":
+            elif tok.is_atom("false"):
                 nodes.append(FNode(FM_FALSE, -1, -1, dummy))
                 vals.append(len(nodes) - 1)
-            elif tok in form_bindings:
-                vals.append(form_bindings[tok])
+            elif tok.text in form_bindings:
+                vals.append(form_bindings[tok.text])
             else:
-                raise Error(String("SMT-LIB2 parser: unexpected atomic formula '", tok, "'"))
+                raise Error(String("SMT-LIB2 parser: unexpected atomic formula '", tok.text, "'"))
             if len(frames) == 0:
                 return vals.pop()
             continue
@@ -664,31 +763,32 @@ def _smt2_parse_formula(
         pos += 1  # consume `(`
         if pos >= len(toks):
             raise Error("SMT-LIB2 parser: empty S-expression in formula")
-        var head = toks[pos]
+        var htok = toks[pos].copy()
+        var head = htok.text
         pos += 1
-        if head == "let":
-            if pos >= len(toks) or toks[pos] != "(":
+        if htok.is_atom("let"):
+            if pos >= len(toks) or not toks[pos].is_lparen():
                 raise Error("SMT-LIB2 parser: expected '(' binding list after 'let'")
             pos += 1
             frames.append(_SmtFormFrame(_FFRAME_LET_BIND, "let", len(vals)))
             continue
-        if (
+        if htok.kind == _STK_ATOM and (
             head == "not" or head == "and" or head == "or"
             or head == "=>" or head == "iff" or head == "<=>" or head == "xor" or head == "ite"
         ):
             frames.append(_SmtFormFrame(_FFRAME_OP, head, len(vals)))
             continue
-        if head == "=" and _smt2_looks_like_formula(toks, pos, form_bindings):
+        if htok.is_atom("=") and _smt2_looks_like_formula(toks, pos, form_bindings):
             frames.append(_SmtFormFrame(_FFRAME_OP, "iff", len(vals)))
             continue
-        if head == "distinct":
+        if htok.is_atom("distinct"):
             if _smt2_looks_like_formula(toks, pos, form_bindings):
                 frames.append(_SmtFormFrame(_FFRAME_OP, "distinct_bool", len(vals)))
                 continue
             var d_terms = List[TermId]()
-            while pos < len(toks) and toks[pos] != ")":
+            while pos < len(toks) and not toks[pos].is_rparen():
                 d_terms.append(_smt2_parse_term(arena, toks, pos, bindings))
-            if pos >= len(toks) or toks[pos] != ")":
+            if pos >= len(toks) or not toks[pos].is_rparen():
                 raise Error("SMT-LIB2 parser: expected ')' closing 'distinct'")
             pos += 1
             var dnid: Int = -1
@@ -709,37 +809,48 @@ def _smt2_parse_formula(
             if len(frames) == 0:
                 return vals.pop()
             continue
-        if head == "forall" or head == "exists":
-            if pos >= len(toks) or toks[pos] != "(":
+        if htok.is_atom("forall") or htok.is_atom("exists"):
+            if pos >= len(toks) or not toks[pos].is_lparen():
                 raise Error("SMT-LIB2 parser: expected '(' binder list")
             pos += 1
             var qfr = _SmtFormFrame(_FFRAME_OP, head, len(vals))
-            while pos < len(toks) and toks[pos] != ")":
-                if toks[pos] != "(":
+            while pos < len(toks) and not toks[pos].is_rparen():
+                if not toks[pos].is_lparen():
                     raise Error("SMT-LIB2 parser: expected '(' in binder")
                 pos += 1
-                var vname = toks[pos]
+                if pos >= len(toks) or (toks[pos].kind != _STK_ATOM and toks[pos].kind != _STK_QUOTED):
+                    raise Error("SMT-LIB2 parser: expected variable name in binder")
+                var vname = toks[pos].text
                 pos += 1
-                _smt2_skip_sexpr(toks, pos)
-                if pos >= len(toks) or toks[pos] != ")":
+                if pos >= len(toks) or not toks[pos].is_atom("Real"):
+                    var bad_sort = toks[pos].text if pos < len(toks) else String("<EOF>")
+                    raise Error(String("SMT-LIB2 parser: only 'Real' quantifier sort is supported, got '", bad_sort, "'"))
+                pos += 1
+                if pos >= len(toks) or not toks[pos].is_rparen():
                     raise Error("SMT-LIB2 parser: expected ')' in binder")
                 pos += 1
                 var had_prev = vname in bindings
                 var prev_tid = bindings[vname] if had_prev else TermId(0)
+                var had_form = vname in form_bindings
+                var prev_form = form_bindings[vname] if had_form else -1
+                if had_form:
+                    _ = form_bindings.pop(vname)
                 var vid = arena.fresh_var()
                 bindings[vname] = arena.mk_var(vid)
-                qfr.qvars.append(_SmtQuantVar(vname, vid, had_prev, prev_tid))
+                qfr.qvars.append(_SmtQuantVar(vname, vid, had_prev, prev_tid, had_form, prev_form))
+            if pos >= len(toks) or not toks[pos].is_rparen():
+                raise Error("SMT-LIB2 parser: expected ')' closing binder list")
             pos += 1  # consume `)` of binder list
             frames.append(qfr^)
             continue
 
         # Atomic comparison (`<=`, `<`, `>=`, `>`, `=`), supporting SMT-LIB2 `:chainable` (>= 2 args).
-        if head != "<=" and head != ">=" and head != "<" and head != ">" and head != "=":
+        if htok.kind != _STK_ATOM or (head != "<=" and head != ">=" and head != "<" and head != ">" and head != "="):
             raise Error(String("SMT-LIB2 parser: unsupported predicate '", head, "'"))
         var cmp_terms = List[TermId]()
-        while pos < len(toks) and toks[pos] != ")":
+        while pos < len(toks) and not toks[pos].is_rparen():
             cmp_terms.append(_smt2_parse_term(arena, toks, pos, bindings))
-        if pos >= len(toks) or toks[pos] != ")":
+        if pos >= len(toks) or not toks[pos].is_rparen():
             raise Error(String("SMT-LIB2 parser: expected ')' after comparison '", head, "'"))
         pos += 1
         if len(cmp_terms) < 2:
@@ -787,75 +898,103 @@ def parse_smt2_conjecture_with_includes(
     var include_paths = List[String]()
 
     while pos < len(toks):
-        if toks[pos] != "(":
-            raise Error(String("SMT-LIB2 parser: expected '(' at top level, got '", toks[pos], "'"))
+        if not toks[pos].is_lparen():
+            raise Error(String("SMT-LIB2 parser: expected '(' at top level, got '", toks[pos].text, "'"))
         pos += 1
         if pos >= len(toks):
-            break
-        var cmd = toks[pos]
+            raise Error("SMT-LIB2 parser: unexpected EOF after '('")
+        var cmd_tok = toks[pos].copy()
+        var cmd = cmd_tok.text
         pos += 1
-        if cmd == "declare-fun" or cmd == "declare-const":
-            var vname = toks[pos]
+        if cmd_tok.is_atom("declare-fun") or cmd_tok.is_atom("declare-const"):
+            if pos >= len(toks) or (toks[pos].kind != _STK_ATOM and toks[pos].kind != _STK_QUOTED):
+                raise Error(String("SMT-LIB2 parser: expected symbol name after '", cmd, "'"))
+            var vtok = toks[pos].copy()
+            var vname = vtok.text
             pos += 1
             var is_nullary = True
             if cmd == "declare-fun":
-                if pos < len(toks) and toks[pos] == "(":
-                    if pos + 1 < len(toks) and toks[pos + 1] != ")":
-                        is_nullary = False
-                _smt2_skip_sexpr(toks, pos)  # arg sorts `(...)`
-            _smt2_skip_sexpr(toks, pos)      # return sort `Real`
-            if pos < len(toks) and toks[pos] == ")":
+                if pos >= len(toks) or not toks[pos].is_lparen():
+                    raise Error("SMT-LIB2 parser: expected '(' argument sort list in declare-fun")
                 pos += 1
+                while pos < len(toks) and not toks[pos].is_rparen():
+                    is_nullary = False
+                    if not toks[pos].is_atom("Real"):
+                        raise Error(String("SMT-LIB2 parser: only 'Real' sort is supported, got '", toks[pos].text, "'"))
+                    pos += 1
+                if pos >= len(toks) or not toks[pos].is_rparen():
+                    raise Error("SMT-LIB2 parser: expected ')' closing argument sort list")
+                pos += 1
+            if pos >= len(toks) or not toks[pos].is_atom("Real"):
+                var bad_ret = toks[pos].text if pos < len(toks) else String("<EOF>")
+                raise Error(String("SMT-LIB2 parser: only 'Real' return sort is supported, got '", bad_ret, "'"))
+            pos += 1
+            if pos >= len(toks) or not toks[pos].is_rparen():
+                raise Error(String("SMT-LIB2 parser: expected ')' closing '", cmd, "'"))
+            pos += 1
             # Only bind 0-ary non-builtin constants as Skolem constants; never taint
             # builtin symbols like `pi`, `sin`, `exp` emitted by `SMTLIB.write`!
-            var is_builtin = (vname == "pi") or Bool(lookup_builtin_fn_sym(vname))
+            var is_builtin = (vtok.kind == _STK_ATOM) and ((vname == "pi") or Bool(lookup_builtin_fn_sym(vname)))
             if is_nullary and not is_builtin:
                 var sk_sym = arena.intern_sym(vname, is_skolem=True)
                 bindings[vname] = arena.mk_const(sk_sym)
             elif not is_builtin:
                 _ = arena.intern_sym(vname, is_skolem=False)
-        elif cmd == "set-option":
+        elif cmd_tok.is_atom("set-option"):
             # Support MetiTarski `(set-option includes (fname1 fname2 ...))` and `:includes`.
-            if pos < len(toks) and (toks[pos] == "includes" or toks[pos] == ":includes"):
+            if pos < len(toks) and (toks[pos].is_atom("includes") or toks[pos].is_atom(":includes")):
                 pos += 1
-                if pos < len(toks) and toks[pos] == "(":
+                if pos < len(toks) and toks[pos].is_lparen():
                     pos += 1
-                    while pos < len(toks) and toks[pos] != ")":
-                        include_paths.append(toks[pos])
+                    while pos < len(toks) and not toks[pos].is_rparen():
+                        include_paths.append(toks[pos].text)
                         pos += 1
-                    if pos < len(toks) and toks[pos] == ")":
+                    if pos < len(toks) and toks[pos].is_rparen():
                         pos += 1
-                elif pos < len(toks) and toks[pos] != ")":
-                    include_paths.append(toks[pos])
+                elif pos < len(toks) and not toks[pos].is_rparen():
+                    include_paths.append(toks[pos].text)
                     pos += 1
-                if pos < len(toks) and toks[pos] == ")":
+                if pos < len(toks) and toks[pos].is_rparen():
                     pos += 1
             else:
                 var depth = 1
                 while pos < len(toks) and depth > 0:
-                    if toks[pos] == "(":
+                    if toks[pos].is_lparen():
                         depth += 1
-                    elif toks[pos] == ")":
+                    elif toks[pos].is_rparen():
                         depth -= 1
                     pos += 1
-        elif cmd == "assert":
+        elif cmd_tok.is_atom("assert"):
             var nodes = List[FNode]()
             var root = _smt2_parse_formula(arena, toks, pos, bindings, nodes)
-            if pos >= len(toks) or toks[pos] != ")":
+            if pos >= len(toks) or not toks[pos].is_rparen():
                 raise Error("SMT-LIB2 parser: expected ')' closing assert")
             pos += 1
             var cnf = skolemize_and_cnf(arena, nodes, root, False)
             for i in range(len(cnf)):
                 goal_clauses.append(cnf[i].copy())
-        else:
-            # Skip `set-logic`, `set-info`, `check-sat`, `exit`, etc.
+        elif cmd_tok.is_atom("exit"):
             var depth = 1
             while pos < len(toks) and depth > 0:
-                if toks[pos] == "(":
+                if toks[pos].is_lparen():
                     depth += 1
-                elif toks[pos] == ")":
+                elif toks[pos].is_rparen():
                     depth -= 1
                 pos += 1
+            break
+        elif cmd_tok.kind == _STK_ATOM and (
+            cmd == "set-logic" or cmd == "set-info" or cmd == "check-sat"
+            or cmd == "get-info" or cmd == "get-option" or cmd == "echo"
+        ):
+            var depth = 1
+            while pos < len(toks) and depth > 0:
+                if toks[pos].is_lparen():
+                    depth += 1
+                elif toks[pos].is_rparen():
+                    depth -= 1
+                pos += 1
+        else:
+            raise Error(String("SMT-LIB2 parser: unsupported command '", cmd, "'"))
 
     if len(goal_clauses) == 0:
         raise Error("SMT-LIB2 parser: no assertions found")
@@ -904,7 +1043,7 @@ def _format_smt2_term(arena: TermArena, root_tid: TermId) -> String:
         elif nd.kind == KIND_VAR:
             results.append(String("v_", Int(nd.data)))
         else:
-            var sname = arena.sym_names[Int(nd.sym)]
+            var sname = "-" if (nd.sym == SYM_NEG and Int(nd.arity) == 1) else arena.sym_names[Int(nd.sym)]
             var ar = Int(nd.arity)
             if ar == 0:
                 results.append(sname)

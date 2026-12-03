@@ -216,22 +216,30 @@ def parse_exact_rational(text: String) raises -> Rational:
             var c = b[i]
             if c < UInt8(ord("0")) or c > UInt8(ord("9")):
                 raise Error(String("metitarski: invalid exponent in '", text, "'"))
+            if ev > 10_000:
+                raise Error(String("metitarski: exponent out of range in '", text, "'"))
             ev = ev * 10 + Int(c - UInt8(ord("0")))
             i += 1
         exp10 += esign * ev
 
+    if exp10 > 10_000 or exp10 < -10_000:
+        raise Error(String("metitarski: exponent out of range in '", text, "'"))
+
     var mantissa = Integer(digits)
     if neg:
         mantissa = -mantissa
-    var ten = Integer(10)
-    if exp10 >= 0:
-        var p = Integer(1)
-        for _ in range(exp10):
-            p = p * ten
-        return Rational(mantissa * p, Integer(1))
+    var abs_e = exp10 if exp10 >= 0 else -exp10
     var p = Integer(1)
-    for _ in range(-exp10):
-        p = p * ten
+    var base = Integer(10)
+    var e = abs_e
+    while e > 0:
+        if (e & 1) != 0:
+            p = p * base
+        e >>= 1
+        if e > 0:
+            base = base * base
+    if exp10 >= 0:
+        return Rational(mantissa * p, Integer(1))
     return Rational(mantissa, p)
 
 
@@ -831,4 +839,6 @@ def formula_to_cnf(
                     _distribute_or(pl, pr, out, max_clauses)
                     _distribute_or(nl, nr, out, max_clauses)
                 results.append(out^)
+        else:
+            raise Error("formula_to_cnf: quantifiers require skolemize_and_cnf")
     return results.pop()

@@ -719,15 +719,18 @@ def add_nthrt_axioms(
     var n4 = a.mk_binary(SYM_NTHRT, a.mk_int(4), x)
     var sq_x = a.mk_unary(SYM_SQRT, x)
     var cb_x = a.mk_unary(SYM_CBRT, x)
-    var sq2_x = a.mk_unary(SYM_SQRT, sq_x)
+    # Direct rational bounds for `nthrt(4, x)` on `x >= 0` so `nthrt(4, x)` stays strictly KBO-maximal:
+    # `4*x / (3*x + 1) <= x^(1/4) <= (x + 3) / 4` (tight at `x = 1`, zero poles for `x >= 0`).
+    var n4_lo = _div(a, _mul(a, _q(a, 4), x), _add(a, _mul(a, _q(a, 3), x), a.mk_int(1)))
+    var n4_hi = _div(a, _add(a, x, _q(a, 3)), _q(a, 4))
     _add_lower_bound(a, out, "nthrt_1_lower", List[Literal](), x, n1, y)
     _add_upper_bound(a, out, "nthrt_1_upper", List[Literal](), x, n1, y)
     _add_lower_bound(a, out, "nthrt_2_lower", nonneg_x, sq_x, n2, y)
     _add_upper_bound(a, out, "nthrt_2_upper", nonneg_x, sq_x, n2, y)
     _add_lower_bound(a, out, "nthrt_3_lower", List[Literal](), cb_x, n3, y)
     _add_upper_bound(a, out, "nthrt_3_upper", List[Literal](), cb_x, n3, y)
-    _add_lower_bound(a, out, "nthrt_4_lower", nonneg_x, sq2_x, n4, y)
-    _add_upper_bound(a, out, "nthrt_4_upper", nonneg_x, sq2_x, n4, y)
+    _add_lower_bound(a, out, "nthrt_4_lower", nonneg_x, n4_lo, n4, y)
+    _add_upper_bound(a, out, "nthrt_4_upper", nonneg_x, n4_hi, n4, y)
 
 
 def add_arctan_axioms(

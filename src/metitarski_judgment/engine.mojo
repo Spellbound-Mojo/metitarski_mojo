@@ -104,8 +104,11 @@ struct MetiTarskiEngine(Copyable, Movable):
         extra_axioms: List[AxiomDef] = List[AxiomDef](),
     ) raises -> EngineOutcome:
         """Run full domain-guarded, independently verified MetiTarski proof pipeline."""
-        # 1. Scalar domain safety check (Gate MT-G5).
-        var dchk = classify_scalar_domain(arena, negated_goal_clauses, domain_ctx)
+        # 1. Scalar domain safety check (Gate MT-G5), covering both goal clauses and any user `extra_axioms`.
+        var domain_clauses = negated_goal_clauses.copy()
+        for ai in range(len(extra_axioms)):
+            domain_clauses.append(extra_axioms[ai].lits.copy())
+        var dchk = classify_scalar_domain(arena, domain_clauses, domain_ctx)
         if not dchk.is_ok():
             var msg = dchk.reason
             return EngineOutcome(ENGINE_REFUSED_DOMAIN, dchk^, None, None, msg)
