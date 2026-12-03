@@ -848,10 +848,28 @@ def simplify_literal_arith(
 
 
 def is_arith_tautology(arena: TermArena, lits: List[Literal]) -> Bool:
-    """Fast sign-based arithmetic tautology deletion (MetiTarski 2.4 §4.4).
+    """Fast sign-based arithmetic tautology deletion (`Thm.sml:139-165` `isLinearTaut` + `isOrderTaut`).
 
-    Detects e.g. `X <= 0 | 0 <= X`, `X <= 0 | Y <= 0 | ~(X*Y <= 0)`, `~(exp(t) <= 0)`.
+    Detects:
+      - `isLinearTaut`: `x <= y | y <= x` (and `x <= x`) for arbitrary terms `x, y`
+      - `isOrderTaut`: `pos` (`0 <= t` or `~(t <= 0)`) and symmetric `neg` (`t <= 0` or `~(0 <= t)`)
+        derived iteratively over `*`, `/` (MT-G5 safe since denominator sign is strictly nonzero), `-`, `^`,
+        `exp`, `cosh`, `abs`, and even powers.
     """
+    # 1. `Thm.isLinearTaut` (`Thm.sml:158-165`): `x <= y | y <= x` (or `x <= x`)!
+    var pos_le_pairs = Dict[String, Bool]()
+    for i in range(len(lits)):
+        ref lit = lits[i]
+        if not lit.negated and arena.is_app(lit.atom) and arena.nodes[Int(lit.atom)].sym == SYM_LE:
+            var a = arena.arg(lit.atom, 0)
+            var b = arena.arg(lit.atom, 1)
+            if a == b:
+                return True
+            var rev_key = String(Int(b), ":", Int(a))
+            if rev_key in pos_le_pairs:
+                return True
+            pos_le_pairs[String(Int(a), ":", Int(b))] = True
+
     var zero_id: Optional[TermId] = None
     for i in range(len(arena.nodes)):
         if arena.nodes[i].kind == KIND_RAT and arena.rationals[Int(arena.nodes[i].data)].sign() == 0:
@@ -861,8 +879,7 @@ def is_arith_tautology(arena: TermArena, lits: List[Literal]) -> Bool:
         return False
     var zero = zero_id.value()
 
-    # Collect known positive/nonneg terms from negated literals (`t <= 0` in clause => assume `t > 0`
-    # when testing whether another literal is forced true!).
+    # 2. `Thm.isOrderTaut` (`Thm.sml:139-156`): collect sign assumptions from `~L` of each literal.
     var pos_terms = Dict[TermId, Bool]()
     var neg_terms = Dict[TermId, Bool]()
     for i in range(len(lits)):
@@ -871,13 +888,12 @@ def is_arith_tautology(arena: TermArena, lits: List[Literal]) -> Bool:
             continue
         var a = arena.arg(lit.atom, 0)
         var b = arena.arg(lit.atom, 1)
-        # In a clause `L1 | L2`: to test tautology, assume `~L1`.
         if not lit.negated:
             if b == zero:
-                # L is `a <= 0`, so ~L is `a > 0`.
+                # L is `a <= 0`, so ~L assumes `a > 0`.
                 pos_terms[a] = True
             elif a == zero:
-                # L is `0 <= b`, so ~L is `b < 0`.
+                # L is `0 <= b`, so ~L assumes `b < 0`.
                 neg_terms[b] = True
 
     for i in range(len(lits)):
@@ -886,20 +902,112 @@ def is_arith_tautology(arena: TermArena, lits: List[Literal]) -> Bool:
             continue
         var a = arena.arg(lit.atom, 0)
         var b = arena.arg(lit.atom, 1)
-        # `a <= 0 | 0 <= a` (i.e. a in pos_terms and literal is `0 <= a`).
-        if not lit.negated and a == zero and b in pos_terms:
-            return True
-        if not lit.negated and b == zero and a in neg_terms:
-            return True
-        # `~(t <= 0)` (i.e. `t > 0`): check if `t` is provably positive from signs!
-        if lit.negated and b == zero:
-            if _is_known_positive(arena, a, pos_terms, neg_terms):
-                return True
-        # `0 <= t`: check if `t` is provably non-negative!
+        # Positive `0 <= b` (`ge_ts`): tautology if `b >= 0` (excluding self-assumption `b < 0`).
         if not lit.negated and a == zero:
-            if _is_known_nonneg(arena, b, pos_terms, neg_terms):
+            if _is_known_nonneg(arena, b, pos_terms, neg_terms, skip_neg=b):
+                return True
+        # Negated `~(a <= 0)` (`gt_ts`, i.e. `a > 0`): tautology if `sign(a) > 0`.
+        if lit.negated and b == zero:
+            if _eval_known_sign(arena, a, pos_terms, neg_terms) > 0:
+                return True
+        # Positive `a <= 0` (`le_ts`): tautology if `sign(a) < 0` (excluding self-assumption `a > 0`).
+        if not lit.negated and b == zero:
+            if _eval_known_sign(arena, a, pos_terms, neg_terms, skip_pos=a) < 0:
+                return True
+        # Negated `~(0 <= b)` (`lt_ts`, i.e. `b < 0`): tautology if `sign(b) < 0`.
+        if lit.negated and a == zero:
+            if _eval_known_sign(arena, b, pos_terms, neg_terms) < 0:
                 return True
     return False
+
+
+def _eval_known_sign(
+    arena: TermArena,
+    root: TermId,
+    pos_terms: Dict[TermId, Bool],
+    neg_terms: Dict[TermId, Bool],
+    skip_pos: TermId = TermId(0xFFFFFFFF),
+    skip_neg: TermId = TermId(0xFFFFFFFF),
+) -> Int:
+    """Strictly iterative postorder sign inference (`Thm.sml:145-155`):
+    returns `+1` (strictly positive), `-1` (strictly negative), or `0` (unknown).
+    """
+    var memo = Dict[TermId, Int]()
+    var work: List[Tuple[TermId, Bool]] = [(root, False)]
+    while len(work) > 0:
+        var item = work.pop()
+        var tid = item[0]
+        var visited = item[1]
+        if tid in memo:
+            continue
+        if tid != skip_pos and tid in pos_terms:
+            memo[tid] = 1
+            continue
+        if tid != skip_neg and tid in neg_terms:
+            memo[tid] = -1
+            continue
+        if arena.is_rat(tid):
+            var s = arena.rat_value(tid).sign()
+            memo[tid] = 1 if s > 0 else (-1 if s < 0 else 0)
+            continue
+        if not arena.is_app(tid):
+            memo[tid] = 0
+            continue
+        ref nd = arena.nodes[Int(tid)]
+        var sym = nd.sym
+        var ar = Int(nd.arity)
+        if sym == SYM_EXP or sym == SYM_COSH:
+            memo[tid] = 1
+            continue
+        if sym == SYM_NEG and ar == 1:
+            var a = arena.arg(tid, 0)
+            if not visited:
+                work.append((tid, True))
+                work.append((a, False))
+            else:
+                memo[tid] = -memo.get(a).or_else(0)
+            continue
+        if (sym == SYM_MUL or sym == SYM_DIV) and ar == 2:
+            var a = arena.arg(tid, 0)
+            var b = arena.arg(tid, 1)
+            if not visited:
+                work.append((tid, True))
+                work.append((b, False))
+                work.append((a, False))
+            else:
+                var sa = memo.get(a).or_else(0)
+                var sb = memo.get(b).or_else(0)
+                # Note: for `SYM_DIV`, `sb != 0` guarantees `b > 0` or `b < 0` (so `b != 0`, MT-G5 safe!).
+                memo[tid] = (sa * sb) if (sa != 0 and sb != 0) else 0
+            continue
+        if sym == SYM_POW and ar == 2:
+            var a = arena.arg(tid, 0)
+            var e = arena.arg(tid, 1)
+            if arena.is_rat(e):
+                var er = arena.rat_value(e)
+                if er.denominator() == Integer(1):
+                    var ei: Int
+                    try:
+                        ei = Int(er.numerator())
+                    except:
+                        ei = 0
+                    if ei > 0:
+                        if not visited:
+                            work.append((tid, True))
+                            work.append((a, False))
+                        else:
+                            var sa = memo.get(a).or_else(0)
+                            if sa > 0:
+                                memo[tid] = 1
+                            elif sa < 0:
+                                memo[tid] = 1 if (ei % 2 == 0) else -1
+                            else:
+                                memo[tid] = 0
+                        continue
+            memo[tid] = 0
+            continue
+        memo[tid] = 0
+    return memo.get(root).or_else(0)
 
 
 def _is_known_positive(
@@ -908,31 +1016,7 @@ def _is_known_positive(
     pos_terms: Dict[TermId, Bool],
     neg_terms: Dict[TermId, Bool],
 ) -> Bool:
-    """Strictly iterative sign-positivity check over products and positive special functions."""
-    var stack: List[TermId] = [root]
-    while len(stack) > 0:
-        var tid = stack.pop()
-        if tid in pos_terms:
-            continue
-        if arena.is_rat(tid):
-            if arena.rat_value(tid).sign() > 0:
-                continue
-            return False
-        if not arena.is_app(tid):
-            return False
-        var sym = arena.nodes[Int(tid)].sym
-        if sym == SYM_EXP or sym == SYM_COSH:
-            continue
-        if sym == SYM_MUL and arena.nodes[Int(tid)].arity == 2:
-            var a = arena.arg(tid, 0)
-            var b = arena.arg(tid, 1)
-            if (a in neg_terms) and (b in neg_terms):
-                continue
-            stack.append(a)
-            stack.append(b)
-            continue
-        return False
-    return True
+    return _eval_known_sign(arena, root, pos_terms, neg_terms) > 0
 
 
 def _is_known_nonneg(
@@ -940,8 +1024,9 @@ def _is_known_nonneg(
     tid: TermId,
     pos_terms: Dict[TermId, Bool],
     neg_terms: Dict[TermId, Bool],
+    skip_neg: TermId = TermId(0xFFFFFFFF),
 ) -> Bool:
-    if _is_known_positive(arena, tid, pos_terms, neg_terms):
+    if _eval_known_sign(arena, tid, pos_terms, neg_terms, skip_neg=skip_neg) > 0:
         return True
     if arena.is_rat(tid):
         return arena.rat_value(tid).sign() >= 0

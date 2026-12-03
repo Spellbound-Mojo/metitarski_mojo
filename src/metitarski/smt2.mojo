@@ -38,7 +38,7 @@ def _slice_str(bytes: Span[UInt8, _], start: Int, end: Int) -> String:
 
 
 def _smt2_tokenize(src: String) -> List[String]:
-    """Tokenize SMT-LIB2 S-expressions (`; ...` comments, `(`, `)`, atoms)."""
+    """Tokenize SMT-LIB2 S-expressions (`; ...` comments, `(`, `)`, `|quoted|`, `"strings"`, atoms)."""
     var b = src.as_bytes()
     var n = len(b)
     var out = List[String]()
@@ -60,8 +60,36 @@ def _smt2_tokenize(src: String) -> List[String]:
             out.append(")")
             i += 1
             continue
+        # SMT-LIB2 quoted symbol `|...|` (`SMTLIB.sml:33`).
+        if c == UInt8(ord("|")):
+            i += 1
+            var st = i
+            while i < n and b[i] != UInt8(ord("|")):
+                i += 1
+            out.append(_slice_str(b, st, i))
+            if i < n:
+                i += 1
+            continue
+        # SMT-LIB2 string literal `"..."` (with `""` escape, `SMTLIB.sml:31`).
+        if c == UInt8(ord("\"")):
+            i += 1
+            var s = String()
+            while i < n:
+                if b[i] == UInt8(ord("\"")):
+                    if i + 1 < n and b[i + 1] == UInt8(ord("\"")):
+                        s += "\""
+                        i += 2
+                        continue
+                    i += 1
+                    break
+                s += chr(Int(b[i]))
+                i += 1
+            out.append(s^)
+            continue
         var st = i
-        while i < n and not _is_space(b[i]) and b[i] != UInt8(ord("(")) and b[i] != UInt8(ord(")")) and b[i] != UInt8(ord(";")):
+        while (i < n and not _is_space(b[i]) and b[i] != UInt8(ord("("))
+                and b[i] != UInt8(ord(")")) and b[i] != UInt8(ord(";"))
+                and b[i] != UInt8(ord("|")) and b[i] != UInt8(ord("\""))):
             i += 1
         out.append(_slice_str(b, st, i))
     return out^
@@ -709,16 +737,20 @@ def _smt2_parse_formula(
             return vals.pop()
 
 
-def parse_smt2_conjecture(
+def parse_smt2_conjecture_with_includes(
     mut arena: TermArena,
     src: String,
     name: String = "smt2_problem",
-) raises -> ParsedProblem:
-    """Parse an SMT-LIB2 (`.smt2`) real-arithmetic problem into negated-goal CNF clauses."""
+) raises -> Tuple[ParsedProblem, List[String]]:
+    """Parse an SMT-LIB2 (`.smt2`) real-arithmetic problem into negated-goal CNF clauses,
+    also collecting any MetiTarski `(set-option includes (f1 f2 ...))` axiom-include paths
+    (`SMTLIB.sml:138-142`).
+    """
     var toks = _smt2_tokenize(src)
     var pos = 0
     var bindings = Dict[String, TermId]()
     var goal_clauses = List[List[Literal]]()
+    var include_paths = List[String]()
 
     while pos < len(toks):
         if toks[pos] != "(":
@@ -738,6 +770,30 @@ def parse_smt2_conjecture(
                 pos += 1
             var sk_sym = arena.intern_sym(vname, is_skolem=True)
             bindings[vname] = arena.mk_const(sk_sym)
+        elif cmd == "set-option":
+            # Support MetiTarski `(set-option includes (fname1 fname2 ...))` and `:includes`.
+            if pos < len(toks) and (toks[pos] == "includes" or toks[pos] == ":includes"):
+                pos += 1
+                if pos < len(toks) and toks[pos] == "(":
+                    pos += 1
+                    while pos < len(toks) and toks[pos] != ")":
+                        include_paths.append(toks[pos])
+                        pos += 1
+                    if pos < len(toks) and toks[pos] == ")":
+                        pos += 1
+                elif pos < len(toks) and toks[pos] != ")":
+                    include_paths.append(toks[pos])
+                    pos += 1
+                if pos < len(toks) and toks[pos] == ")":
+                    pos += 1
+            else:
+                var depth = 1
+                while pos < len(toks) and depth > 0:
+                    if toks[pos] == "(":
+                        depth += 1
+                    elif toks[pos] == ")":
+                        depth -= 1
+                    pos += 1
         elif cmd == "assert":
             var nodes = List[FNode]()
             var root = _smt2_parse_formula(arena, toks, pos, bindings, nodes)
@@ -759,7 +815,17 @@ def parse_smt2_conjecture(
 
     if len(goal_clauses) == 0:
         raise Error("SMT-LIB2 parser: no assertions found")
-    return ParsedProblem(name, goal_clauses^, List[AxiomDef](), False)
+    return (ParsedProblem(name, goal_clauses^, List[AxiomDef](), False), include_paths^)
+
+
+def parse_smt2_conjecture(
+    mut arena: TermArena,
+    src: String,
+    name: String = "smt2_problem",
+) raises -> ParsedProblem:
+    """Parse an SMT-LIB2 (`.smt2`) real-arithmetic problem into negated-goal CNF clauses."""
+    var res = parse_smt2_conjecture_with_includes(arena, src, name)
+    return res[0].copy()
 
 
 def parse_smt2_file(mut arena: TermArena, path: String) raises -> ParsedProblem:

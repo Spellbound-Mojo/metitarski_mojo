@@ -38,7 +38,7 @@ from .formula import (
     parse_exact_rational, formula_to_cnf, skolemize_and_cnf, split_goal_formula,
     lookup_builtin_fn_sym,
 )
-from .smt2 import parse_smt2_conjecture, parse_smt2_file, format_smt2_clauses
+from .smt2 import parse_smt2_conjecture, parse_smt2_conjecture_with_includes, format_smt2_clauses
 
 
 # Token kinds.
@@ -1211,6 +1211,58 @@ def parse_tptp_file(
                 subgoal_clauses[si].append(ground_hyps[gi].copy())
     var warns = _check_missing_includes(arena, goal_clauses, included_paths, axioms)
     return ParsedProblem(prob_name, goal_clauses^, axioms^, has_ax, warns^, subgoal_clauses^)
+
+
+def parse_smt2_file(
+    mut arena: TermArena,
+    path: String,
+    tptp_root: String = "",
+    expand_lgen: Bool = True,
+) raises -> ParsedProblem:
+    """Read and parse an SMT-LIB2 `.smt2` file, loading any MetiTarski `(set-option includes (...))`
+    axiom files (`SMTLIB.sml:138-142`) and running missing-include/unknown-function warnings.
+    """
+    var src: String
+    with open(path, "r") as f:
+        src = f.read()
+    var parsed_inc = parse_smt2_conjecture_with_includes(arena, src, path)
+    var prob = parsed_inc[0].copy()
+    var inc_paths = parsed_inc[1].copy()
+    if len(inc_paths) == 0:
+        var warns = _check_missing_includes(arena, prob.goal_clauses, inc_paths, prob.axioms)
+        return ParsedProblem(prob.name, prob.goal_clauses.copy(), prob.axioms.copy(), False, warns^)
+
+    var root = tptp_root
+    if root.byte_length() == 0:
+        root = _dirname(_dirname(path))
+    var loaded = Dict[String, Bool]()
+    loaded[path] = True
+    var included_paths = List[String]()
+    var axioms = List[AxiomDef]()
+    var dummy_goals = List[List[Literal]]()
+    var dummy_subgoals = List[List[List[Literal]]]()
+    var dummy_ghyps = List[List[Literal]]()
+    var dummy_name = prob.name
+    var dummy_conj = True
+    var has_ax = False
+    for ii in range(len(inc_paths)):
+        var rel = inc_paths[ii]
+        included_paths.append(rel)
+        var full = rel if rel.startswith("/") else String(root, "/", rel)
+        if full not in loaded:
+            loaded[full] = True
+            has_ax = True
+            var ax_src: String
+            with open(full, "r") as af:
+                ax_src = af.read()
+            _parse_tptp_stream(
+                arena, ax_src, root, loaded, included_paths,
+                dummy_goals, dummy_subgoals, dummy_ghyps, axioms,
+                dummy_name, dummy_conj, has_ax,
+                True, True, expand_lgen, True,
+            )
+    var warns = _check_missing_includes(arena, prob.goal_clauses, included_paths, axioms)
+    return ParsedProblem(prob.name, prob.goal_clauses.copy(), axioms^, has_ax, warns^)
 
 
 # ---------------------------------------------------------------------------

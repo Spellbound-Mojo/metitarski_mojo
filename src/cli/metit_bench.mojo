@@ -133,7 +133,7 @@ def main() raises:
             var arena = TermArena()
             var parsed: ParsedProblem
             if path.endswith(".smt2"):
-                parsed = parse_smt2_file(arena, path)
+                parsed = parse_smt2_file(arena, path, tptp_root)
             else:
                 parsed = parse_tptp_file(arena, path, tptp_root)
             for wi in range(len(parsed.warnings)):

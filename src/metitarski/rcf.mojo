@@ -2140,6 +2140,8 @@ struct RCFEngine(Movable):
             var psym = arena.nodes[Int(lit.atom)].sym
             if psym != SYM_LE and psym != SYM_EQ:
                 return False
+            if not arena.is_pure_poly_term(lit.atom):
+                return False
             var stack: List[TermId] = [arena.arg(lit.atom, 0), arena.arg(lit.atom, 1)]
             var seen = Dict[TermId, Bool]()
             while len(stack) > 0:
@@ -2284,6 +2286,8 @@ struct RCFEngine(Movable):
                 return False
             var psym = arena.nodes[Int(lit.atom)].sym
             if psym != SYM_LE and psym != SYM_EQ:
+                return False
+            if not arena.is_pure_poly_term(lit.atom):
                 return False
             var stack: List[TermId] = [arena.arg(lit.atom, 0), arena.arg(lit.atom, 1)]
             var seen = Dict[TermId, Bool]()

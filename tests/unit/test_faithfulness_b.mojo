@@ -729,5 +729,46 @@ def test_round4_expand_abbrev_eq_symmetry_and_popped_active_simplify() raises:
     print("  [PASS] Round-4 #1, #2, #3: expandAbbrevs + reconstruct, eq-sym subsume/factor, popped cross-level unit & subsumption verified")
 
 
+def test_round5_univ_poly_pow_and_split_left_phase_a_hygiene() raises:
+    """Round-5 #2 (`is_univ_poly_clause` pure-poly `SYM_POW`) and #3 (`_prepare_split_left_direct`
+    Phase-A subset-label `alg_clauses` zero-tainting + hygienic `seen_labels`).
+    """
+    # 1. Item #2 (`Poly.sml:400`): `is_univ_poly_clause` rejects negative, fractional, and symbolic exponents!
+    var a1 = TermArena()
+    var rcf = RCFEngine()
+    var vX = a1.mk_var_named("X")
+    var z = a1.mk_int(0)
+    assert_true(rcf.is_univ_poly_clause(a1, [Literal(False, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_POW, vX, a1.mk_int(2)), z))]))
+    assert_false(rcf.is_univ_poly_clause(a1, [Literal(False, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_POW, vX, a1.mk_int(-2)), z))]))
+    assert_false(rcf.is_univ_poly_clause(a1, [Literal(False, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_POW, vX, a1.mk_frac(1, 2)), z))]))
+    assert_false(rcf.is_univ_poly_clause(a1, [Literal(False, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_POW, a1.mk_int(2), vX), z))]))
+
+    # 2. Item #3: `_prepare_split_left_direct` uses Phase-A subset-label `alg_clauses` first so an
+    #    unrelated active split level `[1]` does NOT taint `left_labels = [3]` when level-0 suffices!
+    var a2 = TermArena()
+    var sx = a2.fresh_skolem("x")
+    var sy = a2.fresh_skolem("y")
+    var pr = Prover(ProverConfig(use_preflight_refute=False))
+    var l_pos = Literal(False, a2.mk_binary(SYM_LE, a2.mk_int(1), sx))      # 1 <= x (level 0)
+    var l_unrel = Literal(False, a2.mk_binary(SYM_LE, sy, a2.mk_int(5)))    # y <= 5 (level [1])
+    var l_bad = Literal(False, a2.mk_binary(SYM_LE, sx, a2.mk_int(0)))      # x <= 0 (contradicts level 0!)
+    var p0 = pr.proof.record(INF_ASSUME, [l_pos], List[ProofId](), "g0")
+    pr.alg_clauses.append([l_pos])
+    pr.alg_proof_ids.append(p0)
+    pr.alg_labels.append(List[Int32]())
+    var p1 = pr.proof.record(INF_ASSUME, [l_unrel], List[ProofId](), "g1")
+    pr.alg_clauses.append([l_unrel])
+    pr.alg_proof_ids.append(p1)
+    pr.alg_labels.append([Int32(1)])
+    var p_par = pr.proof.record(INF_ASSUME, [l_bad, l_unrel], List[ProofId](), "par")
+    var prep = pr._prepare_split_left_direct(a2, l_bad, [Int32(3)], True, 1.0, p_par)
+    assert_equal(Int(prep[0]), 0)
+    var emp = prep[2].value().copy()
+    # Must carry ONLY `[3]`, NOT tainted with `[1, 3]`!
+    assert_equal(len(emp[1]), 1)
+    assert_equal(Int(emp[1][0]), 3)
+    print("  [PASS] Round-5 #2 & #3: Pure-poly pow check & split-left Phase-A zero-tainting verified")
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

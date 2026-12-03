@@ -24,7 +24,7 @@ from metitarski import (
 )
 from metitarski.clause import simplify_clause_eq_rules, expand_abbrevs_one_step
 from metitarski.kbo import sym_weight, sym_subterm_coeff, sym_precedence
-from metitarski.arith import lower_rfrac, spoly_to_term, _is_elem_prod, LIT_KEEP, LIT_TRUE, LIT_FALSE
+from metitarski.arith import lower_rfrac, spoly_to_term, _is_elem_prod, is_arith_tautology, LIT_KEEP, LIT_TRUE, LIT_FALSE
 from metitarski.formula import (
     FNode, FM_LIT, FM_AND, FM_OR, FM_IFF, FM_FORALL,
     skolemize_and_cnf, split_goal_formula,
@@ -32,7 +32,7 @@ from metitarski.formula import (
 from metitarski.waiting import WaitingQueue, clause_priority_weight, DEFAULT_MAX_WEIGHT
 from metitarski.tptp import (
     format_tstp_proof, parse_smt2_conjecture, format_smt2_clauses,
-    parse_tptp_file, _check_missing_includes,
+    parse_tptp_file, parse_smt2_file, _check_missing_includes,
 )
 
 
@@ -537,6 +537,52 @@ def test_round4_rule_simplify_arith_and_include_warnings() raises:
     print("  [PASS] Round-4 #1, #4, #5: Rule.simplify eq/abbrevs, arith splits/neg-flip, include & unknown-fn warnings")
 
 
+def test_round5_linear_order_taut_and_smt2_includes() raises:
+    # 1. Item #1 (`Thm.sml:139-165`): `isLinearTaut` (`x <= y | y <= x`, `x <= x`) & `isOrderTaut`
+    #    symmetric `neg` branch + quotient `/` + unary `-`!
+    var a1 = TermArena()
+    var x = a1.fresh_skolem("x")
+    var y = a1.fresh_skolem("y")
+    # `x <= y | y <= x` works even BEFORE `0` is interned in `a1`!
+    assert_true(is_arith_tautology(a1, [
+        Literal(False, a1.mk_binary(SYM_LE, x, y)),
+        Literal(False, a1.mk_binary(SYM_LE, y, x)),
+    ]))
+    assert_true(is_arith_tautology(a1, [Literal(False, a1.mk_binary(SYM_LE, x, x))]))
+
+    var z = a1.mk_int(0)
+    var x_le_0 = Literal(False, a1.mk_binary(SYM_LE, x, z))       # assume x > 0
+    var zero_le_y = Literal(False, a1.mk_binary(SYM_LE, z, y))    # assume y < 0
+    var xy = a1.mk_binary(SYM_MUL, x, y)
+    var x_div_y = a1.mk_binary(SYM_DIV, x, y)
+    # `x <= 0 | 0 <= y | x*y <= 0` -> neg branch of `isOrderTaut`!
+    assert_true(is_arith_tautology(a1, [x_le_0, zero_le_y, Literal(False, a1.mk_binary(SYM_LE, xy, z))]))
+    # `x <= 0 | 0 <= y | ~(0 <= x/y)` -> quotient neg branch!
+    assert_true(is_arith_tautology(a1, [x_le_0, zero_le_y, Literal(True, a1.mk_binary(SYM_LE, z, x_div_y))]))
+    # `x <= 0 | (-x) <= 0` -> unary neg!
+    assert_true(is_arith_tautology(a1, [x_le_0, Literal(False, a1.mk_binary(SYM_LE, a1.mk_unary(SYM_NEG, x), z))]))
+    # Non-tautology negative check: `x <= 0 | 0 <= y | 0 <= x*y` is NOT a tautology!
+    assert_false(is_arith_tautology(a1, [x_le_0, zero_le_y, Literal(False, a1.mk_binary(SYM_LE, z, xy))]))
+
+    # 2. Item #4 (`SMTLIB.sml:138-142`): `|quoted symbols|` + `(set-option includes (...))`
+    with open("/tmp/mt_r5_inc.ax", "w") as fax:
+        fax.write("cnf(r5_ax, axiom, 0 <= X | X <= 0).\n")
+    with open("/tmp/mt_r5_prob.smt2", "w") as fs:
+        fs.write(
+            '(set-option includes ("mt_r5_inc.ax"))\n'
+            '(declare-fun |my var| () Real)\n'
+            '(assert (<= |my var| 0))\n'
+            '(check-sat)\n'
+        )
+    var a2 = TermArena()
+    var smt_p = parse_smt2_file(a2, "/tmp/mt_r5_prob.smt2", tptp_root="/tmp")
+    assert_equal(len(smt_p.goal_clauses), 1)
+    assert_true(smt_p.has_explicit_axioms)
+    assert_equal(len(smt_p.axioms), 1)
+    assert_equal(smt_p.axioms[0].name, "r5_ax")
+    print("  [PASS] Round-5 #1 & #4: isLinearTaut, isOrderTaut neg/div, SMT-LIB2 quoted symbols & includes")
+
+
 def main() raises:
     print("=== MetiTarski Track A Faithfulness Tests ===")
     test_item2_kbo_and_atom_to_terms()
@@ -547,4 +593,5 @@ def main() raises:
     test_round2_arith_ground_policy_and_type_preds()
     test_round3_power_flags_split_goal_miniscoping_and_parsers()
     test_round4_rule_simplify_arith_and_include_warnings()
+    test_round5_linear_order_taut_and_smt2_includes()
     print("=== ALL TRACK A FAITHFULNESS TESTS PASSED ===")

@@ -1537,18 +1537,43 @@ struct Prover(Movable):
                         cui += 1
 
         if len(self.alg_clauses) > 0:
-            var del_a = self.rcf.algebraic_literal_deletion(
-                arena, lits, self.alg_clauses, quick=self.config.quick_alg_simp, ground_only=self.ground_only
-            )
-            lits = del_a[0].copy()
-            if del_a[1]:
-                var dp = self.alg_proof_ids.copy()
-                dp.append(pid)
-                var merged_lbls = merge_labels(left_labels, self._union_alg_labels())
-                left_labels = merged_lbls^
-                pid = self.proof.record(INF_DECISION, lits, dp^, "alg_lit_del")
-                if len(lits) == 0:
-                    return (UInt8(0), None, (pid, left_labels^))
+            # Phase A: subset-label `alg_clauses` first (zero tainting -> preserves `branchCondense`!).
+            var sub_alg = List[List[Literal]]()
+            var sub_pids = List[ProofId]()
+            var has_deeper_alg = False
+            for k in range(len(self.alg_clauses)):
+                if labels_subset(self.alg_labels[k], left_labels):
+                    sub_alg.append(self.alg_clauses[k].copy())
+                    sub_pids.append(self.alg_proof_ids[k])
+                else:
+                    has_deeper_alg = True
+
+            if len(sub_alg) > 0:
+                var del_a = self.rcf.algebraic_literal_deletion(
+                    arena, lits, sub_alg, quick=self.config.quick_alg_simp, ground_only=self.ground_only
+                )
+                lits = del_a[0].copy()
+                if del_a[1]:
+                    var dp = sub_pids.copy()
+                    dp.append(pid)
+                    pid = self.proof.record(INF_DECISION, lits, dp^, "alg_lit_del")
+                    if len(lits) == 0:
+                        return (UInt8(0), None, (pid, left_labels^))
+
+            # Phase B: deeper `alg_clauses` (merges labels only if needed).
+            if has_deeper_alg and len(lits) > 0 and not self._timed_out():
+                var del_b = self.rcf.algebraic_literal_deletion(
+                    arena, lits, self.alg_clauses, quick=self.config.quick_alg_simp, ground_only=self.ground_only
+                )
+                lits = del_b[0].copy()
+                if del_b[1]:
+                    var dp = self.alg_proof_ids.copy()
+                    dp.append(pid)
+                    var merged_lbls = merge_labels(left_labels, self._union_alg_labels())
+                    left_labels = merged_lbls^
+                    pid = self.proof.record(INF_DECISION, lits, dp^, "alg_lit_del")
+                    if len(lits) == 0:
+                        return (UInt8(0), None, (pid, left_labels^))
 
         var cid = self.next_clause_id
         self.next_clause_id += 1
@@ -1579,7 +1604,11 @@ struct Prover(Movable):
             )
             return (UInt8(1), None, None)
 
-        self.seen_labels[cl.canonical_key()] = cl.labels.copy()
+        var skey = cl.canonical_key()
+        if (skey not in self.seen_labels
+                or self.splits.is_deleted(self.seen_labels[skey])
+                or not labels_subset(self.seen_labels[skey], cl.labels)):
+            self.seen_labels[skey] = cl.labels.copy()
 
         if len(cl.lits) == 1:
             self.units.add(arena, cl.lits[0], pid, cl.labels)
