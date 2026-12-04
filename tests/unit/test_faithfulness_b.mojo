@@ -1397,7 +1397,7 @@ def test_round10_rcf_provenance_cad_nan_waiting_and_prover() raises:
     var bap_res = bap_multivar_icp(a2, bap_cls, sym_list2, sym_tids2, init_lo2, init_hi2, True)
     assert_equal(bap_res[0], CAD_UNKNOWN)
 
-    # 3. `waiting.mojo`: DAG memoization in `_clause_typed_symbols_and_vars` handles 32-level diamond DAG in O(V+E)!
+    # 3. `waiting.mojo`: aggregated DAG traversal preserves exponential occurrence multiplicities!
     var a3 = TermArena()
     var vx3 = a3.mk_var_named("X")
     var dag3 = vx3
@@ -1405,7 +1405,7 @@ def test_round10_rcf_provenance_cad_nan_waiting_and_prover() raises:
         dag3 = a3.mk_binary(SYM_ADD, dag3, dag3)
     var c_dag = Clause(1, [Literal(False, a3.mk_binary(SYM_LE, dag3, a3.mk_int(0)))])
     var w_dag = clause_priority_weight(a3, c_dag)
-    assert_true(w_dag > 0.0 and w_dag < 1.0e6)
+    assert_true(w_dag > 1.0e6)
 
     # 4. `prover.mojo`: `prep[0] == 1` pops orphan `SplitFrame` so no ghost frame lingers on `splits.frames`!
     var a4 = TermArena()

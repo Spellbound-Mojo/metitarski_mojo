@@ -1589,8 +1589,6 @@ struct RCFEngine(Movable):
         var hard_tlim = eff_tlim if eff_tlim > 0 else (self.tlimit_ms if self.tlimit_ms > 0 else 250)
         var solver = tac.try_for(hard_tlim).to_solver()
         solver.set_timeout_ms(hard_tlim)
-        if self.rlimit > 0:
-            solver.set_rlimit(self.rlimit)
 
         var const_map = self._mk_z3_const_map(ctx, solver, sym_list, inject_pi_fallback, tight_pi=False)
         var assert_rc = self._assert_ground_clauses_z3(arena, ctx, solver, work_clauses, const_map)

@@ -706,13 +706,22 @@ def _simplify_literal_arith_once(
 
     var zero = arena.mk_int(0)
 
-    # If the literal ALREADY contains a single flat quotient (`NUM / DEN <= rhs` or `lhs <= NUM / DEN`,
-    # with no nested divisions), do NOT re-emit `DEN = 0` when `DEN` survives verbatim in the output literal
-    # (prevents guard re-emission loops and false tautology deletion on `[exp(x) <= 1 / x, ~(x = 0)]`).
+    # If the literal is ALREADY in canonical single-quotient form `NUM / DEN <= 0` (no nested divisions),
+    # do NOT re-emit `DEN = 0` as a guard (prevents SplitStack right-branch re-emission loops!).
     var already_single_quo = (
-        (_is_flat_div(arena, lhs) and not arena.has_div(rhs))
-        or (not arena.has_div(lhs) and _is_flat_div(arena, rhs))
+        arena.is_rat(rhs) and arena.rat_value(rhs).sign() == 0
+        and arena.is_app(lhs) and arena.nodes[Int(lhs)].sym == SYM_DIV
+        and Int(arena.nodes[Int(lhs)].arity) == 2
+        and not arena.has_div(arena.arg(lhs, 0))
+        and not arena.has_div(arena.arg(lhs, 1))
     )
+    # Bare-SF comparisons with an atomic quotient denominator need the same loop guard.
+    if not arena.has_div(lhs) and _is_bare_special(arena, lhs) and _is_flat_div(arena, rhs):
+        var rhs_den = arena.arg(rhs, 1)
+        already_single_quo = (
+            arena.is_var(rhs_den)
+            or (arena.is_app(rhs_den) and Int(arena.nodes[Int(rhs_den)].arity) == 0)
+        )
 
     var diff_term = arena.mk_binary(SYM_SUB, lhs, rhs)
     # MetiTarski `Poly.sml:60-69`: quotients outrank unary special functions in Horner isolation,
@@ -722,7 +731,9 @@ def _simplify_literal_arith_once(
     if (arena.has_div(lhs) or arena.has_div(rhs)) and not lhs_bare_sf and not rhs_bare_sf:
         var q_iso_first = _try_isolate_quotient(arena, sym, lit.negated, diff_term)
         if case .Some(qres) = q_iso_first:
-            var skip_den: Optional[TermId] = _surviving_lit_den(arena, qres[0]) if already_single_quo else None
+            var skip_den: Optional[TermId] = (
+                _surviving_lit_den(arena, qres[0]) if already_single_quo else None
+            )
             _emit_guards_excluding_den(arena, qres[1], skip_den, extra)
             return (LIT_KEEP, qres[0])
 
@@ -736,7 +747,9 @@ def _simplify_literal_arith_once(
         var iso = _try_isolate_special(arena, sym, lit.negated, rf_l, rf_r)
         if case .Some(iso_lit) = iso:
             var merged_g = merge_guards(rf_l.guards, rf_r.guards)
-            var skip_den: Optional[TermId] = _surviving_lit_den(arena, iso_lit) if already_single_quo else None
+            var skip_den: Optional[TermId] = (
+                _surviving_lit_den(arena, iso_lit) if already_single_quo else None
+            )
             _emit_guards_excluding_den(arena, merged_g, skip_den, extra)
             var z2 = _simp_rel_zero(arena, iso_lit, extra)
             if case .Some(zr2) = z2:
@@ -747,7 +760,9 @@ def _simplify_literal_arith_once(
     if (arena.has_div(lhs) or arena.has_div(rhs)) and (lhs_bare_sf or rhs_bare_sf):
         var q_iso = _try_isolate_quotient(arena, sym, lit.negated, diff_term)
         if case .Some(qres) = q_iso:
-            var skip_den: Optional[TermId] = _surviving_lit_den(arena, qres[0]) if already_single_quo else None
+            var skip_den: Optional[TermId] = (
+                _surviving_lit_den(arena, qres[0]) if already_single_quo else None
+            )
             _emit_guards_excluding_den(arena, qres[1], skip_den, extra)
             return (LIT_KEEP, qres[0])
 

@@ -12,6 +12,20 @@ from .clause import Clause, ClauseId
 from .split_stack import empty_labels_better
 
 
+def _add_term_occurrences(
+    mut occurrences: Dict[Tuple[TermId, Int], Int],
+    mut stack: List[Tuple[TermId, Int]],
+    tid: TermId,
+    depth: Int,
+    count: Int,
+):
+    var key = (tid, depth)
+    var previous = occurrences.get(key).or_else(0)
+    occurrences[key] = previous + count
+    if previous == 0:
+        stack.append(key)
+
+
 def _clause_typed_symbols_and_vars(arena: TermArena, c: Clause) -> Tuple[Int, Int]:
     """MetiTarski 2.4 `Literal.sml:188-192` + `Atom.sml:216-217` + `Term.sml:351-369`
     depth-aware `typedSymbols` and distinct free variable count.
@@ -32,56 +46,55 @@ def _clause_typed_symbols_and_vars(arena: TermArena, c: Clause) -> Tuple[Int, In
         var aarity = Int(anode.arity)
         for ai in range(aarity):
             var term_vars = Dict[VarId, Bool]()
-            var seen = Dict[TermId, Bool]()
+            var occurrences = Dict[Tuple[TermId, Int], Int]()
             var stack = List[Tuple[TermId, Int]]()
-            stack.append((arena.arg_pool[astart + ai], 1))
+            var root = arena.arg_pool[astart + ai]
+            occurrences[(root, 1)] = 1
+            stack.append((root, 1))
             while len(stack) > 0:
                 var item = stack.pop()
                 var cur = item[0]
                 var depth = item[1]
+                var count = occurrences.get(item).or_else(0)
+                _ = occurrences.pop(item, 0)
                 ref node = arena.nodes[Int(cur)]
                 if node.kind == KIND_VAR:
                     clause_vars[node.data] = True
-                    if node.data in term_vars:
-                        total += 10
-                    else:
-                        term_vars[node.data] = True
-                        total += 450
+                    term_vars[node.data] = True
+                    total += 10 * count
                 elif node.kind == KIND_RAT:
-                    total += 1
+                    total += count
                 else:
-                    if cur in seen:
-                        continue
-                    seen[cur] = True
                     var sym = node.sym
                     var ar = Int(node.arity)
                     if ar == 0:
                         continue
                     var start = Int(node.data)
                     if sym == SYM_ADD or sym == SYM_SUB or sym == SYM_NEG:
-                        total += 7
+                        total += 7 * count
                         for i in range(ar):
-                            stack.append((arena.arg_pool[start + i], depth))
+                            _add_term_occurrences(occurrences, stack, arena.arg_pool[start + i], depth, count)
                     elif sym == SYM_MUL:
-                        total += 12
+                        total += 12 * count
                         for i in range(ar):
-                            stack.append((arena.arg_pool[start + i], depth + 1))
+                            _add_term_occurrences(occurrences, stack, arena.arg_pool[start + i], depth + 1, count)
                     elif sym == SYM_POW and ar == 2:
-                        total += 7
-                        stack.append((arena.arg_pool[start], depth + 1))
-                        stack.append((arena.arg_pool[start + 1], depth))
+                        total += 7 * count
+                        _add_term_occurrences(occurrences, stack, arena.arg_pool[start], depth + 1, count)
+                        _add_term_occurrences(occurrences, stack, arena.arg_pool[start + 1], depth, count)
                     elif sym == SYM_DIV:
-                        total += 25
+                        total += 25 * count
                         for i in range(ar):
-                            stack.append((arena.arg_pool[start + i], depth))
+                            _add_term_occurrences(occurrences, stack, arena.arg_pool[start + i], depth, count)
                     elif sym == SYM_ABS:
-                        total += 450
+                        total += 450 * count
                         for i in range(ar):
-                            stack.append((arena.arg_pool[start + i], depth))
+                            _add_term_occurrences(occurrences, stack, arena.arg_pool[start + i], depth, count)
                     else:
-                        total += 100 * depth
+                        total += 100 * depth * count
                         for i in range(ar):
-                            stack.append((arena.arg_pool[start + i], depth))
+                            _add_term_occurrences(occurrences, stack, arena.arg_pool[start + i], depth, count)
+            total += 440 * len(term_vars)
     return (total, len(clause_vars))
 
 

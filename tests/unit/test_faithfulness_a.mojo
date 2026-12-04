@@ -14,7 +14,7 @@ from metitarski import (
     TermArena, Literal, Clause, ProofId, MTProof, NO_PROOF,
     INF_ASSUME, INF_AXIOM, INF_RESOLVE, INF_CASE_SPLIT, INF_DECISION,
     SYM_ADD, SYM_SUB, SYM_MUL, SYM_DIV, SYM_NEG, SYM_POW, SYM_LE, SYM_EQ,
-    SYM_EXP, SYM_COSH, SYM_LN, SYM_SIN, SYM_COS, SYM_TAN, SYM_ARCCOS, SYM_ARCSIN,
+    SYM_EXP, SYM_SINH, SYM_COSH, SYM_TANH, SYM_LN, SYM_SIN, SYM_COS, SYM_TAN, SYM_ARCCOS, SYM_ARCSIN,
     SYM_SQRT, SYM_CBRT, SYM_NTHRT, SYM_MIN, SYM_MAX, SYM_ABS, SYM_PI,
     KBO_LESS, KBO_EQUAL, KBO_GREATER, KBO_INCOMPARABLE,
     kbo_compare, select_maximal_literals,
@@ -37,7 +37,9 @@ from metitarski.formula import (
     FNode, FM_LIT, FM_NOT, FM_AND, FM_OR, FM_IFF, FM_FORALL, FM_EXISTS,
     parse_exact_rational, formula_to_cnf, skolemize_and_cnf, split_goal_formula,
 )
-from metitarski.waiting import WaitingQueue, clause_priority_weight, DEFAULT_MAX_WEIGHT
+from metitarski.waiting import (
+    WaitingQueue, clause_priority_weight, DEFAULT_MAX_WEIGHT, _clause_typed_symbols_and_vars,
+)
 from metitarski.tptp import (
     format_tstp_proof, parse_smt2_conjecture, format_smt2_clauses,
     parse_tptp_file, parse_smt2_file, _check_missing_includes,
@@ -154,7 +156,17 @@ def test_item6_waiting() raises:
     assert_true(w_non > 1.99 * w_sos and w_non < 2.01 * w_sos)
     var q = WaitingQueue()
     assert_equal(q.max_weight, DEFAULT_MAX_WEIGHT)
-    print("  [PASS] Item 6: WaitingQueue exact formula & default max_weight=2000.0")
+
+    # Shared DAG occurrences retain their original multiplicities, including depth-aware SF weights.
+    var vx = a.mk_var_named("WEIGHT_X")
+    var shared = a.mk_binary(SYM_MUL, a.mk_unary(SYM_SIN, vx), vx)
+    var dag_lhs = a.mk_binary(SYM_ADD, shared, shared)
+    var dag_lit = Literal(False, a.mk_binary(SYM_LE, dag_lhs, a.mk_int(0)))
+    var dag_clause = Clause(2, [dag_lit], is_sos=True, distance=1.0)
+    var dag_sv = _clause_typed_symbols_and_vars(a, dag_clause)
+    assert_equal(dag_sv[0], 913)
+    assert_equal(dag_sv[1], 1)
+    print("  [PASS] Item 6: WaitingQueue exact formula, max_weight, and shared-DAG multiplicities")
 
 
 def test_item8_tptp_tstp_smt2() raises:
@@ -1346,6 +1358,24 @@ def test_round11_track_local_soundness() raises:
     var s_sq2 = simplify_clause_arith(a1, [lit_sf_quo, lit_x_neq0])
     assert_true(Bool(s_sq2))
     assert_equal(len(s_sq2.value()), 2)
+
+    # Complex quotient denominators must retain their proof-critical zero-denominator branch.
+    var tanh_x = a1.mk_unary(SYM_TANH, sk_x)
+    var sinh_x = a1.mk_unary(SYM_SINH, sk_x)
+    var cosh_x = a1.mk_unary(SYM_COSH, sk_x)
+    var sinh_cosh = a1.mk_binary(SYM_MUL, sinh_x, cosh_x)
+    var complex_den = a1.mk_binary(SYM_MUL, tanh_x, sinh_cosh)
+    var tanh_quo = a1.mk_binary(SYM_DIV, a1.mk_binary(SYM_ADD, o1, sinh_cosh), complex_den)
+    var lit_tanh_quo = Literal(False, a1.mk_binary(SYM_LE, tanh_x, tanh_quo))
+    var s_tanh_quo = simplify_clause_arith(a1, [lit_tanh_quo])
+    assert_true(Bool(s_tanh_quo))
+    # Strictly positive cosh is cancelled from the denominator guard.
+    var lit_den_eq0 = Literal(False, a1.mk_binary(SYM_EQ, a1.mk_binary(SYM_MUL, tanh_x, sinh_x), z0))
+    var has_den_eq0 = False
+    for li in range(len(s_tanh_quo.value())):
+        if s_tanh_quo.value()[li] == lit_den_eq0:
+            has_den_eq0 = True
+    assert_true(has_den_eq0)
 
     # 3. `smt2.mojo`: leading-dot Skolem `|.5|` & formula-head `|and|` round-tripping + `(declare-const |pi| Real)` scoping!
     var a_dot = TermArena()
