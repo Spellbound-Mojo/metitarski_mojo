@@ -1860,5 +1860,102 @@ def test_round13_unify_match_dag_univ_provenance_restore_and_retry() raises:
     print("  [PASS] Round-13 #1-#4: unify/match DAG memo, univ RCF provenance, [U, A] restore, maxalg=1001 univ retry verified")
 
 
+def test_round14_alg_skip_flags_backdemod_noop_and_lvl0_unit_retry() raises:
+    """Verify Round-14 Track B fixes #1-#3 in prover.mojo."""
+    # 1. All 3 ground-algebraic `eff_max_alg_syms` gates set `skipped_by_alg_or_weight = True`:
+    #    Intern `a` < `b` < `c` (both lexicographically and by SymId) so KBO orients `b -> a` and `c -> b`,
+    #    making `c = b` reduce to `c = a` (`symbol_count == 3 > 2`)!
+    var a1 = TermArena()
+    var sa = a1.fresh_skolem("a")
+    var sb = a1.fresh_skolem("b")
+    var sc = a1.fresh_skolem("c")
+    var one = a1.mk_int(1)
+    var lit_b_a = Literal(False, a1.mk_binary(SYM_EQ, sb, sa))
+    var lit_c_b = Literal(False, a1.mk_binary(SYM_EQ, sc, sb))
+    var lit_b_le1 = Literal(False, a1.mk_binary(SYM_LE, sb, one))
+
+    # 1a. `rw_reduce` gate: `c = b` reduces via `b -> a` to `c = a` (`symbol_count == 3 > 2`):
+    var pr1a = Prover(ProverConfig(use_preflight_refute=False))
+    pr1a.eff_max_alg_syms = 2
+    var p_cb = pr1a.proof.record(INF_ASSUME, [lit_c_b], List[ProofId](), "cb")
+    var p_ba = pr1a.proof.record(INF_ASSUME, [lit_b_a], List[ProofId](), "ba")
+    _ = pr1a.rewrites.add_unit_eq(a1, lit_c_b, p_cb, List[Int32]())
+    assert_false(pr1a.skipped_by_alg_or_weight)
+    _ = pr1a._register_unit_rewrite_and_back_demod(a1, lit_b_a, p_ba, List[Int32]())
+    assert_true(pr1a.skipped_by_alg_or_weight)
+
+    # 1b. Back-demodulated active clause gate: active `[b <= 1]` rewrites to `[a <= 1]` (`symbol_count == 3 > 2`):
+    var pr1b = Prover(ProverConfig(use_preflight_refute=False))
+    pr1b.eff_max_alg_syms = 2
+    var p_bl1 = pr1b.proof.record(INF_ASSUME, [lit_b_le1], List[ProofId](), "bl1")
+    var p_ba2 = pr1b.proof.record(INF_ASSUME, [lit_b_a], List[ProofId](), "ba2")
+    pr1b.active.append(Clause(1, [lit_b_le1], List[Int32](), True, 1.0, p_bl1, "goal"))
+    assert_false(pr1b.skipped_by_alg_or_weight)
+    _ = pr1b._register_unit_rewrite_and_back_demod(a1, lit_b_a, p_ba2, List[Int32]())
+    assert_true(pr1b.skipped_by_alg_or_weight)
+
+    # 1c. Post-simplification popped clause gate: popped `[b <= 1]` demodulates to `[a <= 1]` (`symbol_count == 3 > 2`):
+    var pr1c = Prover(ProverConfig(use_preflight_refute=False))
+    pr1c.eff_max_alg_syms = 2
+    var p_ba3 = pr1c.proof.record(INF_ASSUME, [lit_b_a], List[ProofId](), "ba3")
+    _ = pr1c.rewrites.add_unit_eq(a1, lit_b_a, p_ba3, List[Int32]())
+    var p_bl1c = pr1c.proof.record(INF_ASSUME, [lit_b_le1], List[ProofId](), "bl1c")
+    var cl1c = Clause(1, [lit_b_le1], List[Int32](), True, 1.0, p_bl1c, "goal")
+    assert_false(pr1c.skipped_by_alg_or_weight)
+    _ = pr1c._process_popped_algebraic(a1, cl1c)
+    assert_true(pr1c.skipped_by_alg_or_weight)
+
+    # 2. `_register_unit_rewrite_and_back_demod`: no-op demodulation (`ecl.proof_id == old_pid`)
+    #    restores active clause intact instead of dropping it via `seen_labels`!
+    var a2 = TermArena()
+    var sx2 = a2.fresh_skolem("x")
+    var sy2 = a2.fresh_skolem("y")
+    var xy = a2.mk_binary(SYM_MUL, sx2, sy2)
+    var yx = a2.mk_binary(SYM_MUL, sy2, sx2)
+    var lit_comm = Literal(False, a2.mk_binary(SYM_EQ, yx, xy))
+    # Simplify `x*y <= 1` into its canonical arithmetic literal first so `y*x <-> x*y` is a strict no-op:
+    var simp_xy = simplify_clause_arith(a2, [Literal(False, a2.mk_binary(SYM_LE, xy, a2.mk_int(1)))])
+    assert_true(Bool(simp_xy))
+    var canon_lits = simp_xy.take()
+    var pr2 = Prover(ProverConfig(use_preflight_refute=False))
+    var p_act2 = pr2.proof.record(INF_ASSUME, canon_lits, List[ProofId](), "act2")
+    var act2 = Clause(1, canon_lits.copy(), List[Int32](), True, 1.0, p_act2, "goal")
+    pr2.seen_labels[act2.canonical_key()] = List[Int32]()
+    pr2.active.append(act2.copy())
+    var p_comm = pr2.proof.record(INF_ASSUME, [lit_comm], List[ProofId](), "comm")
+    _ = pr2._register_unit_rewrite_and_back_demod(a2, lit_comm, p_comm, List[Int32]())
+    assert_equal(len(pr2.active), 1)
+    assert_equal(pr2.active[0].proof_id, p_act2)
+
+    # 3. `_try_waiting_empty_recovery` (`maxalg=1001` retry) preserves large level-0 units from `self.units`
+    #    (such as oversized algebraic `split_learn` units from `_admit_negated_left_split`)!
+    var a3 = TermArena()
+    var sx3 = a3.fresh_skolem("x")
+    var sy3 = a3.fresh_skolem("y")
+    var big3 = a3.mk_binary(SYM_ADD, sx3, sy3)  # x + y (5 nodes with `<= 0` > eff_max=4)
+    var lit_u1 = Literal(False, a3.mk_binary(SYM_LE, big3, a3.mk_int(0)))   # x + y <= 0
+    var lit_u2 = Literal(False, a3.mk_binary(SYM_LE, a3.mk_int(1), big3))   # 1 <= x + y
+    var pr3 = Prover(ProverConfig(rerun_high_max_alg=True, use_preflight_refute=False))
+    pr3.eff_max_alg_syms = 4
+    var p_par3 = pr3.proof.record(INF_ASSUME, [lit_u1.negate()], List[ProofId](), "par3")
+    var p_emp3 = pr3.proof.record(INF_ASSUME, List[Literal](), List[ProofId](), "emp3")
+    var r_n1 = pr3._admit_negated_left_split(a3, lit_u1, List[Int32](), [p_par3, p_emp3])
+    var r_n2 = pr3._admit_negated_left_split(a3, lit_u2, List[Int32](), [p_par3, p_emp3])
+    assert_false(Bool(r_n1))
+    assert_false(Bool(r_n2))
+    assert_true(pr3.skipped_by_alg_or_weight)
+    assert_equal(len(pr3.alg_clauses), 0)
+    assert_true(pr3.waiting.is_empty())
+    assert_equal(len(pr3.active), 0)
+    var retry_unk3 = 0
+    var out_cnt3 = 0
+    var rec3 = pr3._try_waiting_empty_recovery(a3, False, retry_unk3, out_cnt3)
+    assert_false(rec3[0])
+    assert_true(Bool(rec3[1]))
+    assert_true(rec3[1].value().is_proved())
+
+    print("  [PASS] Round-14 #1-#3: ground alg skip flags, back-demod no-op preservation, lvl0 unit maxalg=1001 retry verified")
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

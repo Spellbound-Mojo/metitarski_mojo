@@ -734,22 +734,25 @@ struct Prover(Movable):
             self.seen_labels[rkey] = rcl.labels.copy()
             if len(rcl.lits) == 1:
                 self.units.add(arena, rcl.lits[0], r_pid, rcl.labels)
-            if (rcl.is_algebraic(arena) and rcl.symbol_count(arena) <= self.eff_max_alg_syms
-                    and not self._has_alg_pid(r_pid)):
-                self.alg_clauses.append(rcl.lits.copy())
-                self.alg_proof_ids.append(r_pid)
-                self.alg_labels.append(rcl.labels.copy())
-                var r_ref = self._check_alg_refutation(arena, None, NO_PROOF, rcl.labels)
-                if case .Some(rr) = r_ref:
-                    if len(rr[1]) == 0:
-                        return (rr[0], rr[1].copy())
-                    if not labels_subset(rr[1], rcl.labels):
-                        self.splits.save_deleted_clause(
-                            rr[1],
-                            RestoredClause(rcl.lits.copy(), rcl.labels.copy(), r_pid, 1.0, True, rcl.origin_name),
-                        )
-                    if not best_emp or empty_labels_better(rr[1], best_emp.value()[1]):
-                        best_emp = (rr[0], rr[1].copy())
+            if rcl.is_algebraic(arena):
+                if rcl.symbol_count(arena) <= self.eff_max_alg_syms:
+                    if not self._has_alg_pid(r_pid):
+                        self.alg_clauses.append(rcl.lits.copy())
+                        self.alg_proof_ids.append(r_pid)
+                        self.alg_labels.append(rcl.labels.copy())
+                        var r_ref = self._check_alg_refutation(arena, None, NO_PROOF, rcl.labels)
+                        if case .Some(rr) = r_ref:
+                            if len(rr[1]) == 0:
+                                return (rr[0], rr[1].copy())
+                            if not labels_subset(rr[1], rcl.labels):
+                                self.splits.save_deleted_clause(
+                                    rr[1],
+                                    RestoredClause(rcl.lits.copy(), rcl.labels.copy(), r_pid, 1.0, True, rcl.origin_name),
+                                )
+                            if not best_emp or empty_labels_better(rr[1], best_emp.value()[1]):
+                                best_emp = (rr[0], rr[1].copy())
+                else:
+                    self.skipped_by_alg_or_weight = True
             self.waiting.push(arena, rcl^, bypass_max_weight=True)
 
         if self._back_demod_depth >= 16 or len(self.active) == 0:
@@ -776,6 +779,7 @@ struct Prover(Movable):
                 var ecl = extracted[ei].copy()
                 if self.splits.is_deleted(ecl.labels):
                     continue
+                var old_pid = ecl.proof_id
                 if not self._demodulate_clause(arena, ecl.lits, ecl.labels, ecl.proof_id, ecl.proof_id):
                     continue
                 if not self._apply_neq_convs(arena, ecl.lits, ecl.proof_id):
@@ -789,6 +793,15 @@ struct Prover(Movable):
                     if not best_emp or empty_labels_better(ecl.labels, best_emp.value()[1]):
                         best_emp = (ecl.proof_id, ecl.labels.copy())
                     continue
+                if ecl.proof_id == old_pid:
+                    # No-op under `simplify_clause_arith` (e.g. `y*x -> x*y`): restore `ecl`
+                    # directly to `active` intact rather than dropping it via `seen_labels`!
+                    var act_idx = len(self.active)
+                    self.active.append(ecl.copy())
+                    self.lit_net.insert_clause(arena, act_idx, ecl, self.ground_only)
+                    if _has_positive_max_eq(arena, ecl, self.ground_only):
+                        self.eq_active.append(act_idx)
+                    continue
                 var ekey = ecl.canonical_key()
                 if ekey in self.seen_labels:
                     ref prev = self.seen_labels[ekey]
@@ -799,23 +812,26 @@ struct Prover(Movable):
                     self.units.add(arena, ecl.lits[0], ecl.proof_id, ecl.labels)
                     if len(ecl.labels) == 0:
                         _ = self.rewrites.add_unit_eq(arena, ecl.lits[0], ecl.proof_id, ecl.labels)
-                if (ecl.is_algebraic(arena) and ecl.symbol_count(arena) <= self.eff_max_alg_syms
-                        and not self._has_alg_pid(ecl.proof_id)):
-                    self.alg_clauses.append(ecl.lits.copy())
-                    self.alg_proof_ids.append(ecl.proof_id)
-                    self.alg_labels.append(ecl.labels.copy())
-                    var ref_res = self._check_alg_refutation(arena, None, NO_PROOF, ecl.labels)
-                    if case .Some(rr) = ref_res:
-                        if len(rr[1]) == 0:
-                            self._back_demod_depth -= 1
-                            return (rr[0], rr[1].copy())
-                        if not labels_subset(rr[1], ecl.labels):
-                            self.splits.save_deleted_clause(
-                                rr[1],
-                                RestoredClause(ecl.lits.copy(), ecl.labels.copy(), ecl.proof_id, ecl.distance, ecl.is_sos, ecl.origin_name),
-                            )
-                        if not best_emp or empty_labels_better(rr[1], best_emp.value()[1]):
-                            best_emp = (rr[0], rr[1].copy())
+                if ecl.is_algebraic(arena):
+                    if ecl.symbol_count(arena) <= self.eff_max_alg_syms:
+                        if not self._has_alg_pid(ecl.proof_id):
+                            self.alg_clauses.append(ecl.lits.copy())
+                            self.alg_proof_ids.append(ecl.proof_id)
+                            self.alg_labels.append(ecl.labels.copy())
+                            var ref_res = self._check_alg_refutation(arena, None, NO_PROOF, ecl.labels)
+                            if case .Some(rr) = ref_res:
+                                if len(rr[1]) == 0:
+                                    self._back_demod_depth -= 1
+                                    return (rr[0], rr[1].copy())
+                                if not labels_subset(rr[1], ecl.labels):
+                                    self.splits.save_deleted_clause(
+                                        rr[1],
+                                        RestoredClause(ecl.lits.copy(), ecl.labels.copy(), ecl.proof_id, ecl.distance, ecl.is_sos, ecl.origin_name),
+                                    )
+                                if not best_emp or empty_labels_better(rr[1], best_emp.value()[1]):
+                                    best_emp = (rr[0], rr[1].copy())
+                    else:
+                        self.skipped_by_alg_or_weight = True
                 self.waiting.push(arena, ecl^, bypass_max_weight=True)
 
         self._back_demod_depth -= 1
@@ -2079,8 +2095,10 @@ struct Prover(Movable):
             outside_sos_count = 0
 
             var lvl0_clauses = List[Clause]()
+            var lvl0_pids = Dict[ProofId, Bool]()
             for ai in range(len(self.active)):
                 if len(self.active[ai].labels) == 0:
+                    lvl0_pids[self.active[ai].proof_id] = True
                     lvl0_clauses.append(self.active[ai].copy())
             # Preserve level-0 algebraic clauses (including algebraic `split_learn` clauses
             # stored directly in `self.alg_clauses` rather than `waiting`/`active`).
@@ -2088,6 +2106,7 @@ struct Prover(Movable):
                 if len(self.alg_labels[ki]) == 0:
                     var acid = self.next_clause_id
                     self.next_clause_id += 1
+                    lvl0_pids[self.alg_proof_ids[ki]] = True
                     lvl0_clauses.append(
                         Clause(acid, self.alg_clauses[ki].copy(), List[Int32](), True, 1.0, self.alg_proof_ids[ki], "lvl0_alg")
                     )
@@ -2095,6 +2114,7 @@ struct Prover(Movable):
                 if len(self.univ_alg_labels[ui]) == 0:
                     var ucid = self.next_clause_id
                     self.next_clause_id += 1
+                    lvl0_pids[self.univ_alg_pids[ui]] = True
                     lvl0_clauses.append(
                         Clause(ucid, self.univ_alg_clauses[ui].copy(), List[Int32](), True, 1.0, self.univ_alg_pids[ui], "lvl0_ualg")
                     )
@@ -2104,6 +2124,7 @@ struct Prover(Movable):
                 var rcid = self.next_clause_id
                 self.next_clause_id += 1
                 var sc_origin = sc.origin_name if sc.origin_name != "" else "lvl0_retry"
+                lvl0_pids[sc.proof_id] = True
                 lvl0_clauses.append(
                     Clause(rcid, sc.lits.copy(), List[Int32](), sc.is_sos, sc.distance, sc.proof_id, sc_origin)
                 )
@@ -2112,7 +2133,22 @@ struct Prover(Movable):
                 if wopt:
                     var wcl = wopt.take()
                     if len(wcl.labels) == 0:
+                        lvl0_pids[wcl.proof_id] = True
                         lvl0_clauses.append(wcl^)
+            # Preserve level-0 units stored only in `self.units` (e.g. oversized level-0 algebraic
+            # `split_learn` units from `_admit_negated_left_split`), deduplicated by `ProofId`
+            # so symmetric `r = l` unit copies are not duplicated.
+            for ui in range(len(self.units.entries)):
+                if len(self.units.entries[ui].labels) == 0:
+                    var u_pid = self.units.entries[ui].pid
+                    if u_pid not in lvl0_pids:
+                        lvl0_pids[u_pid] = True
+                        var ucid = self.next_clause_id
+                        self.next_clause_id += 1
+                        var ulits: List[Literal] = [self.units.entries[ui].lit]
+                        lvl0_clauses.append(
+                            Clause(ucid, ulits^, List[Int32](), True, 1.0, u_pid, "lvl0_unit")
+                        )
 
             self.active.clear()
             self.lit_net.clear()
@@ -2126,7 +2162,8 @@ struct Prover(Movable):
             self.seen_labels.clear()
             self.no_split_pids.clear()
             self.speculative_split_lits.clear()
-            self.units = UnitStore()
+            self.units.entries.clear()
+            self.units.by_key.clear()
             self.rewrites = RewriteSet()
             self.splits = SplitStack(max_depth=self.config.max_split_depth)
 
@@ -2498,27 +2535,30 @@ struct Prover(Movable):
                                 return (False, self._finish_proved(arena, pid))
                             return (False, None)
                         pending_bd_emp = (ep[0], ep[1].copy())
-            if (given.is_algebraic(arena) and given.symbol_count(arena) <= self.eff_max_alg_syms
-                    and not self._has_alg_pid(given.proof_id)):
-                self.alg_clauses.append(given.lits.copy())
-                self.alg_proof_ids.append(given.proof_id)
-                self.alg_labels.append(given.labels.copy())
-                var ref_res = self._check_alg_refutation(arena, None, NO_PROOF, given.labels)
-                if case .Some(rr) = ref_res:
-                    var ref_pid = rr[0]
-                    var used_lbls = rr[1].copy()
-                    if pending_bd_emp and empty_labels_better(pending_bd_emp.value()[1], used_lbls):
-                        ref_pid = pending_bd_emp.value()[0]
-                        used_lbls = pending_bd_emp.value()[1].copy()
-                    if not labels_subset(used_lbls, given.labels):
-                        self.splits.save_deleted_clause(
-                            used_lbls,
-                            RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos, given.origin_name),
-                        )
-                    var proved = self._resolve_contradiction_loop(arena, ref_pid, used_lbls^)
-                    if case .Some(pid) = proved:
-                        return (False, self._finish_proved(arena, pid))
-                    return (False, None)
+            if given.is_algebraic(arena):
+                if given.symbol_count(arena) <= self.eff_max_alg_syms:
+                    if not self._has_alg_pid(given.proof_id):
+                        self.alg_clauses.append(given.lits.copy())
+                        self.alg_proof_ids.append(given.proof_id)
+                        self.alg_labels.append(given.labels.copy())
+                        var ref_res = self._check_alg_refutation(arena, None, NO_PROOF, given.labels)
+                        if case .Some(rr) = ref_res:
+                            var ref_pid = rr[0]
+                            var used_lbls = rr[1].copy()
+                            if pending_bd_emp and empty_labels_better(pending_bd_emp.value()[1], used_lbls):
+                                ref_pid = pending_bd_emp.value()[0]
+                                used_lbls = pending_bd_emp.value()[1].copy()
+                            if not labels_subset(used_lbls, given.labels):
+                                self.splits.save_deleted_clause(
+                                    used_lbls,
+                                    RestoredClause(given.lits.copy(), given.labels.copy(), given.proof_id, given.distance, given.is_sos, given.origin_name),
+                                )
+                            var proved = self._resolve_contradiction_loop(arena, ref_pid, used_lbls^)
+                            if case .Some(pid) = proved:
+                                return (False, self._finish_proved(arena, pid))
+                            return (False, None)
+                else:
+                    self.skipped_by_alg_or_weight = True
             elif (not self.ground_only and (not self.config.use_sos or given.is_sos)
                     and not given.is_ground(arena) and self.rcf.is_univ_poly_clause(arena, given.lits)):
                 var uref = self._check_univ_single_refutation(arena, given.lits, given.proof_id, given.labels)
