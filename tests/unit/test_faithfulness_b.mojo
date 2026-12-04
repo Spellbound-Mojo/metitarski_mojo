@@ -716,8 +716,8 @@ def test_round4_expand_abbrev_eq_symmetry_and_popped_active_simplify() raises:
     assert_false(pop_r4[0])  # subsumed and dropped!
     assert_false(Bool(pop_r4[1]))
 
-    # 5. Item #3b (`SplitStack.sml:647-698`): `_process_popped_algebraic` performs cross-level
-    #    unit deletion AND saves the un-tainted level-0 clause for restoration on backtracking!
+    # 5. Item #3b (`SplitStack.sml:647-698`): stale root clauses are not tainted by branch-local
+    #    units; branch-tagged popped clauses still get cross-level reduction and restoration.
     var a5 = TermArena()
     var sx5 = a5.fresh_skolem("x")
     var pr5 = Prover(ProverConfig(use_preflight_refute=False))
@@ -728,20 +728,28 @@ def test_round4_expand_abbrev_eq_symmetry_and_popped_active_simplify() raises:
     var lq5 = Literal(False, a5.mk_unary(q5, sx5))
     var pid_sp = pr5.proof.record(INF_ASSUME, [lnp5, lq5], List[ProofId](), "sp_0")
     var sp = pr5.splits.push_split(lnp5, [lq5], [lnp5, lq5], List[Int32](), pid_sp, 1.0, True)
-    # Register deeper-level unit `~p5(x)` with label `[sp[0]]`:
     var pid_du = pr5.proof.record(INF_CASE_SPLIT, [lnp5], [pid_sp], "split_left")
     pr5.units.add(a5, lnp5, pid_du, [sp[0]])
-    # Popped level-0 clause `p5(x) | q5(x)` gets cross-level unit-reduced to `q5(x)` with label `[sp[0]]`
-    # AND the original level-0 clause is saved on frame `sp[0]` for restoration!
+
+    var pid_root5 = pr5.proof.record(INF_ASSUME, [lp5, lq5], List[ProofId](), "root5")
+    var root5 = Clause(0, [lp5, lq5], List[Int32](), True, 1.0, pid_root5, "root5")
+    var root_r5 = pr5._process_popped_algebraic(a5, root5)
+    assert_true(root_r5[0])
+    assert_equal(len(root5.lits), 2)
+    assert_equal(len(root5.labels), 0)
+    assert_equal(len(pr5.splits.deleted_clauses), 0)
+
     var pid_g5 = pr5.proof.record(INF_ASSUME, [lp5, lq5], List[ProofId](), "g5")
-    var g5 = Clause(0, [lp5, lq5], List[Int32](), True, 1.0, pid_g5, "g5")
+    var branch_tag = Int32(99)
+    var g5 = Clause(0, [lp5, lq5], [branch_tag], True, 1.0, pid_g5, "g5")
     var pop_r5 = pr5._process_popped_algebraic(a5, g5)
     assert_false(pop_r5[0])
     assert_equal(len(g5.lits), 1)
     assert_true(g5.lits[0] == lq5)
     assert_true(labels_contains(g5.labels, sp[0]))
+    assert_true(labels_contains(g5.labels, branch_tag))
     assert_true(len(pr5.splits.deleted_clauses) >= 1)
-    print("  [PASS] Round-4 #1, #2, #3: expandAbbrevs + reconstruct, eq-sym subsume/factor, popped cross-level unit & subsumption verified")
+    print("  [PASS] Round-4 #1, #2, #3: expandAbbrevs + reconstruct, eq-sym subsume/factor, popped unit/subsumption policy verified")
 
 
 def test_round5_univ_poly_pow_and_split_left_phase_a_hygiene() raises:

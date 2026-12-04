@@ -2398,7 +2398,8 @@ struct Prover(Movable):
                     return (False, self._finish_proved(arena, pid))
                 return (False, None)
 
-            if self.splits.depth() > 0:
+            # Avoid tainting stale root-level clauses with unrelated branch-local units.
+            if self.splits.depth() > 0 and len(given.labels) > 0:
                 var cui = 0
                 while cui < len(given.lits):
                     var cchk = self.units.check_literal_cross_level(
@@ -2503,7 +2504,7 @@ struct Prover(Movable):
             if labels_subset(act.labels, given.labels):
                 if clause_subsumes(arena, act, given):
                     return (False, None)
-            elif self.splits.depth() > 0 and not found_cross_sub:
+            elif self.splits.depth() > 0 and len(given.labels) > 0 and not found_cross_sub:
                 if clause_subsumes(arena, act, given):
                     found_cross_sub = True
                     cross_sub_lbls = act.labels.copy()
