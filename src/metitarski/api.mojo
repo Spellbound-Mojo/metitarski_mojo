@@ -20,6 +20,7 @@ from .term import (
     SYM_ARCSIN, SYM_ARCCOS, SYM_ARCTAN,
     SYM_SINH, SYM_COSH, SYM_TANH,
     SYM_SQRT, SYM_CBRT, SYM_NTHRT, SYM_ABS, SYM_MIN, SYM_MAX, SYM_PI,
+    SYM_FIRST_USER,
 )
 from .clause import (
     Literal, Clause,
@@ -35,6 +36,17 @@ from .formula import (
 from .rcf import RCFEngine
 from .refute import preflight_refute
 from .prover import Prover, ProverConfig, ProveResult
+
+
+def _intern_user_fn_sym(mut arena: TermArena, name: String) -> SymId:
+    """Bijectively intern a user-defined function name so it can never alias built-in `SymId < SYM_FIRST_USER`."""
+    var existing = arena.sym_to_id.get(name)
+    if case .Some(sid) = existing:
+        if sid < SYM_FIRST_USER:
+            return arena.intern_sym(String("__user_fn_", name))
+    if name.startswith("__user_fn_"):
+        return arena.intern_sym(String("__user_fn_u_", name))
+    return arena.intern_sym(name)
 
 
 struct _ContextOwner(Movable):
@@ -206,7 +218,7 @@ struct Context(Copyable, ImplicitlyCopyable, Movable):
 
     def function(self, name: String) -> Func:
         """Declare a callable user-defined function symbol `name` bound to this context."""
-        var sid = self._owner[].arena.intern_sym(name)
+        var sid = _intern_user_fn_sym(self._owner[].arena, name)
         return Func(self._owner, sid, name)
 
     def val(self, n: Int) raises -> Expr:
@@ -255,7 +267,7 @@ struct Context(Copyable, ImplicitlyCopyable, Movable):
             if not _same_owner(self._owner, args[i]._owner):
                 raise Error("metitarski: cannot combine Expr values from different Contexts")
             tids.append(args[i]._tid)
-        var sid = self._owner[].arena.intern_sym(name)
+        var sid = _intern_user_fn_sym(self._owner[].arena, name)
         return Expr(self._owner, self._owner[].arena.mk_app(sid, tids))
 
 

@@ -34,7 +34,7 @@ from metitarski.arith import (
     LIT_KEEP, LIT_TRUE, LIT_FALSE,
 )
 from metitarski.formula import (
-    FNode, FM_LIT, FM_NOT, FM_AND, FM_OR, FM_IFF, FM_FORALL,
+    FNode, FM_LIT, FM_NOT, FM_AND, FM_OR, FM_IFF, FM_FORALL, FM_EXISTS,
     parse_exact_rational, formula_to_cnf, skolemize_and_cnf, split_goal_formula,
 )
 from metitarski.waiting import WaitingQueue, clause_priority_weight, DEFAULT_MAX_WEIGHT
@@ -1613,6 +1613,78 @@ def test_round13_track_local_soundness() raises:
     print("  [PASS] Round-13 Track Local: formula/reconstruct DAG memo, tptp/smt2 arity & keywords, smt2 v_1 capture & empty round-trip")
 
 
+def test_round14_track_local_soundness() raises:
+    # 1. `formula.mojo`: unbound free `KIND_VAR` in `skolemize_and_cnf` MUST appear as a Skolem function argument!
+    var a1 = TermArena()
+    var vx_free = a1.fresh_var()
+    var vy_ex = a1.fresh_var()
+    var dummy1 = Literal(False, 0)
+    var nodes1 = List[FNode]()
+    nodes1.append(FNode(FM_LIT, -1, -1, Literal(False, a1.mk_binary(SYM_LE, a1.mk_var(vx_free), a1.mk_var(vy_ex)))))
+    nodes1.append(FNode(FM_EXISTS, 0, -1, dummy1, vy_ex, "Y"))
+    var cnf1 = skolemize_and_cnf(a1, nodes1, 1, False)
+    assert_equal(len(cnf1), 1)
+    var sk_term = a1.arg(cnf1[0][0].atom, 1)
+    assert_true(a1.is_app(sk_term))
+    assert_equal(Int(a1.nodes[Int(sk_term)].arity), 1)
+    assert_equal(a1.arg(sk_term, 0), a1.mk_var(vx_free))
+
+    # 2. `formula.mojo`: depth-28 `FM_OR` DAG chains in BOTH `skolemize_and_cnf` (SMT2) and `formula_to_cnf` (API)
+    #    finish instantaneously without single-clause literal-width OOM!
+    var smt_or = String("(declare-const x Real) (assert (let ((p0 (<= 0 x))) ")
+    for k in range(1, 29):
+        smt_or += String("(let ((p", k, " (or p", k - 1, " (or p", k - 1, " (<= ", k, " x))))) ")
+    smt_or += "p28"
+    for _ in range(29):
+        smt_or += ")"
+    smt_or += ")"
+    var a_or = TermArena()
+    var p_or = parse_smt2_conjecture(a_or, smt_or)
+    assert_true(len(p_or.goal_clauses) >= 1)
+
+    var ctx_or = Context()
+    var x_or = Real("x", ctx_or)
+    var f_or = x_or <= 0
+    for k in range(1, 29):
+        f_or = f_or | (f_or | (x_or <= k))
+    var cnf_or = f_or.to_clauses(negate=False)
+    assert_equal(len(cnf_or), 1)
+    assert_equal(len(cnf_or[0]), 29)
+
+    # 3. `api.mojo`: `Function("neg", ctx)` / `Function("exp", ctx)` / `ctx.func("neg", x)` NEVER alias built-ins!
+    var ctx_fn = Context()
+    var x_fn = Real("x", ctx_fn)
+    var f_neg = Function("neg", ctx_fn)
+    var f_exp = Function("exp", ctx_fn)
+    var res_neg = prove(Eq(f_neg(x_fn), -x_fn), config=ProverConfig(max_given=30, use_preflight_refute=False))
+    assert_false(res_neg.is_proved())
+    var res_exp = prove(f_exp(x_fn) > 0, config=ProverConfig(max_given=30, use_preflight_refute=False))
+    assert_false(res_exp.is_proved())
+    var res_func_neg = prove(Eq(ctx_fn.func("neg", x_fn), -x_fn), config=ProverConfig(max_given=30, use_preflight_refute=False))
+    assert_false(res_func_neg.is_proved())
+
+    # 4. `tptp.mojo`: `__tptp_u_` escaping is cleanly unescaped in TSTP proofs and unrecognized-function warnings!
+    var a_tp = TermArena()
+    var p_tp = parse_tptp_conjecture(a_tp, "fof(c, conjecture, neg <= neg).")
+    var pf_tp = MTProof()
+    var r_tp = pf_tp.record(INF_ASSUME, p_tp[1][0].copy(), List[ProofId](), "goal")
+    var tstp_txt = format_tstp_proof(a_tp, "c", pf_tp, r_tp)
+    assert_true("neg" in tstp_txt)
+    assert_false("__tptp_u_" in tstp_txt)
+
+    var a_tw = TermArena()
+    var p_tw = parse_tptp_conjecture(a_tw, "fof(c, conjecture, neg(1) <= neg(1)).")
+    var warns_tw = _check_missing_includes(a_tw, p_tw[1], List[String]())
+    var saw_neg_warn = False
+    for wi in range(len(warns_tw)):
+        assert_false("__tptp_u_" in warns_tw[wi])
+        if "neg" in warns_tw[wi]:
+            saw_neg_warn = True
+    assert_true(saw_neg_warn)
+
+    print("  [PASS] Round-14 Track Local: free-var Skolem, FM_OR DAG width, api Function/func escaping, TSTP/warn unescape")
+
+
 def main() raises:
     print("=== MetiTarski Track A Faithfulness Tests ===")
     test_item2_kbo_and_atom_to_terms()
@@ -1630,4 +1702,5 @@ def main() raises:
     test_round11_track_local_soundness()
     test_round12_track_local_soundness()
     test_round13_track_local_soundness()
+    test_round14_track_local_soundness()
     print("=== ALL TRACK A FAITHFULNESS TESTS PASSED ===")

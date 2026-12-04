@@ -14,9 +14,10 @@ Supports the full MetiTarski 2.4 TPTP dialect across all 885 problems and all 51
 """
 
 from std.collections import Dict
+from apn_mojo import Integer
 from .term import (
     TermArena, TermId, SymId, VarId,
-    KIND_APP,
+    KIND_VAR, KIND_RAT, KIND_APP, NO_TERM,
     SYM_ADD, SYM_SUB, SYM_MUL, SYM_DIV, SYM_NEG, SYM_POW,
     SYM_LE, SYM_EQ, SYM_LGEN,
     SYM_EXP, SYM_LN, SYM_LOG, SYM_SIN, SYM_COS, SYM_TAN,
@@ -984,6 +985,13 @@ def _include_to_covered_fns(inc: String, mut covered: Dict[String, Bool]):
         covered["nthrt"] = True
 
 
+def _tptp_unescape_sym(name: String) -> String:
+    """Inverse of `_parse_term`'s `__tptp_u_` escaping for TSTP output and warnings."""
+    if name.startswith("__tptp_u_"):
+        return String(name[byte=9:])
+    return name
+
+
 def _collect_clause_fn_names(
     arena: TermArena,
     clauses: List[List[Literal]],
@@ -1010,7 +1018,8 @@ def _collect_clause_fn_names(
         if node.kind == KIND_APP:
             var sym = node.sym
             var ar = Int(node.arity)
-            var name = arena.sym_names[Int(sym)]
+            var raw_name = arena.sym_names[Int(sym)]
+            var name = _tptp_unescape_sym(raw_name) if sym >= SYM_FIRST_USER else raw_name
             if sym == SYM_PI:
                 used_fns["pi"] = True
             elif ar > 0:
@@ -1371,8 +1380,60 @@ def _tstp_rule_name(rule: UInt8) -> String:
     return "inference" if n == "step" else n
 
 
+def _format_tstp_term(arena: TermArena, tid: TermId) -> String:
+    """Iterative TSTP term formatter that unescapes internal `__tptp_u_` user symbol prefixes."""
+    var out = String("")
+    var stack: List[Tuple[UInt8, String, TermId]] = [(UInt8(1), String(""), tid)]
+    while len(stack) > 0:
+        var top = stack.pop()
+        if top[0] == 0:
+            out += top[1]
+            continue
+        var cur = top[2]
+        ref node = arena.nodes[Int(cur)]
+        if node.kind == KIND_VAR:
+            var vid = Int(node.data)
+            if vid < len(arena.var_names) and arena.var_names[vid].byte_length() > 0:
+                out += arena.var_names[vid]
+            else:
+                out += String("V", vid)
+        elif node.kind == KIND_RAT:
+            var r = arena.rationals[Int(node.data)]
+            if r.denominator() == Integer(1):
+                out += String(r.numerator())
+            else:
+                out += String("(", r.numerator(), "/", r.denominator(), ")")
+        else:
+            var raw_name = arena.sym_names[Int(node.sym)]
+            var name = _tptp_unescape_sym(raw_name) if node.sym >= SYM_FIRST_USER else raw_name
+            var arity = Int(node.arity)
+            var start = Int(node.data)
+            if arity == 0:
+                out += name
+            elif node.sym == SYM_NEG and arity == 1:
+                stack.append((UInt8(0), String(")"), NO_TERM))
+                stack.append((UInt8(1), String(""), arena.arg_pool[start]))
+                stack.append((UInt8(0), String("(-"), NO_TERM))
+            elif (node.sym == SYM_ADD or node.sym == SYM_SUB or node.sym == SYM_MUL
+                    or node.sym == SYM_DIV or node.sym == SYM_POW
+                    or node.sym == SYM_LE or node.sym == SYM_EQ) and arity == 2:
+                stack.append((UInt8(0), String(")"), NO_TERM))
+                stack.append((UInt8(1), String(""), arena.arg_pool[start + 1]))
+                stack.append((UInt8(0), String(" ", name, " "), NO_TERM))
+                stack.append((UInt8(1), String(""), arena.arg_pool[start]))
+                stack.append((UInt8(0), String("("), NO_TERM))
+            else:
+                stack.append((UInt8(0), String(")"), NO_TERM))
+                for i in range(arity - 1, -1, -1):
+                    stack.append((UInt8(1), String(""), arena.arg_pool[start + i]))
+                    if i > 0:
+                        stack.append((UInt8(0), String(", "), NO_TERM))
+                stack.append((UInt8(0), String(name, "("), NO_TERM))
+    return out^
+
+
 def _format_tstp_literal(arena: TermArena, lit: Literal) -> String:
-    var s = arena.format_term(lit.atom)
+    var s = _format_tstp_term(arena, lit.atom)
     if lit.negated:
         return String("~ (", s, ")")
     return s

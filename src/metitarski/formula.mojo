@@ -283,14 +283,41 @@ def _distribute_or(
     b: List[List[Literal]],
     mut out: List[List[Literal]],
     max_clauses: Int = 512,
+    max_clause_lits: Int = 4096,
 ) raises:
-    if len(out) + len(a) * len(b) > max_clauses:
+    if len(a) > 0 and len(b) > 0 and (len(a) > max_clauses or len(b) > max_clauses or len(out) + len(a) * len(b) > max_clauses):
         raise Error("metitarski: formula CNF expansion exceeded clause limit")
     for i in range(len(a)):
         for j in range(len(b)):
-            var cl = a[i].copy()
+            var cl = List[Literal](capacity=len(a[i]) + len(b[j]))
+            var seen_lit = Dict[UInt64, Bool]()
+            var taut = False
+            for k in range(len(a[i])):
+                var lit = a[i][k]
+                var lk = (UInt64(lit.atom) << 1) | UInt64(1 if lit.negated else 0)
+                var nk = lk ^ UInt64(1)
+                if nk in seen_lit:
+                    taut = True
+                    break
+                if lk not in seen_lit:
+                    seen_lit[lk] = True
+                    cl.append(lit)
+            if taut:
+                continue
             for k in range(len(b[j])):
-                cl.append(b[j][k])
+                var lit = b[j][k]
+                var lk = (UInt64(lit.atom) << 1) | UInt64(1 if lit.negated else 0)
+                var nk = lk ^ UInt64(1)
+                if nk in seen_lit:
+                    taut = True
+                    break
+                if lk not in seen_lit:
+                    seen_lit[lk] = True
+                    cl.append(lit)
+            if taut:
+                continue
+            if len(cl) > max_clause_lits:
+                raise Error("metitarski: formula CNF clause exceeded literal width limit")
             out.append(cl^)
 
 
@@ -698,8 +725,10 @@ def skolemize_and_cnf(
                 work.append(_NnfFrame(nd.left, fr.neg, UInt8(0), child_env^, child_subst^, cep))
             else:
                 # Miniscoped outer Skolemization (`Normalize.sml`): restrict Skolem function
-                # arguments strictly to enclosing universal variables occurring free in `nd.left`!
+                # arguments strictly to enclosing universal variables AND any unbound free
+                # `KIND_VAR`s occurring in `nd.left` (implicitly universally quantified in `.ax`!).
                 var used_uvs = Dict[TermId, Bool]()
+                var free_unbound = List[VarId]()
                 for fv in body_fvs:
                     if fv == nd.qvar_id:
                         continue
@@ -709,10 +738,27 @@ def skolemize_and_cnf(
                         arena.collect_vars(bt, bvars)
                         for bv in bvars:
                             used_uvs[arena.mk_var(bv)] = True
-                var needed_env = List[TermId](capacity=len(child_env))
+                    else:
+                        free_unbound.append(fv)
+                # Sort unbound free `VarId`s deterministically.
+                for ui in range(1, len(free_unbound)):
+                    var key = free_unbound[ui]
+                    var uj = ui - 1
+                    while uj >= 0 and free_unbound[uj] > key:
+                        free_unbound[uj + 1] = free_unbound[uj]
+                        uj -= 1
+                    free_unbound[uj + 1] = key
+                var needed_env = List[TermId](capacity=len(child_env) + len(free_unbound))
+                var added_env = Dict[TermId, Bool]()
                 for ei in range(len(child_env)):
-                    if child_env[ei] in used_uvs:
+                    if child_env[ei] in used_uvs and child_env[ei] not in added_env:
+                        added_env[child_env[ei]] = True
                         needed_env.append(child_env[ei])
+                for ui in range(len(free_unbound)):
+                    var fvt = arena.mk_var(free_unbound[ui])
+                    if fvt not in added_env:
+                        added_env[fvt] = True
+                        needed_env.append(fvt)
                 var hint = nd.qvar_name if nd.qvar_name.byte_length() > 0 else "x"
                 if len(needed_env) == 0:
                     child_subst.bind(nd.qvar_id, arena.fresh_skolem(hint))
@@ -890,7 +936,11 @@ def skolemize_and_cnf(
                     var out = List[List[Literal]](capacity=nl_c * nr_c)
                     _distribute_or(left_cnf, right_cnf, out, max_clauses)
                     res_cnf = out^
-                if in_deg[nid] >= 2 and len(res_cnf) >= 2:
+                var should_hoist_shared = (
+                    in_deg[nid] >= 2
+                    and (len(res_cnf) >= 2 or (len(res_cnf) == 1 and len(res_cnf[0]) >= 4))
+                )
+                if should_hoist_shared:
                     var free_vars = _collect_clauses_vars(arena, res_cnf)
                     while String("def_cnf_", def_counter) in arena.sym_to_id:
                         def_counter += 1
