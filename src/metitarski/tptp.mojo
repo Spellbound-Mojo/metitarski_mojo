@@ -36,7 +36,7 @@ from .formula import (
     FM_LIT, FM_NOT, FM_AND, FM_OR, FM_IMP, FM_IFF, FM_TRUE, FM_FALSE,
     FM_FORALL, FM_EXISTS,
     parse_exact_rational, formula_to_cnf, skolemize_and_cnf, split_goal_formula,
-    lookup_builtin_fn_sym,
+    lookup_builtin_fn_sym, builtin_fn_arity,
 )
 from .smt2 import parse_smt2_conjecture, parse_smt2_conjecture_with_includes, format_smt2_clauses
 
@@ -344,8 +344,16 @@ def _parse_term(
                 var name = toks[pos].text
                 pos += 1
                 if pos < len(toks) and toks[pos].kind == TOK_LPAREN:
+                    if name == "pi":
+                        raise Error("TPTP term parser: 'pi' takes 0 arguments")
                     var sym_opt = lookup_builtin_fn_sym(name)
-                    var sym = sym_opt.value() if sym_opt else arena.intern_sym(name)
+                    var sym: SymId
+                    if sym_opt:
+                        sym = sym_opt.value()
+                    elif name == "neg" or name.startswith("__tptp_"):
+                        sym = arena.intern_sym(String("__tptp_u_", name))
+                    else:
+                        sym = arena.intern_sym(name)
                     ops.append(TOP_CALL)
                     call_syms.append(sym)
                     call_arities.append(1)
@@ -356,6 +364,8 @@ def _parse_term(
                         vals.append(arena.mk_const(SYM_PI))
                     elif name in bindings:
                         vals.append(bindings[name])
+                    elif Bool(lookup_builtin_fn_sym(name)):
+                        raise Error(String("TPTP term parser: built-in function '", name, "' cannot be used as a 0-ary constant"))
                     elif name.byte_length() > 0 and _is_upper(name.as_bytes()[0]):
                         if reject_free_upper:
                             raise Error(
@@ -371,7 +381,8 @@ def _parse_term(
                             var s = arena.intern_sym(name, is_skolem=True)
                             vals.append(arena.mk_const(s))
                     else:
-                        var s = arena.intern_sym(name, is_skolem=True)
+                        var sname = String("__tptp_u_", name) if (name == "neg" or name.startswith("__tptp_")) else name
+                        var s = arena.intern_sym(sname, is_skolem=True)
                         vals.append(arena.mk_const(s))
                     expect_operand = False
             else:
@@ -423,6 +434,19 @@ def _parse_term(
                 if opener == TOP_CALL:
                     var sym = call_syms.pop()
                     var ar = call_arities.pop()
+                    if sym < SYM_FIRST_USER:
+                        var exp_ar = builtin_fn_arity(sym)
+                        if ar != exp_ar:
+                            raise Error(
+                                String(
+                                    "TPTP term parser: built-in '",
+                                    arena.sym_names[Int(sym)],
+                                    "' requires ",
+                                    exp_ar,
+                                    " argument(s), got ",
+                                    ar,
+                                )
+                            )
                     var args = List[TermId](capacity=ar)
                     var base = len(vals) - ar
                     for j in range(ar):

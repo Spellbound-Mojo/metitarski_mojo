@@ -100,6 +100,15 @@ def lookup_builtin_fn_sym(name: String) -> Optional[SymId]:
     return None
 
 
+def builtin_fn_arity(sym: SymId) -> Int:
+    """Return the exact expected arity for any `SymId` returned by `lookup_builtin_fn_sym`."""
+    if sym == SYM_MIN or sym == SYM_MAX or sym == SYM_NTHRT:
+        return 2
+    if sym == SYM_LGEN:
+        return 3
+    return 1
+
+
 comptime FM_LIT: UInt8 = 0
 comptime FM_NOT: UInt8 = 1
 comptime FM_AND: UInt8 = 2
@@ -288,7 +297,8 @@ def _distribute_or(
 struct _NnfFrame(Copyable, Movable):
     var nid: Int
     var neg: Bool
-    var mode: UInt8  # 0=expand, 1=and, 2=or, 3=iff_pos, 4=iff_neg
+    var mode: UInt8  # 0=expand, 1=and, 2=or, 3=iff_pos, 4=iff_neg, 5=memo_store
+    var env_epoch: Int
     var env_univ: List[TermId]
     var subst: Subst
 
@@ -299,10 +309,12 @@ struct _NnfFrame(Copyable, Movable):
         mode: UInt8,
         var env_univ: List[TermId],
         var subst: Subst,
+        env_epoch: Int = 0,
     ):
         self.nid = nid
         self.neg = neg
         self.mode = mode
+        self.env_epoch = env_epoch
         self.env_univ = env_univ^
         self.subst = subst^
 
@@ -310,6 +322,7 @@ struct _NnfFrame(Copyable, Movable):
         self.nid = copy.nid
         self.neg = copy.neg
         self.mode = copy.mode
+        self.env_epoch = copy.env_epoch
         self.env_univ = copy.env_univ.copy()
         self.subst = copy.subst.copy()
 
@@ -345,33 +358,71 @@ def _collect_fnode_free_vars(
     nodes: List[FNode],
     root: Int,
 ) -> Dict[VarId, Bool]:
-    """Iteratively collect all free `VarId`s occurring in formula subtree `root`."""
-    var out = Dict[VarId, Bool]()
-    # Stack entries: (nid, shadowed_bound_vars)
-    var work = List[Tuple[Int, Dict[VarId, Bool]]]()
-    work.append((root, Dict[VarId, Bool]()))
+    """Iteratively collect all free `VarId`s occurring in formula DAG `root` in O(|V| + |E|)."""
+    var memo = Dict[Int, List[VarId]]()
+    var work: List[Tuple[Int, Bool]] = [(root, False)]
     while len(work) > 0:
         var top = work.pop()
         var nid = top[0]
-        var bound = top[1].copy()
-        if nid < 0 or nid >= len(nodes):
+        var post = top[1]
+        if nid < 0 or nid >= len(nodes) or nid in memo:
             continue
         ref nd = nodes[nid]
         if nd.kind == FM_LIT:
             var lvars = Dict[VarId, Bool]()
             arena.collect_vars(nd.lit.atom, lvars)
+            var vl = List[VarId](capacity=len(lvars))
             for v in lvars:
-                if v not in bound:
-                    out[v] = True
+                vl.append(v)
+            memo[nid] = vl^
+        elif nd.kind == FM_TRUE or nd.kind == FM_FALSE:
+            memo[nid] = List[VarId]()
         elif nd.kind == FM_NOT:
-            work.append((nd.left, bound^))
+            if not post:
+                work.append((nid, True))
+                if nd.left >= 0 and nd.left not in memo:
+                    work.append((nd.left, False))
+            else:
+                memo[nid] = memo.get(nd.left).or_else(List[VarId]()).copy()
         elif nd.kind == FM_FORALL or nd.kind == FM_EXISTS:
-            var next_b = bound.copy()
-            next_b[nd.qvar_id] = True
-            work.append((nd.left, next_b^))
+            if not post:
+                work.append((nid, True))
+                if nd.left >= 0 and nd.left not in memo:
+                    work.append((nd.left, False))
+            else:
+                var child = memo.get(nd.left).or_else(List[VarId]())
+                var filtered = List[VarId](capacity=len(child))
+                for i in range(len(child)):
+                    if child[i] != nd.qvar_id:
+                        filtered.append(child[i])
+                memo[nid] = filtered^
         elif nd.kind == FM_AND or nd.kind == FM_OR or nd.kind == FM_IMP or nd.kind == FM_IFF:
-            work.append((nd.right, bound.copy()))
-            work.append((nd.left, bound^))
+            if not post:
+                work.append((nid, True))
+                if nd.right >= 0 and nd.right not in memo:
+                    work.append((nd.right, False))
+                if nd.left >= 0 and nd.left not in memo:
+                    work.append((nd.left, False))
+            else:
+                var lv = memo.get(nd.left).or_else(List[VarId]())
+                var rv = memo.get(nd.right).or_else(List[VarId]())
+                var seen_v = Dict[VarId, Bool]()
+                var merged = List[VarId](capacity=len(lv) + len(rv))
+                for i in range(len(lv)):
+                    if lv[i] not in seen_v:
+                        seen_v[lv[i]] = True
+                        merged.append(lv[i])
+                for i in range(len(rv)):
+                    if rv[i] not in seen_v:
+                        seen_v[rv[i]] = True
+                        merged.append(rv[i])
+                memo[nid] = merged^
+        else:
+            memo[nid] = List[VarId]()
+    var out = Dict[VarId, Bool]()
+    var rv_root = memo.get(root).or_else(List[VarId]())
+    for i in range(len(rv_root)):
+        out[rv_root[i]] = True
     return out^
 
 
@@ -546,21 +597,32 @@ def skolemize_and_cnf(
     fallback (`Normalize.sml`).
     """
     var dummy = Literal(False, 0)
-    # Pass 1: Iterative top-down polarity-aware NNF + Skolemization.
-    # Produces a quantifier-free NNF tree in `nnf_nodes` using only LIT/TRUE/FALSE/AND/OR.
+    # Pass 1: Iterative top-down polarity-aware NNF + Skolemization with `(nid, neg, env_epoch)` DAG memoization.
+    # Produces a quantifier-free NNF DAG in `nnf_nodes` using only LIT/TRUE/FALSE/AND/OR.
     var nnf_nodes = List[FNode]()
     var nnf_vals = List[Int]()
+    var nnf_memo = Dict[String, Int]()
+    var next_epoch = 1
     var work = List[_NnfFrame]()
-    work.append(_NnfFrame(root, negate_root, 0, List[TermId](), Subst()))
+    work.append(_NnfFrame(root, negate_root, 0, List[TermId](), Subst(), 0))
 
     while len(work) > 0:
         var fr = work.pop()
+        var mkey = String(fr.nid, ":", 1 if fr.neg else 0, ":", fr.env_epoch)
         if fr.mode != 0:
-            if fr.mode == 1 or fr.mode == 2:
+            var out_nid: Int
+            if fr.mode == 5:
+                out_nid = nnf_vals[len(nnf_vals) - 1]
+                nnf_memo[mkey] = out_nid
+                continue
+            elif fr.mode == 1 or fr.mode == 2:
                 var rn = nnf_vals.pop()
                 var ln = nnf_vals.pop()
-                nnf_nodes.append(FNode(FM_AND if fr.mode == 1 else FM_OR, ln, rn, dummy))
-                nnf_vals.append(len(nnf_nodes) - 1)
+                if ln == rn:
+                    out_nid = ln
+                else:
+                    nnf_nodes.append(FNode(FM_AND if fr.mode == 1 else FM_OR, ln, rn, dummy))
+                    out_nid = len(nnf_nodes) - 1
             elif fr.mode == 3:
                 # Positive IFF: (~A | B) & (A | ~B)
                 var nr = nnf_vals.pop()
@@ -572,7 +634,7 @@ def skolemize_and_cnf(
                 nnf_nodes.append(FNode(FM_OR, pl, nr, dummy))
                 var c2 = len(nnf_nodes) - 1
                 nnf_nodes.append(FNode(FM_AND, c1, c2, dummy))
-                nnf_vals.append(len(nnf_nodes) - 1)
+                out_nid = len(nnf_nodes) - 1
             else:
                 # Negative IFF: (A | B) & (~A | ~B)
                 var nr = nnf_vals.pop()
@@ -584,7 +646,13 @@ def skolemize_and_cnf(
                 nnf_nodes.append(FNode(FM_OR, nl, nr, dummy))
                 var c2 = len(nnf_nodes) - 1
                 nnf_nodes.append(FNode(FM_AND, c1, c2, dummy))
-                nnf_vals.append(len(nnf_nodes) - 1)
+                out_nid = len(nnf_nodes) - 1
+            nnf_memo[mkey] = out_nid
+            nnf_vals.append(out_nid)
+            continue
+
+        if mkey in nnf_memo:
+            nnf_vals.append(nnf_memo[mkey])
             continue
 
         ref nd = nodes[fr.nid]
@@ -594,15 +662,22 @@ def skolemize_and_cnf(
                 atom = arena.apply_subst(atom, fr.subst)
             var lit = Literal(not nd.lit.negated if fr.neg else nd.lit.negated, atom)
             nnf_nodes.append(FNode(FM_LIT, -1, -1, lit))
-            nnf_vals.append(len(nnf_nodes) - 1)
+            var out_nid = len(nnf_nodes) - 1
+            nnf_memo[mkey] = out_nid
+            nnf_vals.append(out_nid)
         elif nd.kind == FM_TRUE:
             nnf_nodes.append(FNode(FM_FALSE if fr.neg else FM_TRUE, -1, -1, dummy))
-            nnf_vals.append(len(nnf_nodes) - 1)
+            var out_nid = len(nnf_nodes) - 1
+            nnf_memo[mkey] = out_nid
+            nnf_vals.append(out_nid)
         elif nd.kind == FM_FALSE:
             nnf_nodes.append(FNode(FM_TRUE if fr.neg else FM_FALSE, -1, -1, dummy))
-            nnf_vals.append(len(nnf_nodes) - 1)
+            var out_nid = len(nnf_nodes) - 1
+            nnf_memo[mkey] = out_nid
+            nnf_vals.append(out_nid)
         elif nd.kind == FM_NOT:
-            work.append(_NnfFrame(nd.left, not fr.neg, 0, fr.env_univ.copy(), fr.subst.copy()))
+            work.append(_NnfFrame(fr.nid, fr.neg, UInt8(5), List[TermId](), Subst(), fr.env_epoch))
+            work.append(_NnfFrame(nd.left, not fr.neg, 0, fr.env_univ.copy(), fr.subst.copy(), fr.env_epoch))
         elif nd.kind == FM_FORALL or nd.kind == FM_EXISTS:
             # Universal iff (FORALL under positive polarity) or (EXISTS under negative polarity).
             var is_univ = (nd.kind == FM_FORALL and not fr.neg) or (nd.kind == FM_EXISTS and fr.neg)
@@ -611,12 +686,16 @@ def skolemize_and_cnf(
             var child_subst = fr.subst.copy()
             if nd.qvar_id not in body_fvs:
                 # Vacuous quantifier (miniscoping): drop binder without allocating vars/Skolems.
-                work.append(_NnfFrame(nd.left, fr.neg, UInt8(0), child_env^, child_subst^))
+                work.append(_NnfFrame(fr.nid, fr.neg, UInt8(5), List[TermId](), Subst(), fr.env_epoch))
+                work.append(_NnfFrame(nd.left, fr.neg, UInt8(0), child_env^, child_subst^, fr.env_epoch))
             elif is_univ:
                 var uv = arena.mk_var(arena.fresh_var())
                 child_subst.bind(nd.qvar_id, uv)
                 child_env.append(uv)
-                work.append(_NnfFrame(nd.left, fr.neg, UInt8(0), child_env^, child_subst^))
+                var cep = next_epoch
+                next_epoch += 1
+                work.append(_NnfFrame(fr.nid, fr.neg, UInt8(5), List[TermId](), Subst(), fr.env_epoch))
+                work.append(_NnfFrame(nd.left, fr.neg, UInt8(0), child_env^, child_subst^, cep))
             else:
                 # Miniscoped outer Skolemization (`Normalize.sml`): restrict Skolem function
                 # arguments strictly to enclosing universal variables occurring free in `nd.left`!
@@ -640,7 +719,10 @@ def skolemize_and_cnf(
                 else:
                     var sk_fn = arena.fresh_skolem_fn(hint)
                     child_subst.bind(nd.qvar_id, arena.mk_app(sk_fn, needed_env))
-                work.append(_NnfFrame(nd.left, fr.neg, UInt8(0), child_env^, child_subst^))
+                var cep = next_epoch
+                next_epoch += 1
+                work.append(_NnfFrame(fr.nid, fr.neg, UInt8(5), List[TermId](), Subst(), fr.env_epoch))
+                work.append(_NnfFrame(nd.left, fr.neg, UInt8(0), child_env^, child_subst^, cep))
         elif nd.kind == FM_AND or nd.kind == FM_OR or nd.kind == FM_IMP:
             var is_conj: Bool
             var neg_l: Bool
@@ -658,22 +740,43 @@ def skolemize_and_cnf(
                 neg_l = not fr.neg
                 neg_r = fr.neg
             var cmode = UInt8(1) if is_conj else UInt8(2)
-            work.append(_NnfFrame(fr.nid, fr.neg, cmode, List[TermId](), Subst()))
-            work.append(_NnfFrame(nd.right, neg_r, UInt8(0), fr.env_univ.copy(), fr.subst.copy()))
-            work.append(_NnfFrame(nd.left, neg_l, UInt8(0), fr.env_univ.copy(), fr.subst.copy()))
+            work.append(_NnfFrame(fr.nid, fr.neg, cmode, List[TermId](), Subst(), fr.env_epoch))
+            work.append(_NnfFrame(nd.right, neg_r, UInt8(0), fr.env_univ.copy(), fr.subst.copy(), fr.env_epoch))
+            work.append(_NnfFrame(nd.left, neg_l, UInt8(0), fr.env_univ.copy(), fr.subst.copy(), fr.env_epoch))
         elif nd.kind == FM_IFF:
             var imode = UInt8(4) if fr.neg else UInt8(3)
-            work.append(_NnfFrame(fr.nid, fr.neg, imode, List[TermId](), Subst()))
-            work.append(_NnfFrame(nd.right, True, UInt8(0), fr.env_univ.copy(), fr.subst.copy()))
-            work.append(_NnfFrame(nd.right, False, UInt8(0), fr.env_univ.copy(), fr.subst.copy()))
-            work.append(_NnfFrame(nd.left, True, UInt8(0), fr.env_univ.copy(), fr.subst.copy()))
-            work.append(_NnfFrame(nd.left, False, UInt8(0), fr.env_univ.copy(), fr.subst.copy()))
+            work.append(_NnfFrame(fr.nid, fr.neg, imode, List[TermId](), Subst(), fr.env_epoch))
+            work.append(_NnfFrame(nd.right, True, UInt8(0), fr.env_univ.copy(), fr.subst.copy(), fr.env_epoch))
+            work.append(_NnfFrame(nd.right, False, UInt8(0), fr.env_univ.copy(), fr.subst.copy(), fr.env_epoch))
+            work.append(_NnfFrame(nd.left, True, UInt8(0), fr.env_univ.copy(), fr.subst.copy(), fr.env_epoch))
+            work.append(_NnfFrame(nd.left, False, UInt8(0), fr.env_univ.copy(), fr.subst.copy(), fr.env_epoch))
 
     var nnf_root = nnf_vals.pop()
 
-    # Pass 2: Iterative NNF -> CNF with Plaisted-Greenbaum Tseitin definitional CNF fallback.
+    # Count in-degrees across the reachable NNF DAG so shared multi-clause nodes are hoisted once via Tseitin.
+    var in_deg = List[Int](capacity=len(nnf_nodes))
+    for _ in range(len(nnf_nodes)):
+        in_deg.append(0)
+    var deg_seen = Dict[Int, Bool]()
+    var deg_work: List[Int] = [nnf_root]
+    while len(deg_work) > 0:
+        var dnid = deg_work.pop()
+        if dnid in deg_seen:
+            continue
+        deg_seen[dnid] = True
+        ref dnd = nnf_nodes[dnid]
+        if dnd.kind == FM_AND or dnd.kind == FM_OR:
+            if dnd.left >= 0:
+                in_deg[dnd.left] += 1
+                deg_work.append(dnd.left)
+            if dnd.right >= 0 and dnd.right != dnd.left:
+                in_deg[dnd.right] += 1
+                deg_work.append(dnd.right)
+
+    # Pass 2: Iterative NNF DAG -> CNF with memoization & Plaisted-Greenbaum Tseitin definitional CNF.
     var cnf_work: List[Tuple[Int, Bool]] = [(nnf_root, False)]
     var cnf_results = List[List[List[Literal]]]()
+    var cnf_memo = Dict[Int, List[List[Literal]]]()
     var def_clauses = List[List[Literal]]()
     var def_counter = 0
 
@@ -683,41 +786,80 @@ def skolemize_and_cnf(
         var combine = item[1]
         ref nd = nnf_nodes[nid]
 
+        if not combine and nid in cnf_memo:
+            cnf_results.append(cnf_memo[nid].copy())
+            continue
+
         if nd.kind == FM_LIT:
             var cl: List[Literal] = [nd.lit]
             var cnf = List[List[Literal]]()
             cnf.append(cl^)
+            cnf_memo[nid] = cnf.copy()
             cnf_results.append(cnf^)
         elif nd.kind == FM_TRUE:
-            cnf_results.append(List[List[Literal]]())
+            var empty_cnf = List[List[Literal]]()
+            cnf_memo[nid] = empty_cnf.copy()
+            cnf_results.append(empty_cnf^)
         elif nd.kind == FM_FALSE:
             var cnf = List[List[Literal]]()
             cnf.append(List[Literal]())
+            cnf_memo[nid] = cnf.copy()
             cnf_results.append(cnf^)
         elif nd.kind == FM_AND:
             if not combine:
-                cnf_work.append((nid, True))
-                cnf_work.append((nd.right, False))
-                cnf_work.append((nd.left, False))
+                if nd.left == nd.right:
+                    cnf_work.append((nd.left, False))
+                else:
+                    cnf_work.append((nid, True))
+                    cnf_work.append((nd.right, False))
+                    cnf_work.append((nd.left, False))
             else:
                 var right_cnf = cnf_results.pop()
                 var left_cnf = cnf_results.pop()
                 for i in range(len(right_cnf)):
                     left_cnf.append(right_cnf[i].copy())
-                cnf_results.append(left_cnf^)
+                if in_deg[nid] >= 2 and len(left_cnf) >= 2:
+                    var free_vars = _collect_clauses_vars(arena, left_cnf)
+                    while String("def_cnf_", def_counter) in arena.sym_to_id:
+                        def_counter += 1
+                    var def_sym = arena.intern_sym(String("def_cnf_", def_counter))
+                    def_counter += 1
+                    var def_atom = arena.mk_app(def_sym, free_vars)
+                    var neg_def = Literal(True, def_atom)
+                    var pos_def = Literal(False, def_atom)
+                    for i in range(len(left_cnf)):
+                        var dc = List[Literal](capacity=len(left_cnf[i]) + 1)
+                        dc.append(neg_def)
+                        for j in range(len(left_cnf[i])):
+                            dc.append(left_cnf[i][j])
+                        def_clauses.append(dc^)
+                    var unit_cl: List[Literal] = [pos_def]
+                    var hoisted = List[List[Literal]]()
+                    hoisted.append(unit_cl^)
+                    cnf_memo[nid] = hoisted.copy()
+                    cnf_results.append(hoisted^)
+                else:
+                    cnf_memo[nid] = left_cnf.copy()
+                    cnf_results.append(left_cnf^)
         elif nd.kind == FM_OR:
             if not combine:
-                cnf_work.append((nid, True))
-                cnf_work.append((nd.right, False))
-                cnf_work.append((nd.left, False))
+                if nd.left == nd.right:
+                    cnf_work.append((nd.left, False))
+                else:
+                    cnf_work.append((nid, True))
+                    cnf_work.append((nd.right, False))
+                    cnf_work.append((nd.left, False))
             else:
                 var right_cnf = cnf_results.pop()
                 var left_cnf = cnf_results.pop()
-                var prod = len(left_cnf) * len(right_cnf)
-                if len(left_cnf) > 1 and len(right_cnf) > 1 and prod > tseitin_threshold:
+                var nl_c = len(left_cnf)
+                var nr_c = len(right_cnf)
+                var exceeds_tseitin = (nl_c > 1 and nr_c > 1 and (nl_c > tseitin_threshold or nr_c > tseitin_threshold or nl_c * nr_c > tseitin_threshold))
+                var res_cnf: List[List[Literal]]
+                if exceeds_tseitin:
                     # Plaisted-Greenbaum definitional CNF: hoist the larger side `H` via
                     # `def_cnf_k(free_vars(H)) => H` at top level and return `def_cnf_k | K`.
-                    var hoist_left = len(left_cnf) >= len(right_cnf)
+                    var hoist_left = nl_c >= nr_c
                     var hoist = left_cnf.copy() if hoist_left else right_cnf.copy()
                     var keep = right_cnf.copy() if hoist_left else left_cnf.copy()
                     var free_vars = _collect_clauses_vars(arena, hoist)
@@ -741,11 +883,36 @@ def skolemize_and_cnf(
                         for j in range(len(keep[i])):
                             kc.append(keep[i][j])
                         out.append(kc^)
-                    cnf_results.append(out^)
+                    res_cnf = out^
                 else:
-                    var out = List[List[Literal]](capacity=prod)
+                    if nl_c > 0 and nr_c > 0 and (nl_c > max_clauses or nr_c > max_clauses or nl_c * nr_c > max_clauses):
+                        raise Error("formula CNF expansion exceeded clause limit")
+                    var out = List[List[Literal]](capacity=nl_c * nr_c)
                     _distribute_or(left_cnf, right_cnf, out, max_clauses)
-                    cnf_results.append(out^)
+                    res_cnf = out^
+                if in_deg[nid] >= 2 and len(res_cnf) >= 2:
+                    var free_vars = _collect_clauses_vars(arena, res_cnf)
+                    while String("def_cnf_", def_counter) in arena.sym_to_id:
+                        def_counter += 1
+                    var def_sym = arena.intern_sym(String("def_cnf_", def_counter))
+                    def_counter += 1
+                    var def_atom = arena.mk_app(def_sym, free_vars)
+                    var neg_def = Literal(True, def_atom)
+                    var pos_def = Literal(False, def_atom)
+                    for i in range(len(res_cnf)):
+                        var dc = List[Literal](capacity=len(res_cnf[i]) + 1)
+                        dc.append(neg_def)
+                        for j in range(len(res_cnf[i])):
+                            dc.append(res_cnf[i][j])
+                        def_clauses.append(dc^)
+                    var unit_cl: List[Literal] = [pos_def]
+                    var hoisted = List[List[Literal]]()
+                    hoisted.append(unit_cl^)
+                    cnf_memo[nid] = hoisted.copy()
+                    cnf_results.append(hoisted^)
+                else:
+                    cnf_memo[nid] = res_cnf.copy()
+                    cnf_results.append(res_cnf^)
 
     var final_cnf = cnf_results.pop()
     for i in range(len(def_clauses)):
@@ -759,15 +926,20 @@ def formula_to_cnf(
     negate_root: Bool,
     max_clauses: Int = 512,
 ) raises -> List[List[Literal]]:
-    """Iterative NNF + distributive CNF lowering for `FNode` formula trees."""
+    """Iterative NNF + distributive CNF lowering for `FNode` formula DAGs with memoization & OOM guards."""
     var work: List[Tuple[Int, Bool, Bool]] = [(root, negate_root, False)]
     var results = List[List[List[Literal]]]()
+    var memo = Dict[Int, List[List[Literal]]]()
 
     while len(work) > 0:
         var item = work.pop()
         var nid = item[0]
         var neg = item[1]
         var combine = item[2]
+        var mkey = (nid << 1) | (1 if neg else 0)
+        if not combine and mkey in memo:
+            results.append(memo[mkey].copy())
+            continue
         ref nd = nodes[nid]
 
         if nd.kind == FM_LIT:
@@ -775,19 +947,27 @@ def formula_to_cnf(
             var cl: List[Literal] = [l]
             var cnf = List[List[Literal]]()
             cnf.append(cl^)
+            memo[mkey] = cnf.copy()
             results.append(cnf^)
         elif nd.kind == FM_TRUE:
             var cnf = List[List[Literal]]()
             if neg:
                 cnf.append(List[Literal]())
+            memo[mkey] = cnf.copy()
             results.append(cnf^)
         elif nd.kind == FM_FALSE:
             var cnf = List[List[Literal]]()
             if not neg:
                 cnf.append(List[Literal]())
+            memo[mkey] = cnf.copy()
             results.append(cnf^)
         elif nd.kind == FM_NOT:
-            work.append((nd.left, not neg, False))
+            if not combine:
+                work.append((nid, neg, True))
+                work.append((nd.left, not neg, False))
+            else:
+                var child_cnf = results[len(results) - 1].copy()
+                memo[mkey] = child_cnf^
         elif nd.kind == FM_AND or nd.kind == FM_OR or nd.kind == FM_IMP:
             var is_conj: Bool
             var neg_l: Bool
@@ -805,20 +985,36 @@ def formula_to_cnf(
                 neg_l = not neg
                 neg_r = neg
             if not combine:
-                work.append((nid, neg, True))
-                work.append((nd.right, neg_r, False))
-                work.append((nd.left, neg_l, False))
-            else:
-                var right_cnf = results.pop()
-                var left_cnf = results.pop()
-                if is_conj:
-                    for i in range(len(right_cnf)):
-                        left_cnf.append(right_cnf[i].copy())
-                    results.append(left_cnf^)
+                if nd.left == nd.right and neg_l == neg_r:
+                    work.append((nid, neg, True))
+                    work.append((nd.left, neg_l, False))
                 else:
-                    var out = List[List[Literal]](capacity=len(left_cnf) * len(right_cnf))
-                    _distribute_or(left_cnf, right_cnf, out, max_clauses)
-                    results.append(out^)
+                    work.append((nid, neg, True))
+                    work.append((nd.right, neg_r, False))
+                    work.append((nd.left, neg_l, False))
+            else:
+                if nd.left == nd.right and neg_l == neg_r:
+                    var single_cnf = results[len(results) - 1].copy()
+                    memo[mkey] = single_cnf^
+                else:
+                    var right_cnf = results.pop()
+                    var left_cnf = results.pop()
+                    if is_conj:
+                        if len(left_cnf) + len(right_cnf) > max_clauses:
+                            raise Error("formula CNF expansion exceeded clause limit")
+                        for i in range(len(right_cnf)):
+                            left_cnf.append(right_cnf[i].copy())
+                        memo[mkey] = left_cnf.copy()
+                        results.append(left_cnf^)
+                    else:
+                        var nl_c = len(left_cnf)
+                        var nr_c = len(right_cnf)
+                        if nl_c > 0 and nr_c > 0 and (nl_c > max_clauses or nr_c > max_clauses or nl_c * nr_c > max_clauses):
+                            raise Error("formula CNF expansion exceeded clause limit")
+                        var out = List[List[Literal]](capacity=nl_c * nr_c)
+                        _distribute_or(left_cnf, right_cnf, out, max_clauses)
+                        memo[mkey] = out.copy()
+                        results.append(out^)
         elif nd.kind == FM_IFF:
             if not combine:
                 work.append((nid, neg, True))
@@ -838,6 +1034,7 @@ def formula_to_cnf(
                 else:
                     _distribute_or(pl, pr, out, max_clauses)
                     _distribute_or(nl, nr, out, max_clauses)
+                memo[mkey] = out.copy()
                 results.append(out^)
         else:
             raise Error("formula_to_cnf: quantifiers require skolemize_and_cnf")

@@ -18,7 +18,8 @@ from .formula import (
     FNode, ParsedProblem,
     FM_LIT, FM_NOT, FM_AND, FM_OR, FM_IMP, FM_IFF, FM_TRUE, FM_FALSE,
     FM_FORALL, FM_EXISTS,
-    parse_exact_rational, formula_to_cnf, skolemize_and_cnf, lookup_builtin_fn_sym,
+    parse_exact_rational, formula_to_cnf, skolemize_and_cnf,
+    lookup_builtin_fn_sym, builtin_fn_arity,
 )
 
 
@@ -82,11 +83,13 @@ def _smt2_tokenize(src: String) raises -> List[_SmtTok]:
             out.append(_SmtTok(_STK_RPAREN, ")"))
             i += 1
             continue
-        # SMT-LIB2 quoted symbol `|...|` (`SMTLIB.sml:33`).
+        # SMT-LIB2 quoted symbol `|...|` (`SMTLIB.sml:33`, SMT-LIB2 2.6 §3.1 forbids `\` inside `|...|`).
         if c == UInt8(ord("|")):
             i += 1
             var st = i
             while i < n and b[i] != UInt8(ord("|")):
+                if b[i] == UInt8(ord("\\")):
+                    raise Error("SMT-LIB2 parser: backslash '\\' is not allowed inside quoted symbol '|...|'")
                 i += 1
             if i >= n:
                 raise Error("SMT-LIB2 parser: unterminated quoted symbol '|'")
@@ -206,8 +209,8 @@ def _smt2_is_formula_kw(name: String) -> Bool:
 
 
 def _smt2_bind_key(tok: _SmtTok) -> String:
-    """Bijective binding-table key keeping quoted built-ins (`|pi|`) distinct from bare `pi`."""
-    if tok.kind == _STK_QUOTED and _smt2_is_builtin_name(tok.text):
+    """Bijective binding-table key keeping quoted built-ins/keywords (`|pi|`, `|true|`, `|<|`) distinct from bare tokens."""
+    if tok.kind == _STK_QUOTED and (_smt2_is_builtin_name(tok.text) or _smt2_is_formula_kw(tok.text)):
         return String("__q_", tok.text)
     if tok.text.startswith("__q_") or tok.text.startswith("__u_"):
         return String("__u_", tok.text)
@@ -320,6 +323,8 @@ def _smt2_parse_term(
                 pos += 1
                 if pos >= len(toks) or (toks[pos].kind != _STK_ATOM and toks[pos].kind != _STK_QUOTED):
                     raise Error("SMT-LIB2 parser: expected variable name in term let-binding")
+                if toks[pos].kind == _STK_ATOM and _smt2_is_formula_kw(toks[pos].text):
+                    raise Error(String("SMT-LIB2 parser: reserved keyword '", toks[pos].text, "' cannot be bound in let"))
                 var vname = _smt2_bind_key(toks[pos])
                 pos += 1
                 ref cur_names = frames[len(frames) - 1].let_names
@@ -406,11 +411,18 @@ def _smt2_parse_term(
                     raise Error("SMT-LIB2 parser: '^' requires exactly 2 arguments")
                 res = arena.mk_binary(SYM_POW, args[0], args[1])
             else:
-                if (head == "<=" or head == "=" or head == "lgen" or head == "interval"
+                if (head == "pi" or head == "<=" or head == "=" or head == "lgen" or head == "interval"
                         or _smt2_is_formula_kw(head)):
-                    raise Error(String("SMT-LIB2 parser: predicate/connective '", head, "' not allowed inside term"))
+                    raise Error(String("SMT-LIB2 parser: built-in/predicate '", head, "' cannot be called as a term function"))
                 var sym_opt = lookup_builtin_fn_sym(head)
-                var sym = sym_opt.value() if sym_opt else _smt2_intern_user_sym(arena, _SmtTok(_STK_ATOM, head), is_skolem=False)
+                var sym: SymId
+                if sym_opt:
+                    sym = sym_opt.value()
+                    var exp_ar = builtin_fn_arity(sym)
+                    if len(args) != exp_ar:
+                        raise Error(String("SMT-LIB2 parser: built-in '", head, "' requires ", exp_ar, " argument(s), got ", len(args)))
+                else:
+                    sym = _smt2_intern_user_sym(arena, _SmtTok(_STK_ATOM, head), is_skolem=False)
                 res = arena.mk_app(sym, args)
             vals.append(res)
             if len(frames) == 0:
@@ -707,6 +719,8 @@ def _smt2_parse_formula(
                 pos += 1
                 if pos >= len(toks) or (toks[pos].kind != _STK_ATOM and toks[pos].kind != _STK_QUOTED):
                     raise Error("SMT-LIB2 parser: expected variable name in formula let-binding")
+                if toks[pos].kind == _STK_ATOM and _smt2_is_formula_kw(toks[pos].text):
+                    raise Error(String("SMT-LIB2 parser: reserved keyword '", toks[pos].text, "' cannot be bound in let"))
                 var vname = _smt2_bind_key(toks[pos])
                 pos += 1
                 ref lbind_fr = frames[len(frames) - 1]
@@ -945,6 +959,8 @@ def _smt2_parse_formula(
                 pos += 1
                 if pos >= len(toks) or (toks[pos].kind != _STK_ATOM and toks[pos].kind != _STK_QUOTED):
                     raise Error("SMT-LIB2 parser: expected variable name in binder")
+                if toks[pos].kind == _STK_ATOM and _smt2_is_formula_kw(toks[pos].text):
+                    raise Error(String("SMT-LIB2 parser: reserved keyword '", toks[pos].text, "' cannot be bound in quantifier"))
                 var vname = _smt2_bind_key(toks[pos])
                 pos += 1
                 if pos >= len(toks) or not toks[pos].is_atom("Real"):
@@ -1058,6 +1074,8 @@ def parse_smt2_conjecture_with_includes(
             if pos >= len(toks) or not toks[pos].is_rparen():
                 raise Error(String("SMT-LIB2 parser: expected ')' closing '", cmd, "'"))
             pos += 1
+            if vtok.kind == _STK_ATOM and _smt2_is_formula_kw(vname):
+                raise Error(String("SMT-LIB2 parser: reserved keyword '", vname, "' cannot be declared"))
             # Only bind 0-ary non-builtin constants as Skolem constants; never taint
             # builtin symbols like `pi`, `sin`, `exp` emitted by `SMTLIB.write`!
             var is_builtin = (vtok.kind == _STK_ATOM) and _smt2_is_builtin_name(vname)
@@ -1154,7 +1172,7 @@ def parse_smt2_file(mut arena: TermArena, path: String) raises -> ParsedProblem:
     return parse_smt2_conjecture(arena, src, path)
 
 
-def _format_smt2_term(arena: TermArena, root_tid: TermId) -> String:
+def _format_smt2_term(arena: TermArena, root_tid: TermId, var_prefix: String = "v_") -> String:
     """Strictly iterative SMT-LIB2 term formatter."""
     var work: List[Tuple[TermId, Bool]] = [(root_tid, False)]
     var results = List[String]()
@@ -1176,7 +1194,7 @@ def _format_smt2_term(arena: TermArena, root_tid: TermId) -> String:
                 else:
                     results.append(String("(/ ", String(r.numerator()), " ", String(r.denominator()), ")"))
         elif nd.kind == KIND_VAR:
-            results.append(String("v_", Int(nd.data)))
+            results.append(String(var_prefix, Int(nd.data)))
         else:
             var sname: String
             if nd.sym == SYM_NEG and Int(nd.arity) == 1:
@@ -1254,28 +1272,52 @@ def format_smt2_clauses(arena: TermArena, clauses: List[List[Literal]]) -> Strin
         clause_vars.append(cvar_list^)
 
     var out = String("(set-logic NRA)\n") if any_var else String("(set-logic QF_NRA)\n")
+    var used_names = Dict[String, Bool]()
     for i in range(len(user_order)):
         var sid = user_order[i]
         var ar = user_arity.get(sid).or_else(0)
         var sfmt = _smt2_format_user_sym(arena.sym_names[Int(sid)])
+        used_names[sfmt] = True
         var arg_sorts = String("")
         for k in range(ar):
             if k > 0:
                 arg_sorts += " "
             arg_sorts += "Real"
         out += String("(declare-fun ", sfmt, " (", arg_sorts, ") Real)\n")
+
+    # Pick a bound-variable prefix guaranteed not to capture any declared user constant (`v_1`, etc.).
+    var var_prefix = String("v_")
+    if any_var:
+        var pfx_try = 0
+        while True:
+            var collides = False
+            for ci in range(len(clause_vars)):
+                ref cv = clause_vars[ci]
+                for vi in range(len(cv)):
+                    if String(var_prefix, Int(cv[vi])) in used_names:
+                        collides = True
+                        break
+                if collides:
+                    break
+            if not collides:
+                break
+            var_prefix = String("_mtv_", pfx_try, "_")
+            pfx_try += 1
+
+    if len(clauses) == 0:
+        out += "(assert true)\n"
     for ci in range(len(clauses)):
         ref cl = clauses[ci]
         var body: String
         if len(cl) == 0:
             body = "false"
         elif len(cl) == 1:
-            var l = _format_smt2_term(arena, cl[0].atom)
+            var l = _format_smt2_term(arena, cl[0].atom, var_prefix)
             body = String("(not ", l, ")") if cl[0].negated else l
         else:
             body = "(or"
             for li in range(len(cl)):
-                var l = _format_smt2_term(arena, cl[li].atom)
+                var l = _format_smt2_term(arena, cl[li].atom, var_prefix)
                 if cl[li].negated:
                     body += String(" (not ", l, ")")
                 else:
@@ -1287,7 +1329,7 @@ def format_smt2_clauses(arena: TermArena, clauses: List[List[Literal]]) -> Strin
             for vi in range(len(cv)):
                 if vi > 0:
                     binders += " "
-                binders += String("(v_", Int(cv[vi]), " Real)")
+                binders += String("(", var_prefix, Int(cv[vi]), " Real)")
             out += String("(assert (forall (", binders, ") ", body, "))\n")
         else:
             out += String("(assert ", body, ")\n")

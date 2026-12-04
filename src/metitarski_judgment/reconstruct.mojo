@@ -232,12 +232,15 @@ def _terms_alpha_match(
     mut fwd: Dict[VarId, VarId],
     mut rev: Dict[VarId, VarId],
 ) raises -> Bool:
-    """Iterative bijective variable-renaming check between `t1` and `t2`."""
+    """Iterative bijective variable-renaming check between `t1` and `t2` with O(|V|+|E|) DAG memoization."""
     var stack: List[Tuple[TermId, TermId]] = [(t1, t2)]
+    var seen_app = Dict[UInt64, Bool]()
     while len(stack) > 0:
         var pair = stack.pop()
         var a = pair[0]
         var b = pair[1]
+        if a == b and arena.is_ground(a):
+            continue
         ref na = arena.nodes[Int(a)]
         ref nb = arena.nodes[Int(b)]
         if na.kind != nb.kind:
@@ -257,6 +260,10 @@ def _terms_alpha_match(
             if a != b:
                 return False
         else:
+            var pk = (UInt64(a) << 32) | UInt64(b)
+            if pk in seen_app:
+                continue
+            seen_app[pk] = True
             if na.sym != nb.sym or na.arity != nb.arity:
                 return False
             var ar = Int(na.arity)

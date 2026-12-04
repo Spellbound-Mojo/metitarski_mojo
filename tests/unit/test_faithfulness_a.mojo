@@ -1498,6 +1498,121 @@ def test_round12_track_local_soundness() raises:
     print("  [PASS] Round-12 Track Local: poly mono_lt/pow guards, arith prod/real, smt2 bijective escaping/scoping/round-trip")
 
 
+def test_round13_track_local_soundness() raises:
+    # 1. `formula.mojo`: 30-level nested `let` DAG inside `forall`, 30-level `Formula` `&` DAG, and `max_clauses` OOM guard!
+    var smt_dag = String("(assert (forall ((x Real)) (let ((p0 (<= x 0))) ")
+    for k in range(1, 31):
+        smt_dag += String("(let ((p", k, " (and p", k - 1, " p", k - 1, "))) ")
+    smt_dag += "p30"
+    for _ in range(31):
+        smt_dag += ")"
+    smt_dag += "))"
+    var a_fdag = TermArena()
+    var p_fdag = parse_smt2_conjecture(a_fdag, smt_dag)
+    assert_true(len(p_fdag.goal_clauses) >= 1)
+
+    var ctx_dag = Context()
+    var x_dag = Real("x", ctx_dag)
+    var f_dag = x_dag <= 0
+    for _ in range(30):
+        f_dag = f_dag & f_dag
+    var cnf_dag = f_dag.to_clauses()
+    assert_equal(len(cnf_dag), 1)
+
+    # Pre-allocation OOM / `max_clauses` guard in `formula_to_cnf`!
+    var a_oom = TermArena()
+    var dummy_oom = Literal(False, 0)
+    var nodes_oom = List[FNode]()
+    for k in range(10):
+        nodes_oom.append(FNode(FM_LIT, -1, -1, Literal(False, a_oom.mk_binary(SYM_LE, a_oom.fresh_skolem(String("u", k)), a_oom.mk_int(0)))))
+    var cur_and = 0
+    for k in range(1, 10):
+        nodes_oom.append(FNode(FM_AND, cur_and, k, dummy_oom))
+        cur_and = len(nodes_oom) - 1
+    var oom_raised = False
+    try:
+        _ = formula_to_cnf(nodes_oom, cur_and, False, max_clauses=8)
+    except:
+        oom_raised = True
+    assert_true(oom_raised)
+
+    # 2. `reconstruct.mojo`: `_terms_alpha_match` depth-30 shared DAG returns immediately!
+    var a_am = TermArena()
+    var dm0 = a_am.mk_var(a_am.fresh_var())
+    var um0 = a_am.mk_var(a_am.fresh_var())
+    for _ in range(30):
+        dm0 = a_am.mk_binary(SYM_ADD, dm0, dm0)
+        um0 = a_am.mk_binary(SYM_ADD, um0, um0)
+    assert_true(
+        _clauses_alpha_equiv(
+            a_am,
+            [Literal(False, a_am.mk_binary(SYM_LE, dm0, a_am.mk_int(0)))],
+            [Literal(False, a_am.mk_binary(SYM_LE, um0, a_am.mk_int(0)))],
+        )
+    )
+
+    # 3. `tptp.mojo`: `neg(X)` does not hijack `SYM_NEG`, and `pi(1)` / bare `sin` / wrong-arity built-ins raise!
+    var a_tneg = TermArena()
+    var p_tneg = parse_tptp_conjecture(a_tneg, "fof(g, conjecture, ! [X] : neg(X) = 1).")
+    var lhs_tneg = a_tneg.arg(p_tneg[1][0][0].atom, 0)
+    assert_true(a_tneg.nodes[Int(lhs_tneg)].sym != SYM_NEG)
+
+    var tptp_r13_bad: List[String] = [
+        "fof(g, conjecture, pi(1) <= 0).",
+        "fof(g, conjecture, sin <= 1).",
+        "fof(g, conjecture, sin(1, 2) <= 0).",
+        "fof(g, conjecture, min(1) <= 0).",
+    ]
+    for ti in range(len(tptp_r13_bad)):
+        var a_tb = TermArena()
+        var raised = False
+        try:
+            _ = parse_tptp_conjecture(a_tb, tptp_r13_bad[ti])
+        except:
+            raised = True
+        assert_true(raised)
+
+    # 4. `smt2.mojo`: `v_<vid>` capture avoidance, keyword isolation, built-in arity, backslash rejection, empty round-trip!
+    var a_vc = TermArena()
+    var p_vc = parse_smt2_conjecture(a_vc, "(declare-const v_1 Real) (assert (forall ((x Real)) (<= v_1 x)))")
+    var txt_vc = format_smt2_clauses(a_vc, p_vc.goal_clauses)
+    assert_false("(<= v_1 v_1)" in txt_vc)
+    var a_vc2 = TermArena()
+    var p_vc2 = parse_smt2_conjecture(a_vc2, txt_vc)
+    var at_vc2 = p_vc2.goal_clauses[0][0].atom
+    assert_true(a_vc2.arg(at_vc2, 0) != a_vc2.arg(at_vc2, 1))
+    assert_true(a_vc2.is_ground(a_vc2.arg(at_vc2, 0)))
+    assert_false(a_vc2.is_ground(a_vc2.arg(at_vc2, 1)))
+
+    var smt_r13_bad: List[String] = [
+        "(declare-const |true| Real) (assert (<= true 1))",
+        "(declare-const true Real) (assert (<= true 1))",
+        "(assert (let ((true (<= 0 1))) true))",
+        "(assert (<= (pi 1) 0))",
+        "(assert (<= (sin) 0))",
+        "(assert (<= (min 1) 0))",
+        "(declare-const |a\\b| Real) (assert (<= |a\\b| 0))",
+    ]
+    for bi in range(len(smt_r13_bad)):
+        var a_sb = TermArena()
+        var raised = False
+        try:
+            _ = parse_smt2_conjecture(a_sb, smt_r13_bad[bi])
+        except:
+            raised = True
+        assert_true(raised)
+
+    # Empty `format_smt2_clauses(a, [])` emits `(assert true)` and round-trips cleanly!
+    var a_emp = TermArena()
+    var txt_emp = format_smt2_clauses(a_emp, List[List[Literal]]())
+    assert_true("(assert true)" in txt_emp)
+    var a_emp2 = TermArena()
+    var p_emp2 = parse_smt2_conjecture(a_emp2, txt_emp)
+    assert_equal(len(p_emp2.goal_clauses), 0)
+
+    print("  [PASS] Round-13 Track Local: formula/reconstruct DAG memo, tptp/smt2 arity & keywords, smt2 v_1 capture & empty round-trip")
+
+
 def main() raises:
     print("=== MetiTarski Track A Faithfulness Tests ===")
     test_item2_kbo_and_atom_to_terms()
@@ -1514,4 +1629,5 @@ def main() raises:
     test_round10_track_local_soundness()
     test_round11_track_local_soundness()
     test_round12_track_local_soundness()
+    test_round13_track_local_soundness()
     print("=== ALL TRACK A FAITHFULNESS TESTS PASSED ===")
