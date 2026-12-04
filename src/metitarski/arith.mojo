@@ -1190,10 +1190,12 @@ def _drop_subsumed_zero_eqs(mut arena: TermArena, lits: List[Literal]) raises ->
         return lits.copy()
 
     var le_keys = Dict[TermId, Bool]()
+    var direct_le_pairs = Dict[Tuple[TermId, TermId], Bool]()
     for i in range(len(lits)):
         ref lit = lits[i]
         if lit.negated or not arena.is_app(lit.atom) or arena.nodes[Int(lit.atom)].sym != SYM_LE:
             continue
+        direct_le_pairs[(arena.arg(lit.atom, 0), arena.arg(lit.atom, 1))] = True
         if Int(arena.nodes[Int(lit.atom)].size) > 120:
             continue
         var diff = arena.mk_binary(SYM_SUB, arena.arg(lit.atom, 0), arena.arg(lit.atom, 1))
@@ -1203,24 +1205,27 @@ def _drop_subsumed_zero_eqs(mut arena: TermArena, lits: List[Literal]) raises ->
         var rf = rf_opt.take()
         if len(rf.guards) == 0 and rf.den.is_const() and rf.den.const_val().sign() != 0 and not rf.num.is_zero():
             le_keys[_spoly_canon_scale_key(arena, rf.num)] = True
-    if len(le_keys) == 0:
+    if len(le_keys) == 0 and len(direct_le_pairs) == 0:
         return lits.copy()
 
     var out = List[Literal](capacity=len(lits))
     for i in range(len(lits)):
         ref lit = lits[i]
         var drop = False
-        if (not lit.negated and arena.is_app(lit.atom)
-                and arena.nodes[Int(lit.atom)].sym == SYM_EQ
-                and Int(arena.nodes[Int(lit.atom)].size) <= 120):
-            var diff = arena.mk_binary(SYM_SUB, arena.arg(lit.atom, 0), arena.arg(lit.atom, 1))
-            var rf_opt = lower_rfrac(arena, diff, max_terms=64)
-            if rf_opt:
-                var rf = rf_opt.take()
-                if len(rf.guards) == 0 and rf.den.is_const() and rf.den.const_val().sign() != 0 and not rf.num.is_zero():
-                    var ek = _spoly_canon_scale_key(arena, rf.num)
-                    if ek in le_keys:
-                        drop = True
+        if not lit.negated and arena.is_app(lit.atom) and arena.nodes[Int(lit.atom)].sym == SYM_EQ:
+            var eq_lhs = arena.arg(lit.atom, 0)
+            var eq_rhs = arena.arg(lit.atom, 1)
+            # `a = b` is redundant with either `a <= b` or `b <= a`, even if `a` contains division.
+            drop = (eq_lhs, eq_rhs) in direct_le_pairs or (eq_rhs, eq_lhs) in direct_le_pairs
+            if not drop and Int(arena.nodes[Int(lit.atom)].size) <= 120:
+                var diff = arena.mk_binary(SYM_SUB, eq_lhs, eq_rhs)
+                var rf_opt = lower_rfrac(arena, diff, max_terms=64)
+                if rf_opt:
+                    var rf = rf_opt.take()
+                    if len(rf.guards) == 0 and rf.den.is_const() and rf.den.const_val().sign() != 0 and not rf.num.is_zero():
+                        var ek = _spoly_canon_scale_key(arena, rf.num)
+                        if ek in le_keys:
+                            drop = True
         if not drop:
             out.append(lit)
     return out^

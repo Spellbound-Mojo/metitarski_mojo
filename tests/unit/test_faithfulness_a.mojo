@@ -14,7 +14,7 @@ from metitarski import (
     TermArena, Literal, Clause, ProofId, MTProof, NO_PROOF,
     INF_ASSUME, INF_AXIOM, INF_RESOLVE, INF_CASE_SPLIT, INF_DECISION,
     SYM_ADD, SYM_SUB, SYM_MUL, SYM_DIV, SYM_NEG, SYM_POW, SYM_LE, SYM_EQ,
-    SYM_EXP, SYM_SINH, SYM_COSH, SYM_TANH, SYM_LN, SYM_SIN, SYM_COS, SYM_TAN, SYM_ARCCOS, SYM_ARCSIN,
+    SYM_EXP, SYM_SINH, SYM_COSH, SYM_TANH, SYM_LN, SYM_SIN, SYM_COS, SYM_TAN, SYM_ARCTAN, SYM_ARCCOS, SYM_ARCSIN,
     SYM_SQRT, SYM_CBRT, SYM_NTHRT, SYM_MIN, SYM_MAX, SYM_ABS, SYM_PI,
     KBO_LESS, KBO_EQUAL, KBO_GREATER, KBO_INCOMPARABLE,
     kbo_compare, select_maximal_literals,
@@ -30,7 +30,7 @@ from metitarski.kbo import sym_weight, sym_subterm_coeff, sym_precedence
 from metitarski.poly import _horner_priority_gt
 from metitarski.arith import (
     lower_rfrac, spoly_to_term, _is_elem_prod, is_arith_tautology,
-    _has_piecewise_sym, _collect_mul_factors,
+    _has_piecewise_sym, _collect_mul_factors, _drop_subsumed_zero_eqs,
     LIT_KEEP, LIT_TRUE, LIT_FALSE,
 )
 from metitarski.formula import (
@@ -1376,6 +1376,14 @@ def test_round11_track_local_soundness() raises:
         if s_tanh_quo.value()[li] == lit_den_eq0:
             has_den_eq0 = True
     assert_true(has_den_eq0)
+
+    # Internal denominator guards must not block syntactic `f = c | f <= c` redundancy elimination.
+    var guarded_atan = a1.mk_unary(SYM_ARCTAN, invx)
+    var lit_guarded_eq = Literal(False, a1.mk_binary(SYM_EQ, guarded_atan, z0))
+    var lit_guarded_le = Literal(False, a1.mk_binary(SYM_LE, guarded_atan, z0))
+    var pruned_guarded = _drop_subsumed_zero_eqs(a1, [lit_guarded_eq, lit_guarded_le])
+    assert_equal(len(pruned_guarded), 1)
+    assert_true(pruned_guarded[0] == lit_guarded_le)
 
     # 3. `smt2.mojo`: leading-dot Skolem `|.5|` & formula-head `|and|` round-tripping + `(declare-const |pi| Real)` scoping!
     var a_dot = TermArena()
