@@ -12,9 +12,9 @@ from .clause import (
     INF_AXIOM, INF_ASSUME, INF_ARITH, INF_DECISION, INF_SPLIT, INF_CASE_SPLIT,
     INF_SUBST, INF_RESOLVE, INF_REFL, INF_EQUALITY,
     sort_and_dedup_lits, simplify_clause_eq_rules, expand_abbrevs_one_step,
-    merge_labels, rename_clause_apart, clause_subsumes,
+    merge_labels, clause_subsumes,
 )
-from .kbo import kbo_compare, KBO_GREATER, KBO_LESS, KBO_EQUAL, KBO_INCOMPARABLE, select_maximal_literals
+from .kbo import kbo_compare, KBO_GREATER, KBO_LESS, select_maximal_literals
 from .arith import simplify_clause_arith
 from .rcf import RCFEngine, RCF_UNSAT
 from .waiting import WaitingQueue, clause_priority_weight
@@ -28,7 +28,11 @@ from .prove_result import (
     ProveResult,
     STATUS_PROVED, STATUS_EXHAUSTED, STATUS_LIMIT, STATUS_COUNTEREXAMPLE,
 )
-from .inference import _idx_in_list, _DerivedClause, collect_case_split_inferences, collect_sturm_inferences
+from .inference import (
+    _idx_in_list, _DerivedClause,
+    collect_case_split_inferences, collect_sturm_inferences,
+    collect_resolve_pair, collect_paramodulate, collect_reflexivity_resolve,
+)
 
 
 def _clause_utility(arena: TermArena, lits: List[Literal]) -> Int:
@@ -1208,189 +1212,6 @@ struct Prover(Movable):
                 continue
         return None
 
-    def _collect_resolve_pair(
-        self,
-        mut arena: TermArena,
-        given: Clause,
-        partner: Clause,
-        mut out_derived: List[_DerivedClause],
-    ) raises:
-        """Binary resolution on unsigned KBO-maximal literals of `given` and `partner`."""
-        var g_lits = given.lits.copy()
-        var p_lits = rename_clause_apart(arena, partner)
-        var g_sel = select_maximal_literals(arena, g_lits, self.ground_only)
-        var p_sel = select_maximal_literals(arena, p_lits, self.ground_only)
-        var sos = given.is_sos or partner.is_sos
-        var lbls = merge_labels(given.labels, partner.labels)
-        if self.splits.is_deleted(lbls):
-            return
-
-        for gi in range(len(g_sel)):
-            var idx_g = g_sel[gi]
-            ref lg = g_lits[idx_g]
-            if not arena.is_app(lg.atom) or arena.nodes[Int(lg.atom)].sym == SYM_EQ:
-                continue
-            for pi in range(len(p_sel)):
-                var idx_p = p_sel[pi]
-                ref lp = p_lits[idx_p]
-                if lg.negated == lp.negated:
-                    continue
-                if not arena.is_app(lp.atom) or arena.nodes[Int(lg.atom)].sym != arena.nodes[Int(lp.atom)].sym:
-                    continue
-                var subst = Subst()
-                if not arena.unify(lg.atom, lp.atom, subst):
-                    continue
-                # MetiTarski `Clause.sml:379,384`: post-substitution maximality via `select_maximal_literals`
-                # (uses `atomToTerms` unpacking `=` and ignoring algebraic siblings).
-                var sub_g_lits = List[Literal](capacity=len(g_lits))
-                for k in range(len(g_lits)):
-                    sub_g_lits.append(Literal(g_lits[k].negated, arena.apply_subst(g_lits[k].atom, subst)))
-                if len(sub_g_lits) > 1:
-                    var g_post_max = select_maximal_literals(arena, sub_g_lits, self.ground_only)
-                    if not _idx_in_list(idx_g, g_post_max):
-                        continue
-                var sub_p_lits = List[Literal](capacity=len(p_lits))
-                for k in range(len(p_lits)):
-                    sub_p_lits.append(Literal(p_lits[k].negated, arena.apply_subst(p_lits[k].atom, subst)))
-                if len(sub_p_lits) > 1:
-                    var p_post_max = select_maximal_literals(arena, sub_p_lits, self.ground_only)
-                    if not _idx_in_list(idx_p, p_post_max):
-                        continue
-                var resolvent = List[Literal](capacity=len(sub_g_lits) + len(sub_p_lits) - 2)
-                for k in range(len(sub_g_lits)):
-                    if k != idx_g:
-                        resolvent.append(sub_g_lits[k])
-                for k in range(len(sub_p_lits)):
-                    if k != idx_p:
-                        resolvent.append(sub_p_lits[k])
-                var parents: List[ProofId] = [given.proof_id, partner.proof_id]
-                out_derived.append(_DerivedClause(resolvent^, lbls.copy(), sos, INF_RESOLVE, parents^, "resolve"))
-
-    def _collect_paramodulate(
-        self,
-        mut arena: TermArena,
-        eq_cl: Clause,
-        target_cl: Clause,
-        mut out_derived: List[_DerivedClause],
-    ) raises:
-        """Paramodulate positive maximal equalities `s = t` from `eq_cl` into `target_cl`,
-        enforcing all 3 post-substitution ordering constraints and single-path replacement
-        (`Clause.sml:431-446`).
-        """
-        var lbls = merge_labels(eq_cl.labels, target_cl.labels)
-        if self.splits.is_deleted(lbls):
-            return
-        var e_lits = rename_clause_apart(arena, eq_cl)
-        var e_sel = select_maximal_literals(arena, e_lits, self.ground_only)
-        var t_lits = target_cl.lits.copy()
-        var t_sel = select_maximal_literals(arena, t_lits, self.ground_only)
-        var sos = eq_cl.is_sos or target_cl.is_sos
-
-        for ei in range(len(e_sel)):
-            var idx_e = e_sel[ei]
-            ref le = e_lits[idx_e]
-            if le.negated or not arena.is_app(le.atom) or arena.nodes[Int(le.atom)].sym != SYM_EQ:
-                continue
-            var lhs = arena.arg(le.atom, 0)
-            var rhs = arena.arg(le.atom, 1)
-            # Pure KBO orientation (`Clause.sml:431-446`): keep both orientations when KBO is incomparable.
-            var dirs = List[Tuple[TermId, TermId]]()
-            var cmp = kbo_compare(arena, lhs, rhs)
-            if cmp == KBO_GREATER:
-                dirs.append((lhs, rhs))
-            elif cmp == KBO_LESS:
-                dirs.append((rhs, lhs))
-            else:
-                dirs.append((lhs, rhs))
-                dirs.append((rhs, lhs))
-
-            for d_idx in range(len(dirs)):
-                var from_t = dirs[d_idx][0]
-                var to_t = dirs[d_idx][1]
-                var from_is_var = arena.is_var(from_t)
-                for ti in range(len(t_sel)):
-                    var idx_t = t_sel[ti]
-                    var sub_paths = arena.collect_nonvar_paths(t_lits[idx_t].atom)
-                    for si in range(len(sub_paths)):
-                        ref path = sub_paths[si][0]
-                        var sub = sub_paths[si][1]
-                        if not from_is_var and (not arena.is_app(from_t) or arena.nodes[Int(sub)].sym != arena.nodes[Int(from_t)].sym):
-                            continue
-                        var subst = Subst()
-                        if not arena.unify(from_t, sub, subst):
-                            continue
-
-                        # Post-substitution constraint (c): `subst(from_t)` is NOT <= `subst(to_t)` (`Clause.sml:444`).
-                        var from_sub = arena.apply_subst(from_t, subst)
-                        var to_sub = arena.apply_subst(to_t, subst)
-                        var cmp_post = kbo_compare(arena, from_sub, to_sub)
-                        if cmp_post == KBO_LESS or cmp_post == KBO_EQUAL:
-                            continue
-
-                        # Build substituted `eq_cl` and `target_cl` for constraints (a) and (b).
-                        var sub_e_lits = List[Literal](capacity=len(e_lits))
-                        for k in range(len(e_lits)):
-                            sub_e_lits.append(Literal(e_lits[k].negated, arena.apply_subst(e_lits[k].atom, subst)))
-                        if len(sub_e_lits) > 1:
-                            var e_post_max = select_maximal_literals(arena, sub_e_lits, self.ground_only)
-                            if not _idx_in_list(idx_e, e_post_max):
-                                continue
-
-                        var sub_t_lits = List[Literal](capacity=len(t_lits))
-                        for k in range(len(t_lits)):
-                            sub_t_lits.append(Literal(t_lits[k].negated, arena.apply_subst(t_lits[k].atom, subst)))
-                        if len(sub_t_lits) > 1:
-                            var t_post_max = select_maximal_literals(arena, sub_t_lits, self.ground_only)
-                            if not _idx_in_list(idx_t, t_post_max):
-                                continue
-
-                        # Single-occurrence replacement at exact `path` (`Clause.sml:446`).
-                        var replaced_atom = arena.replace_at_path(sub_t_lits[idx_t].atom, path, to_sub)
-                        var out = List[Literal](capacity=len(e_lits) + len(t_lits) - 1)
-                        out.append(Literal(sub_t_lits[idx_t].negated, replaced_atom))
-                        for k in range(len(sub_t_lits)):
-                            if k != idx_t:
-                                out.append(sub_t_lits[k])
-                        for k in range(len(sub_e_lits)):
-                            if k != idx_e:
-                                out.append(sub_e_lits[k])
-                        var parents: List[ProofId] = [eq_cl.proof_id, target_cl.proof_id]
-                        out_derived.append(_DerivedClause(out^, lbls.copy(), sos, INF_EQUALITY, parents^, "paramod"))
-
-    def _collect_reflexivity_resolve(
-        self,
-        mut arena: TermArena,
-        given: Clause,
-        mut out_derived: List[_DerivedClause],
-    ) raises:
-        """Reflexivity resolution: eliminate `~(t = u)` when `t` and `u` unify and the literal
-        remains maximal after applying the MGU (`Clause.sml:348-358`).
-        """
-        var sel = select_maximal_literals(arena, given.lits, self.ground_only)
-        for si in range(len(sel)):
-            var idx = sel[si]
-            ref lit = given.lits[idx]
-            if not lit.negated or not arena.is_app(lit.atom) or arena.nodes[Int(lit.atom)].sym != SYM_EQ:
-                continue
-            var lhs = arena.arg(lit.atom, 0)
-            var rhs = arena.arg(lit.atom, 1)
-            var subst = Subst()
-            if not arena.unify(lhs, rhs, subst):
-                continue
-            var sub_lits = List[Literal](capacity=len(given.lits))
-            for k in range(len(given.lits)):
-                sub_lits.append(Literal(given.lits[k].negated, arena.apply_subst(given.lits[k].atom, subst)))
-            if len(sub_lits) > 1:
-                var post_max = select_maximal_literals(arena, sub_lits, self.ground_only)
-                if not _idx_in_list(idx, post_max):
-                    continue
-            var out = List[Literal](capacity=len(sub_lits) - 1)
-            for k in range(len(sub_lits)):
-                if k != idx:
-                    out.append(sub_lits[k])
-            var parents: List[ProofId] = [given.proof_id]
-            out_derived.append(_DerivedClause(out^, given.labels.copy(), given.is_sos, INF_REFL, parents^, "refl_resolve"))
-
     def _has_non_abs_special(self, arena: TermArena, root: TermId) -> Bool:
         """Iterative check for MetiTarski `Active.sml:323-326` + `Poly.sml:185` `hasSpecialFunction`:
         True iff `root` contains a special function other than `abs`.
@@ -2365,7 +2186,7 @@ struct Prover(Movable):
         collect_case_split_inferences(arena, given, self.config, self.ground_only, step_derived)
 
         # 5. Reflexivity resolution (`Clause.sml`).
-        self._collect_reflexivity_resolve(arena, given, step_derived)
+        collect_reflexivity_resolve(arena, given, self.ground_only, step_derived)
 
         # 6. Exact Sturm nonlinear special-function bound deduction (guarded by config toggle).
         collect_sturm_inferences(arena, given, self.config, step_derived)
@@ -2402,7 +2223,7 @@ struct Prover(Movable):
                 )
                 if p_is_lgen_or_gen:
                     continue
-            self._collect_resolve_pair(arena, given, partner, step_derived)
+            collect_resolve_pair(arena, given, partner, self.ground_only, self.splits, step_derived)
 
         # 8. Paramodulation: active positive equations into `given`.
         for ei in range(len(self.eq_active)):
@@ -2416,7 +2237,7 @@ struct Prover(Movable):
                 continue
             if self.config.use_sos and not given.is_sos and not eq_cl.is_sos:
                 continue
-            self._collect_paramodulate(arena, eq_cl, given, step_derived)
+            collect_paramodulate(arena, eq_cl, given, self.ground_only, self.splits, step_derived)
 
         # 9. Paramodulation: `given` (if positive equation) into active clauses.
         if given_has_eq:
@@ -2428,7 +2249,7 @@ struct Prover(Movable):
                     continue
                 if self.config.use_sos and not given.is_sos and not target.is_sos:
                     continue
-                self._collect_paramodulate(arena, given, target, step_derived)
+                collect_paramodulate(arena, given, target, self.ground_only, self.splits, step_derived)
 
         return True
 

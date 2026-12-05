@@ -40,7 +40,7 @@ from metitarski.rewrite import rewrite_neq_convs_one_step, _term_contains_sym
 from metitarski.waiting import WaitingQueue, DEFAULT_MAX_WEIGHT, clause_priority_weight
 from metitarski.univar_cad import _f64_iv_mul, _f64_iv_pow, bap_multivar_icp, CAD_UNKNOWN
 from metitarski.net import LiteralNet
-from metitarski.inference import _DerivedClause
+from metitarski.inference import _DerivedClause, collect_reflexivity_resolve
 from metitarski_judgment import reconstruct_recipe
 
 
@@ -472,7 +472,7 @@ def test_round2_right_collapse_proof_and_reconstruct() raises:
 
 def test_round2_prover_faithful_preset_weight_and_refl() raises:
     """Round-2 #4, #7, #9, #13: `ProverConfig.max_weight`, `ProverConfig.faithful()`,
-    post-substitution maximality in `_collect_reflexivity_resolve`, and `outside_limit_hit` recovery.
+    post-substitution maximality in `collect_reflexivity_resolve`, and `outside_limit_hit` recovery.
     """
     # 1. Default max_weight = 2000.0 wired into WaitingQueue + `ProverConfig.faithful()` preset:
     var cfg_def = ProverConfig()
@@ -497,7 +497,7 @@ def test_round2_prover_faithful_preset_weight_and_refl() raises:
     var rec_f = reconstruct_recipe(a, p[1], res_f.proof, res_f.proof_root)
     assert_true(rec_f.verified)
 
-    # 2. Post-substitution maximality in `_collect_reflexivity_resolve`:
+    # 2. Post-substitution maximality in `collect_reflexivity_resolve`:
     #    Clause: `~(X = sin(Y)) | sin(X) <= 0`. Pre-subst, `X` and `sin(Y)` are KBO-incomparable
     #    with `sin(X) <= 0` so both literals are maximal; after unifying `X -> sin(Y)`,
     #    `sin(sin(Y)) <= 0` strictly KBO-dominates `~(sin(Y) = sin(Y))`, so refl_resolve MUST NOT fire!
@@ -511,7 +511,7 @@ def test_round2_prover_faithful_preset_weight_and_refl() raises:
     var pr2 = Prover(ProverConfig(use_preflight_refute=False))
     var cl2 = Clause(0, [neq_lit, sin_lit], List[Int32](), True, 1.0, ProofId(0), "refl_test")
     var refl_out = List[_DerivedClause]()
-    pr2._collect_reflexivity_resolve(a2, cl2, refl_out)
+    collect_reflexivity_resolve(a2, cl2, pr2.ground_only, refl_out)
     assert_equal(len(refl_out), 0)
 
     # 3. Verify `outside_limit_hit` skips `unforced_backtrack` and preserves `waiting.max_weight`:
