@@ -3,6 +3,7 @@
 from std.collections import Dict
 from .term import (
     TermArena, TermId, VarId, SymId, Subst,
+    KIND_VAR, KIND_RAT,
     SYM_LE, SYM_EQ, SYM_LGEN,
 )
 
@@ -10,6 +11,26 @@ from .term import (
 comptime ProofId = UInt32
 comptime ClauseId = UInt32
 comptime NO_PROOF: ProofId = UInt32(0xFFFFFFFF)
+
+# Shared top-symbol discrimination tags for `LiteralNet` and `UnitStore`.
+comptime HEAD_ANY: Int = -1
+comptime HEAD_RAT: Int = -2
+
+
+def term_head_tag(arena: TermArena, tid: TermId) -> Int:
+    """Return top-symbol discrimination tag (`HEAD_ANY` for var, `HEAD_RAT` for rat, else `SymId`)."""
+    ref nd = arena.nodes[Int(tid)]
+    if nd.kind == KIND_VAR:
+        return HEAD_ANY
+    if nd.kind == KIND_RAT:
+        return HEAD_RAT
+    return Int(nd.sym)
+
+
+def lit_bucket_key(negated: Bool, pred_sym: Int, h0: Int, h1: Int) -> String:
+    """Discrimination bucket key `(polarity, predicate_sym, lhs_head, rhs_head)`."""
+    return String("1:" if negated else "0:", pred_sym, ":", h0, ":", h1)
+
 
 # MetiTarski proof inference tags (mirroring Proof.sml).
 comptime INF_AXIOM: UInt8 = 0
@@ -22,6 +43,31 @@ comptime INF_SUBST: UInt8 = 6
 comptime INF_RESOLVE: UInt8 = 7
 comptime INF_REFL: UInt8 = 8
 comptime INF_EQUALITY: UInt8 = 9
+
+
+def inf_rule_name(rule: UInt8) -> String:
+    """Human-readable and TSTP-compatible name for an `INF_*` proof rule tag."""
+    if rule == INF_AXIOM:
+        return "axiom"
+    if rule == INF_ASSUME:
+        return "assume"
+    if rule == INF_ARITH:
+        return "arith"
+    if rule == INF_DECISION:
+        return "decision"
+    if rule == INF_SPLIT:
+        return "split"
+    if rule == INF_CASE_SPLIT:
+        return "case_split"
+    if rule == INF_SUBST:
+        return "factor"
+    if rule == INF_RESOLVE:
+        return "resolve"
+    if rule == INF_REFL:
+        return "refl"
+    if rule == INF_EQUALITY:
+        return "paramod"
+    return "step"
 
 
 @fieldwise_init
@@ -48,9 +94,14 @@ struct Literal(Copyable, Movable, ImplicitlyCopyable, Equatable):
     def is_ground(self, arena: TermArena) -> Bool:
         return arena.is_ground(self.atom)
 
-    def is_algebraic(self, arena: TermArena) -> Bool:
-        """True if the literal is a ground polynomial inequality/equality (no special fns, no division, no lgen)."""
-        if not arena.is_ground(self.atom):
+    def is_algebraic(self, arena: TermArena, ground_only: Bool = True) -> Bool:
+        """True if the literal is a polynomial inequality/equality (no special fns, no division, no lgen).
+
+        When `ground_only=True` (default, matching MetiTarski's ground problem mode), requires the
+        literal to be ground; when `ground_only=False` (quantified/existential mode), non-ground
+        pure-polynomial literals are also algebraic (`Clause.sml` / `RCF.sml`).
+        """
+        if ground_only and not arena.is_ground(self.atom):
             return False
         var sym = arena.nodes[Int(self.atom)].sym
         if sym != SYM_LE and sym != SYM_EQ:
@@ -80,6 +131,86 @@ def sort_and_dedup_lits(var lits: List[Literal]) -> Tuple[List[Literal], Bool]:
                 break
         out.append(lits[i].copy())
     return (out^, taut)
+
+
+def simplify_clause_eq_rules(arena: TermArena, var lits: List[Literal]) -> Tuple[List[Literal], Bool]:
+    """MetiTarski `Rule.sml:498-528, 560-569` `isTautology` + `removeIrrefl` + `removeSym`:
+    - Detects reflexive tautology `t = t | C` and symmetric tautology `x = y | ~(y = x) | C`.
+    - Removes irreflexive literals `~(t = t)`.
+    - Deterministically collapses symmetric equality duplicates `x = y | y = x` and
+      `~(x = y) | ~(y = x)` regardless of input literal order (canonical sort first).
+    - Returns `(sorted_deduped_lits, is_tautology)`.
+    """
+    var pre = sort_and_dedup_lits(lits^)
+    if pre[1]:
+        return (List[Literal](), True)
+    ref sorted_lits = pre[0]
+    var filtered = List[Literal](capacity=len(sorted_lits))
+    var seen_pos_eq = Dict[String, Bool]()
+    var seen_neg_eq = Dict[String, Bool]()
+    for i in range(len(sorted_lits)):
+        var lit = sorted_lits[i]
+        if arena.is_app(lit.atom) and arena.nodes[Int(lit.atom)].sym == SYM_EQ and Int(arena.nodes[Int(lit.atom)].arity) == 2:
+            var l = arena.arg(lit.atom, 0)
+            var r = arena.arg(lit.atom, 1)
+            if l == r:
+                if not lit.negated:
+                    # Positive `t = t`: reflexive tautology!
+                    return (List[Literal](), True)
+                # Negative `~(t = t)`: irreflexive literal, delete (`removeIrrefl`)!
+                continue
+            var lo = l if l < r else r
+            var hi = r if l < r else l
+            var pair_key = String(Int(lo), ":", Int(hi))
+            if not lit.negated:
+                if pair_key in seen_neg_eq:
+                    # `x = y | ~(y = x)`: symmetric tautology!
+                    return (List[Literal](), True)
+                if pair_key in seen_pos_eq:
+                    # Duplicate `y = x` when canonical `x = y` already present (`removeSym`)!
+                    continue
+                seen_pos_eq[pair_key] = True
+            else:
+                if pair_key in seen_pos_eq:
+                    # `~(x = y) | y = x`: symmetric tautology!
+                    return (List[Literal](), True)
+                if pair_key in seen_neg_eq:
+                    # Duplicate `~(y = x)` when canonical `~(x = y)` already present (`removeSym`)!
+                    continue
+                seen_neg_eq[pair_key] = True
+        filtered.append(lit)
+    return sort_and_dedup_lits(filtered^)
+
+
+def expand_abbrevs_one_step(
+    mut arena: TermArena,
+    lits: List[Literal],
+) -> Optional[List[Literal]]:
+    """MetiTarski `Rule.sml:531-554` `expandAbbrevs`:
+    if `lits` contains `~(V = t)` or `~(t = V)` where `V` is a variable not occurring in `t`,
+    substitute `V -> t` across the clause and drop `~(V = t)`.
+    """
+    for i in range(len(lits)):
+        ref lit = lits[i]
+        if not lit.negated or not arena.is_app(lit.atom):
+            continue
+        if arena.nodes[Int(lit.atom)].sym != SYM_EQ or Int(arena.nodes[Int(lit.atom)].arity) != 2:
+            continue
+        var x = arena.arg(lit.atom, 0)
+        var y = arena.arg(lit.atom, 1)
+        if x == y:
+            continue
+        if not arena.is_var(x) and not arena.is_var(y):
+            continue
+        var subst = Subst()
+        if not arena.unify(x, y, subst):
+            continue
+        var out = List[Literal](capacity=len(lits) - 1)
+        for k in range(len(lits)):
+            if k != i:
+                out.append(Literal(lits[k].negated, arena.apply_subst(lits[k].atom, subst)))
+        return out^
+    return None
 
 
 struct Clause(Copyable, Movable):
@@ -133,11 +264,11 @@ struct Clause(Copyable, Movable):
                 return False
         return True
 
-    def is_algebraic(self, arena: TermArena) -> Bool:
+    def is_algebraic(self, arena: TermArena, ground_only: Bool = True) -> Bool:
         if len(self.lits) == 0:
             return False
         for i in range(len(self.lits)):
-            if not self.lits[i].is_algebraic(arena):
+            if not self.lits[i].is_algebraic(arena, ground_only):
                 return False
         return True
 
@@ -212,32 +343,76 @@ def rename_clause_apart(mut arena: TermArena, c: Clause) -> List[Literal]:
     return out^
 
 
+def _match_lit_direct_or_sym(
+    arena: TermArena,
+    sl: Literal,
+    tl: Literal,
+    swapped: Bool,
+    mut subst: Subst,
+) -> Bool:
+    if sl.negated != tl.negated:
+        return False
+    if not swapped:
+        return arena.match_term(sl.atom, tl.atom, subst)
+    if (not arena.is_app(sl.atom) or not arena.is_app(tl.atom)
+            or arena.nodes[Int(sl.atom)].sym != SYM_EQ
+            or arena.nodes[Int(tl.atom)].sym != SYM_EQ
+            or Int(arena.nodes[Int(sl.atom)].arity) != 2
+            or Int(arena.nodes[Int(tl.atom)].arity) != 2):
+        return False
+    var l1 = arena.arg(sl.atom, 0)
+    var r1 = arena.arg(sl.atom, 1)
+    var l2 = arena.arg(tl.atom, 0)
+    var r2 = arena.arg(tl.atom, 1)
+    if l2 == r2:
+        return False
+    return arena.match_term(l1, r2, subst) and arena.match_term(r1, l2, subst)
+
+
 def clause_subsumes(arena: TermArena, subsumer: Clause, target: Clause) -> Bool:
-    """Iterative syntactic subsumption: does `subsumer` subsume `target` (ignoring labels)?"""
+    """Iterative syntactic subsumption with equality symmetry (`Subsume.sml:28-35` `clauseSym`):
+    does `subsumer` subsume `target` (ignoring labels)?
+    """
     if len(subsumer.lits) > len(target.lits):
         return False
     if len(subsumer.lits) == 0:
         return True
-    # Explicit backtracking stack: (sub_idx, target_start_idx, subst_snapshot)
-    var stack: List[Tuple[Int, Int, Subst]] = [(0, 0, Subst())]
+    # Explicit backtracking stack: (sub_idx, target_start_idx, start_swapped, subst_snapshot)
+    var stack: List[Tuple[Int, Int, Bool, Subst]] = [(0, 0, False, Subst())]
     var steps = 0
-    while len(stack) > 0 and steps < 256:
+    while len(stack) > 0 and steps < 4096:
         steps += 1
         var top = stack.pop()
         var si = top[0]
         var start_ti = top[1]
-        var base_subst = top[2].copy()
+        var start_sw = top[2]
+        var base_subst = top[3].copy()
         if si == len(subsumer.lits):
             return True
         var sl = subsumer.lits[si].copy()
+        var sl_is_eq = (
+            arena.is_app(sl.atom)
+            and arena.nodes[Int(sl.atom)].sym == SYM_EQ
+            and Int(arena.nodes[Int(sl.atom)].arity) == 2
+        )
+        var matched = False
         for ti in range(start_ti, len(target.lits)):
             if target.lits[ti].negated != sl.negated:
                 continue
-            var next_subst = base_subst.copy()
-            if arena.match_term(sl.atom, target.lits[ti].atom, next_subst):
-                if ti + 1 < len(target.lits):
-                    stack.append((si, ti + 1, base_subst.copy()))
-                stack.append((si + 1, 0, next_subst^))
+            var sw_lo = 1 if (ti == start_ti and start_sw) else 0
+            var sw_hi = 2 if sl_is_eq else 1
+            for sw_i in range(sw_lo, sw_hi):
+                var is_sw = (sw_i == 1)
+                var next_subst = base_subst.copy()
+                if _match_lit_direct_or_sym(arena, sl, target.lits[ti], is_sw, next_subst):
+                    if not is_sw and sl_is_eq:
+                        stack.append((si, ti, True, base_subst.copy()))
+                    elif ti + 1 < len(target.lits):
+                        stack.append((si, ti + 1, False, base_subst.copy()))
+                    stack.append((si + 1, 0, False, next_subst^))
+                    matched = True
+                    break
+            if matched:
                 break
     return False
 
@@ -296,10 +471,13 @@ struct MTProof(Copyable, Movable):
         return pid
 
     def extract_cone(self, root: ProofId) -> List[ProofStep]:
-        """Extract only the reachable proof steps in topological order (parents before children)."""
+        """Extract only the reachable proof steps in topological order (parents before children),
+        using 3-color cycle detection so cyclic proof DAGs never infinite-loop.
+        """
         if root == NO_PROOF or Int(root) >= len(self.steps):
             return List[ProofStep]()
-        var visited = Dict[ProofId, Bool]()
+        # 0 = unvisited, 1 = gray (visiting on stack), 2 = black (emitted)
+        var state = Dict[ProofId, UInt8]()
         var order = List[ProofId]()
         var stack: List[Tuple[ProofId, Bool]] = [(root, False)]
         while len(stack) > 0:
@@ -309,16 +487,17 @@ struct MTProof(Copyable, Movable):
             if pid == NO_PROOF or Int(pid) >= len(self.steps):
                 continue
             if done:
-                if pid not in visited:
-                    visited[pid] = True
+                if state.get(pid).or_else(UInt8(0)) != 2:
+                    state[pid] = 2
                     order.append(pid)
                 continue
-            if pid in visited:
+            if state.get(pid).or_else(UInt8(0)) != 0:
                 continue
+            state[pid] = 1
             stack.append((pid, True))
             ref ps = self.steps[Int(pid)].parents
             for i in range(len(ps) - 1, -1, -1):
-                if ps[i] not in visited:
+                if state.get(ps[i]).or_else(UInt8(0)) == 0:
                     stack.append((ps[i], False))
         var out = List[ProofStep](capacity=len(order))
         for i in range(len(order)):

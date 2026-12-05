@@ -26,6 +26,7 @@ from .term import (
     SYM_SUB, SYM_LE, SYM_EQ, SYM_PI,
 )
 from .clause import Literal
+from .formula import rational_to_f64
 from .arith import lower_rfrac, SPoly
 
 
@@ -123,17 +124,17 @@ def _check_univar_poly_unsat_impl(
     hi_strict: Bool,
     max_steps: UInt64,
 ) raises -> Bool:
+    if has_lo and has_hi:
+        if lo_val > hi_val or (lo_val == hi_val and (lo_strict or hi_strict)):
+            return True
+
     var budget = Budget(max_steps)
     var f = _make_dense_qq(coeffs, budget)
     if f.degree() < 1:
         var s0 = f.coefficients[0].value.sign() if len(f.coefficients) > 0 else 0
         return not _eval_lit_sign(s0, sym, negated)
 
-    if has_lo and has_hi:
-        if lo_val > hi_val or (lo_val == hi_val and (lo_strict or hi_strict)):
-            return True
-
-    # Fast O(d) sample-point SAT filter BEFORE `sign_on_interval` / `isolate_real_roots`:
+    # Fast O(d) sample-point SAT filter BEFORE `sign_on_interval` / exact CAD:
     # if any valid point in the box satisfies the constraint, it is immediately NOT UNSAT!
     if has_lo and not lo_strict:
         var sl = evaluate_dense(f, QQ(lo_val), budget).value.sign()
@@ -167,87 +168,18 @@ def _check_univar_poly_unsat_impl(
         if case .Some(sv) = strict_s:
             return not _eval_lit_sign(sv, sym, negated)
 
-    # General path: isolate all distinct real roots via Descartes (`isolate_real_roots`)!
-    var iso = isolate_real_roots(f, budget)
-
-    # Collect sorted root intervals `[lo_i, hi_i]` (for exact rational roots `lo_i == hi_i`).
-    var r_lo = List[Rational](capacity=len(iso.exact_roots) + len(iso.intervals))
-    var r_hi = List[Rational](capacity=len(iso.exact_roots) + len(iso.intervals))
-    for i in range(len(iso.exact_roots)):
-        var rv = iso.exact_roots[i].value
-        if _in_box(rv, has_lo, lo_val, lo_strict, has_hi, hi_val, hi_strict):
-            if _eval_lit_sign(0, sym, negated):
-                return False
-        r_lo.append(rv)
-        r_hi.append(rv)
-    for i in range(len(iso.intervals)):
-        var ilo = iso.intervals[i].low.value
-        var ihi = iso.intervals[i].high.value
-        var inside = True
-        if has_lo and ihi <= lo_val:
-            inside = False
-        elif has_hi and ilo >= hi_val:
-            inside = False
-        elif has_lo and ilo < lo_val and lo_val < ihi:
-            var ra = real_root(f, iso.intervals[i].low, iso.intervals[i].high, budget)
-            var cmp_l = algebraic_compare(ra, real_rational(QQ(lo_val), budget), budget).relation
-            if cmp_l <= 0:
-                inside = False
-        if inside and has_hi and ilo < hi_val and hi_val < ihi:
-            var ra = real_root(f, iso.intervals[i].low, iso.intervals[i].high, budget)
-            var cmp_h = algebraic_compare(ra, real_rational(QQ(hi_val), budget), budget).relation
-            if cmp_h >= 0:
-                inside = False
-        if inside and _eval_lit_sign(0, sym, negated):
-            return False
-        r_lo.append(ilo)
-        r_hi.append(ihi)
-
-    # Sort root intervals ascending by `r_lo`.
-    for i in range(1, len(r_lo)):
-        var kl = r_lo[i]
-        var kh = r_hi[i]
-        var j = i - 1
-        while j >= 0 and r_lo[j] > kl:
-            r_lo[j + 1] = r_lo[j]
-            r_hi[j + 1] = r_hi[j]
-            j -= 1
-        r_lo[j + 1] = kl
-        r_hi[j + 1] = kh
-
-    # Also simplify `check_univar_poly_unsat_on_box` sector sampling by clamping each sector to `[lo, hi]`!
-    var samples = List[Rational](capacity=len(r_lo) + 4)
-    if len(r_lo) == 0:
-        var pt = _pick_box_point(has_lo, lo_val, lo_strict, has_hi, hi_val, hi_strict)
-        if case .Some(qv) = pt:
-            samples.append(qv)
-    else:
-        if has_lo and has_hi:
-            samples.append((lo_val + hi_val) / Rational(2))
-        var l_hi = hi_val if (has_hi and hi_val < r_lo[0]) else r_lo[0]
-        if has_lo:
-            if lo_val < l_hi:
-                samples.append((lo_val + l_hi) / Rational(2))
-        else:
-            samples.append(l_hi - Rational(1))
-        for i in range(len(r_lo) - 1):
-            var s_lo = lo_val if (has_lo and lo_val > r_hi[i]) else r_hi[i]
-            var s_hi = hi_val if (has_hi and hi_val < r_lo[i + 1]) else r_lo[i + 1]
-            if s_lo < s_hi:
-                samples.append((s_lo + s_hi) / Rational(2))
-        var last_hi = r_hi[len(r_hi) - 1]
-        var r_lo_b = lo_val if (has_lo and lo_val > last_hi) else last_hi
-        if has_hi:
-            if r_lo_b < hi_val:
-                samples.append((r_lo_b + hi_val) / Rational(2))
-        else:
-            samples.append(r_lo_b + Rational(1))
-
-    for i in range(len(samples)):
-        var sv = evaluate_dense(f, QQ(samples[i]), budget).value.sign()
-        if _eval_lit_sign(sv, sym, negated):
-            return False
-    return True
+    # Exact fallback: delegate to `_decide_univar_poly_mojo_impl`, which inserts box endpoints
+    # alongside isolated roots and strictly separates adjacent intervals before sector sampling!
+    var clauses_u: List[List[_UnivarLit]] = [[_UnivarLit(0, sym, negated)]]
+    var dense_polys: List[DensePoly[QQ]] = [f^]
+    var raw_coeffs: List[List[Rational]] = [coeffs.copy()]
+    var res = _decide_univar_poly_mojo_impl(
+        clauses_u, dense_polys, raw_coeffs,
+        has_lo, lo_val, lo_strict,
+        has_hi, hi_val, hi_strict,
+        budget,
+    )
+    return res[0] == CAD_UNSAT
 
 
 def check_univar_poly_unsat_on_box(
@@ -317,8 +249,8 @@ def _eval_coeffs_interval_f64(coeffs: List[Rational], lo: Rational, hi: Rational
     var n = len(coeffs)
     if n == 0:
         return 0
-    var xl_opt = _rat_to_f64(lo)
-    var xh_opt = _rat_to_f64(hi)
+    var xl_opt = rational_to_f64(lo)
+    var xh_opt = rational_to_f64(hi)
     if not xl_opt or not xh_opt:
         return 0
     var x_lo = xl_opt.value()
@@ -327,7 +259,7 @@ def _eval_coeffs_interval_f64(coeffs: List[Rational], lo: Rational, hi: Rational
     var dx_hi = abs(x_hi) * 1.0e-12 + 1.0e-300
     x_lo -= dx_lo
     x_hi += dx_hi
-    var ct_opt = _rat_to_f64(coeffs[n - 1])
+    var ct_opt = rational_to_f64(coeffs[n - 1])
     if not ct_opt:
         return 0
     var ct = ct_opt.value()
@@ -339,6 +271,8 @@ def _eval_coeffs_interval_f64(coeffs: List[Rational], lo: Rational, hi: Rational
         var p2 = acc_lo * x_hi
         var p3 = acc_hi * x_lo
         var p4 = acc_hi * x_hi
+        if isnan(p1) or isnan(p2) or isnan(p3) or isnan(p4):
+            return 0
         var m_lo = p1
         if p2 < m_lo:
             m_lo = p2
@@ -353,7 +287,7 @@ def _eval_coeffs_interval_f64(coeffs: List[Rational], lo: Rational, hi: Rational
             m_hi = p3
         if p4 > m_hi:
             m_hi = p4
-        var ci_opt = _rat_to_f64(coeffs[i])
+        var ci_opt = rational_to_f64(coeffs[i])
         if not ci_opt or isnan(m_lo) or isinf(m_lo) or isnan(m_hi) or isinf(m_hi):
             return 0
         var ci = ci_opt.value()
@@ -369,6 +303,59 @@ def _eval_coeffs_interval_f64(coeffs: List[Rational], lo: Rational, hi: Rational
     if acc_hi < 0.0:
         return -1
     return 0
+
+
+def _strict_midpoint_between(
+    left: RealAlgebraic,
+    right: RealAlgebraic,
+    mut budget: Budget,
+) raises -> Optional[Rational]:
+    """Find a rational strictly in `(left, right)` given `left < right`.
+
+    `poly_mojo`'s `algebraic_compare` guarantees only `cmp.left.high <= cmp.right.low`, not
+    strict `<`. When `cmp.left.high == cmp.right.low` (touching isolating-interval boundary),
+    bisect toward the shared boundary using exact `algebraic_compare` until a rational falls
+    strictly inside `(left, right)`. Returns `None` only if the safety cap is exceeded.
+    """
+    var a_hi = left.high.value
+    var b_lo = right.low.value
+    if a_hi < b_lo:
+        return (a_hi + b_lo) / Rational(2)
+
+    var cmp = algebraic_compare(left, right, budget)
+    var cur_l = cmp.left.copy()
+    var cur_r = cmp.right.copy()
+    if cur_l.high.value < cur_r.low.value:
+        return (cur_l.high.value + cur_r.low.value) / Rational(2)
+
+    var bd = cur_l.high.value
+    if not cur_l.rational:
+        var lo = cur_l.low.value
+        for _ in range(256):
+            if lo >= bd:
+                break
+            var m = (lo + bd) / Rational(2)
+            var cm = algebraic_compare(cur_l, real_rational(QQ(m), budget), budget)
+            if cm.relation < 0:
+                return m
+            if cm.relation == 0:
+                return (m + bd) / Rational(2)
+            lo = m
+            cur_l = cm.left.copy()
+    elif not cur_r.rational:
+        var hi = cur_r.high.value
+        for _ in range(256):
+            if bd >= hi:
+                break
+            var m = (bd + hi) / Rational(2)
+            var cm = algebraic_compare(real_rational(QQ(m), budget), cur_r, budget)
+            if cm.relation < 0:
+                return m
+            if cm.relation == 0:
+                return (bd + m) / Rational(2)
+            hi = m
+            cur_r = cm.right.copy()
+    return None
 
 
 def _decide_univar_poly_mojo_impl(
@@ -448,14 +435,10 @@ def _decide_univar_poly_mojo_impl(
                 if _in_box(rv, has_lo, lo_val, lo_strict, has_hi, hi_val, hi_strict):
                     rat_samples.append(rv)
             if i + 1 < len(uniq_roots):
-                var a_hi = uniq_roots[i].high.value
-                var b_lo = uniq_roots[i + 1].low.value
-                var mid: Rational
-                if a_hi < b_lo:
-                    mid = (a_hi + b_lo) / Rational(2)
-                else:
-                    var cmp = algebraic_compare(uniq_roots[i], uniq_roots[i + 1], budget)
-                    mid = (cmp.left.high.value + cmp.right.low.value) / Rational(2)
+                var mid_opt = _strict_midpoint_between(uniq_roots[i], uniq_roots[i + 1], budget)
+                if not mid_opt:
+                    return (CAD_UNKNOWN, None)
+                var mid = mid_opt.take()
                 if _in_box(mid, has_lo, lo_val, lo_strict, has_hi, hi_val, hi_strict):
                     rat_samples.append(mid)
 
@@ -571,7 +554,7 @@ def decide_univariate_rcf(
             if not rf_opt:
                 return (CAD_UNKNOWN, None)
             var rf = rf_opt.take()
-            if not rf.den.is_const():
+            if len(rf.guards) > 0 or not rf.den.is_const():
                 return (CAD_UNKNOWN, None)
             var dv = rf.den.const_val()
             if dv.sign() == 0:
@@ -642,30 +625,6 @@ def decide_univariate_rcf(
 # ---- Phase C Gap 19: Nonlinear Branch-and-Prune Multivariate ICP (`IntvlsFP.sml`) ----
 
 
-def _int_to_f64(a: Integer) -> Optional[Float64]:
-    try:
-        return Float64(Int(a))
-    except:
-        try:
-            var v = Float64(String(a))
-            if isnan(v) or isinf(v):
-                return None
-            return v
-        except:
-            return None
-
-
-def _rat_to_f64(r: Rational) -> Optional[Float64]:
-    var nf = _int_to_f64(r.numerator())
-    var df = _int_to_f64(r.denominator())
-    if not nf or not df or df.value() == 0.0:
-        return None
-    var v = nf.value() / df.value()
-    if isnan(v) or isinf(v):
-        return None
-    return v
-
-
 def _f64_iv_add(a: Tuple[Float64, Float64], b: Tuple[Float64, Float64]) -> Tuple[Float64, Float64]:
     var lo = a[0] + b[0]
     var hi = a[1] + b[1]
@@ -678,6 +637,9 @@ def _f64_iv_mul(a: Tuple[Float64, Float64], b: Tuple[Float64, Float64]) -> Tuple
     var p2 = a[0] * b[1]
     var p3 = a[1] * b[0]
     var p4 = a[1] * b[1]
+    if isnan(p1) or isnan(p2) or isnan(p3) or isnan(p4):
+        var nan_v = p1 if isnan(p1) else (p2 if isnan(p2) else (p3 if isnan(p3) else p4))
+        return (nan_v, nan_v)
     var lo = p1
     if p2 < lo:
         lo = p2
@@ -702,6 +664,8 @@ def _f64_iv_pow(a: Tuple[Float64, Float64], exp: Int) -> Tuple[Float64, Float64]
     if exp == 1:
         return a
     if exp == 2:
+        if isnan(a[0]) or isnan(a[1]):
+            return (a[0] + a[1], a[0] + a[1])
         var s0 = a[0] * a[0]
         var s1 = a[1] * a[1]
         var hi = s0 if s0 > s1 else s1
@@ -721,36 +685,6 @@ def _f64_iv_pow(a: Tuple[Float64, Float64], exp: Int) -> Tuple[Float64, Float64]
         e >>= 1
         if e > 0:
             cur = _f64_iv_mul(cur, cur)
-    return acc
-
-
-def _eval_spoly_f64_iv(
-    p: SPoly,
-    var_ivs: Dict[TermId, Tuple[Float64, Float64]],
-) -> Optional[Tuple[Float64, Float64]]:
-    """Sound outward-rounded Float64 interval enclosure of multivariate `SPoly` over `var_ivs`."""
-    var acc: Tuple[Float64, Float64] = (0.0, 0.0)
-    for ti in range(len(p.terms)):
-        ref t = p.terms[ti]
-        var cf_opt = _rat_to_f64(t.coeff)
-        if not cf_opt:
-            return None
-        var cf = cf_opt.value()
-        var dc = abs(cf) * 1.0e-12 + 1.0e-300
-        var term_iv: Tuple[Float64, Float64] = (cf - dc, cf + dc)
-        for fi in range(len(t.mono.factors)):
-            var aid = t.mono.factors[fi].atom
-            var ex = t.mono.factors[fi].exp
-            var iv_opt = var_ivs.get(aid)
-            if not iv_opt:
-                return None
-            var pw = _f64_iv_pow(iv_opt.value(), ex)
-            term_iv = _f64_iv_mul(term_iv, pw)
-            if isnan(term_iv[0]) or isinf(term_iv[0]) or isnan(term_iv[1]) or isinf(term_iv[1]):
-                return None
-        acc = _f64_iv_add(acc, term_iv)
-        if isnan(acc[0]) or isinf(acc[0]) or isnan(acc[1]) or isinf(acc[1]):
-            return None
     return acc
 
 
@@ -795,19 +729,6 @@ struct _MultiLit(Copyable, Movable):
         self.negated = copy.negated
 
 
-def _bap_lit_provably_false(lit: _MultiLit, iv: Tuple[Float64, Float64]) -> Bool:
-    if lit.sym == SYM_LE:
-        if not lit.negated:
-            return iv[0] > 0.0
-        else:
-            return iv[1] <= 0.0
-    else:
-        if not lit.negated:
-            return iv[0] > 0.0 or iv[1] < 0.0
-        else:
-            return iv[0] == 0.0 and iv[1] == 0.0
-
-
 struct _F64Term(Copyable, Movable):
     var c_lo: Float64
     var c_hi: Float64
@@ -847,7 +768,7 @@ def _compile_f64_lit(lit: _MultiLit, tid_to_idx: Dict[TermId, Int]) -> Optional[
     var terms = List[_F64Term](capacity=len(lit.poly.terms))
     for ti in range(len(lit.poly.terms)):
         ref t = lit.poly.terms[ti]
-        var cf_opt = _rat_to_f64(t.coeff)
+        var cf_opt = rational_to_f64(t.coeff)
         if not cf_opt:
             return None
         var cf = cf_opt.value()
@@ -898,21 +819,74 @@ def _f64_lit_provably_false(flit: _F64Lit, iv: Tuple[Float64, Float64]) -> Bool:
             return iv[0] == 0.0 and iv[1] == 0.0
 
 
+def _f64_to_exact_rat(x: Float64) raises -> Optional[Rational]:
+    """Convert any finite IEEE-754 binary64 `Float64` to its exact `Rational` value (zero rounding)."""
+    if isnan(x) or isinf(x):
+        return None
+    if x == 0.0:
+        return Rational(0)
+    var neg = x < 0.0
+    var v = -x if neg else x
+    var exp2 = 0
+    var two52 = Float64(Int64(1) << 52)
+    var two53 = Float64(Int64(1) << 53)
+    while v >= two53:
+        v *= 0.5
+        exp2 += 1
+    while v < two52:
+        v *= 2.0
+        exp2 -= 1
+    var mant = Integer(Int64(v))
+    if neg:
+        mant = -mant
+    if exp2 >= 0:
+        var p = Integer(1)
+        var b = Integer(2)
+        var e = exp2
+        while e > 0:
+            if (e & 1) != 0:
+                p = p * b
+            e >>= 1
+            if e > 0:
+                b = b * b
+        return Rational(mant * p, Integer(1))
+    var p = Integer(1)
+    var b = Integer(2)
+    var e = -exp2
+    while e > 0:
+        if (e & 1) != 0:
+            p = p * b
+        e >>= 1
+        if e > 0:
+            b = b * b
+    return Rational(mant, p)
+
+
 def _compact_rat_in_iv(lo: Float64, hi: Float64) raises -> Optional[Rational]:
-    """Pick the simplest dyadic rational near midpoint strictly inside `[lo, hi]`."""
-    var mf = 0.5 * (lo + hi)
+    """Pick a simple dyadic rational (or exact midpoint rational) guaranteed inside `[lo, hi]`."""
+    if isnan(lo) or isnan(hi) or isinf(lo) or isinf(hi) or lo > hi:
+        return None
+    var mf = lo + 0.5 * (hi - lo)
     if isnan(mf) or isinf(mf):
         return None
-    var dens: List[Int] = [1, 4, 16, 64, 256, 4096, 1048576]
+    var lo_r_opt = _f64_to_exact_rat(lo)
+    var hi_r_opt = _f64_to_exact_rat(hi)
+    if not lo_r_opt or not hi_r_opt:
+        return None
+    var lo_r = lo_r_opt.take()
+    var hi_r = hi_r_opt.take()
+    var dens: List[Int64] = [1, 4, 16, 64, 256, 4096, 1048576, 16777216, 268435456]
+    var abs_mf = -mf if mf < 0.0 else mf
     for di in range(len(dens)):
         var d = dens[di]
         var df = Float64(d)
-        var s = Int(mf * df + (0.5 if mf >= 0.0 else -0.5))
-        var v = Float64(s) / df
-        if v >= lo and v <= hi:
-            return Rational(Integer(s), Integer(d))
-    var scaled = Int(mf * 1048576.0)
-    return Rational(Integer(scaled), Integer(1048576))
+        if abs_mf * df >= 1.0e15:
+            break
+        var s = Int64(mf * df + (0.5 if mf >= 0.0 else -0.5))
+        var cand = Rational(Integer(s), Integer(d))
+        if cand >= lo_r and cand <= hi_r:
+            return cand
+    return _f64_to_exact_rat(mf)
 
 
 def _try_exact_mid_sat(
@@ -994,7 +968,7 @@ def bap_multivar_icp(
             if not rf_opt:
                 return (CAD_UNKNOWN, None)
             var rf = rf_opt.take()
-            if not rf.den.is_const() or rf.den.const_val().sign() == 0:
+            if len(rf.guards) > 0 or not rf.den.is_const() or rf.den.const_val().sign() == 0:
                 return (CAD_UNKNOWN, None)
             var dv = rf.den.const_val()
             var poly = rf.num.copy()
@@ -1017,16 +991,20 @@ def bap_multivar_icp(
     var root_lo = List[Float64](capacity=d)
     var root_hi = List[Float64](capacity=d)
     for i in range(d):
-        var fl_opt = _rat_to_f64(init_lo[i])
-        var fh_opt = _rat_to_f64(init_hi[i])
+        var fl_opt = rational_to_f64(init_lo[i])
+        var fh_opt = rational_to_f64(init_hi[i])
         if not fl_opt or not fh_opt:
             return (CAD_UNKNOWN, None)
         var fl = fl_opt.value()
         var fh = fh_opt.value()
         var el = abs(fl) * 1.0e-12 + 1.0e-300
         var eh = abs(fh) * 1.0e-12 + 1.0e-300
-        root_lo.append(fl - el)
-        root_hi.append(fh + eh)
+        var rlo = fl - el
+        var rhi = fh + eh
+        if isnan(rlo) or isinf(rlo) or isnan(rhi) or isinf(rhi) or rlo > rhi:
+            return (CAD_UNKNOWN, None)
+        root_lo.append(rlo)
+        root_hi.append(rhi)
 
     # Probe exact rational root midpoint first (fast SAT exit when non-equality query is SAT!).
     if not has_eq:
@@ -1104,7 +1082,7 @@ def bap_multivar_icp(
             return (CAD_UNKNOWN, None)
 
         var mid = 0.5 * (blo[split_dim] + bhi[split_dim])
-        if mid <= blo[split_dim] or mid >= bhi[split_dim]:
+        if isnan(mid) or isinf(mid) or mid <= blo[split_dim] or mid >= bhi[split_dim]:
             return (CAD_UNKNOWN, None)
         var left_hi = bhi.copy()
         left_hi[split_dim] = mid

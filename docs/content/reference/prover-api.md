@@ -32,12 +32,22 @@ Tuning options for `Prover` (clause limits, RCF timeouts, axiom tier, splitting,
 | `use_splitting` | `Bool` | Enable case splitting on ground clauses with 2+ non-algebraic literals |
 | `use_algebraic_subsumption` | `Bool` | Drop clauses algebraically implied by active polynomial facts |
 | `use_preflight_refute` | `Bool` | Run fast numerical counterexample sampling before saturation |
-| `optimize_proof` | `Bool` | Minimize unsat-core premises to keep proof cones compact |
+| `optimize_proof` | `Bool` | Minimize unsat-core premises post-hoc to keep proof cones compact |
 | `trace` | `Bool` | Print diagnostic trace lines during saturation (default `False`) |
+| `use_sos` | `Bool` | Hard-enforce set-of-support restriction (`False` = soft 2× weight penalty, matching Original MetiTarski) |
+| `max_run_outside_sos` | `Int` | Maximum consecutive non-SOS given clauses before switching focus (default `150`) |
+| `rerun_high_max_alg` | `Bool` | Retry in-place with `max_alg_clause_syms = 1001` preserving level-0 clauses on exhaustion |
+| `quick_alg_simp` | `Bool` | Use fast bounded RCF queries during algebraic literal deletion and subsumption |
+| `use_quotient_zero_split` | `Bool` | Enable direct ground quotient sign-splitting rule |
+| `use_sturm_deduce` | `Bool` | Enable Sturm-based special-function bound deduction on nonlinear literals |
+| `max_weight` | `Float64` | — |
+| `faithful_nonground_arith` | `Bool` | — |
+| `skip_piecewise_eq_split` | `Bool` | — |
 
 | Method | Signature | Description |
 |---|---|---|
-| `__init__` | `__init__(max_given: Int = 500, max_clauses: Int = 4000, max_alg_clause_syms: Int = 120, rcf_rlimit: Int = 100_000, rcf_tlimit_ms: Int = 250, time_limit_ms: Int = 0, axiom_tier: Int = 0, max_split_depth: Int = 10, use_splitting: Bool = True, use_algebraic_subsumption: Bool = True, use_preflight_refute: Bool = True, optimize_proof: Bool = True, trace: Bool = False)` | Construct a prover configuration with explicit or default limits. |
+| `__init__` | `__init__(max_given: Int = 500, max_clauses: Int = 4000, max_alg_clause_syms: Int = 120, rcf_rlimit: Int = 100_000, rcf_tlimit_ms: Int = 250, time_limit_ms: Int = 0, axiom_tier: Int = 0, max_split_depth: Int = 100, use_splitting: Bool = True, use_algebraic_subsumption: Bool = True, use_preflight_refute: Bool = True, optimize_proof: Bool = True, trace: Bool = False, use_sos: Bool = False, max_run_outside_sos: Int = 150, rerun_high_max_alg: Bool = True, quick_alg_simp: Bool = True, use_quotient_zero_split: Bool = True, use_sturm_deduce: Bool = True, max_weight: Float64 = DEFAULT_MAX_WEIGHT, faithful_nonground_arith: Bool = False, skip_piecewise_eq_split: Bool = True)` | Construct a prover configuration with explicit or default limits. |
+| `faithful` | `faithful(max_given: Int = 500, max_clauses: Int = 4000, time_limit_ms: Int = 0, rcf_tlimit_ms: Int = 250) -> ProverConfig` | Preset matching Original MetiTarski 2.4 semantics (disables Mojo-only extensions `quick_alg_simp`, `use_quotient_zero_split`, `use_sturm_deduce`, `use_preflight_refute`, enables `faithful_nonground_arith`, and uses `DEFAULT_MAX_WEIGHT = 2000.0`). |
 
 ### `ProveResult` { #proveresult .api-name }
 
@@ -119,7 +129,7 @@ Two-stage MetiTarski search: fast Tier-0 pass followed by extended Tier-1 + Spli
 
 ### `ParsedProblem` { #parsedproblem .api-name }
 
-Complete parsed MetiTarski TPTP problem including included `.ax` & inline `cnf` axioms.
+Complete parsed MetiTarski TPTP/SMT-LIB2 problem including included `.ax` axioms and warnings.
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -127,6 +137,8 @@ Complete parsed MetiTarski TPTP problem including included `.ax` & inline `cnf` 
 | `goal_clauses` | `List[List[Literal]]` | Negated conjecture lowered into CNF clauses |
 | `axioms` | `List[AxiomDef]` | Axioms loaded from `include('Axioms/...')` and inline `cnf`/`fof` axioms |
 | `has_explicit_axioms` | `Bool` | `True` when the file included or defined explicit axioms |
+| `warnings` | `List[String]` | Non-fatal parser warnings (e.g. missing axiom `include(...)` files) |
+| `subgoal_clauses` | `List[List[List[Literal]]]` | Independent subgoal CNF clause lists produced by `split_goal_formula` (`Tptp.sml:1601`). Empty when the conjecture did not split into multiple independent subgoals. |
 
 ### `parse_tptp_conjecture` { #parse_tptp_conjecture .api-name }
 
@@ -136,12 +148,14 @@ Complete parsed MetiTarski TPTP problem including included `.ax` & inline `cnf` 
 def parse_tptp_conjecture(
     mut arena: TermArena,
     src: String,
+    reject_free_fof_vars: Bool = True,
+    expand_lgen: Bool = True,
 ) raises -> Tuple[String, List[List[Literal]]]
 ```
 
 </div>
 
-Parse an in-memory MetiTarski TPTP conjecture string (backward-compatible helper).
+Parse an in-memory MetiTarski TPTP conjecture string (rejects free FOF variables by default).
 
 ### `parse_tptp_file` { #parse_tptp_file .api-name }
 
@@ -152,12 +166,104 @@ def parse_tptp_file(
     mut arena: TermArena,
     path: String,
     tptp_root: String = "",
+    reject_free_fof_vars: Bool = True,
+    expand_lgen: Bool = True,
 ) raises -> ParsedProblem
 ```
 
 </div>
 
 Faithfully parse a MetiTarski `.tptp` file along with all its `include('Axioms/...')` & inline `cnf` axioms.
+
+### `parse_smt2_file` { #parse_smt2_file .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def parse_smt2_file(
+    mut arena: TermArena,
+    path: String,
+    tptp_root: String = "",
+    expand_lgen: Bool = True,
+) raises -> ParsedProblem
+```
+
+</div>
+
+Read and parse an SMT-LIB2 `.smt2` file, loading any MetiTarski `(set-option includes (...))`
+axiom files (`SMTLIB.sml:138-142`) and running missing-include/unknown-function warnings.
+
+<details class="api-overloads" markdown="1">
+<summary>1 additional overload</summary>
+
+```mojo
+def parse_smt2_file(mut arena: TermArena, path: String) raises -> ParsedProblem
+```
+
+</details>
+
+### `format_tstp_proof` { #format_tstp_proof .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def format_tstp_proof(
+    arena: TermArena,
+    problem_name: String,
+    proof: MTProof,
+    proof_root: ProofId,
+) -> String
+```
+
+</div>
+
+Format an `MTProof` refutation cone in standard TSTP CNFRefutation syntax (`--tstp`).
+
+### `parse_smt2_conjecture_with_includes` { #parse_smt2_conjecture_with_includes .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def parse_smt2_conjecture_with_includes(
+    mut arena: TermArena,
+    src: String,
+    name: String = "smt2_problem",
+) raises -> Tuple[ParsedProblem, List[String]]
+```
+
+</div>
+
+Parse an SMT-LIB2 (`.smt2`) real-arithmetic problem into negated-goal CNF clauses,
+also collecting any MetiTarski `(set-option includes (f1 f2 ...))` axiom-include paths
+(`SMTLIB.sml:138-142`).
+
+### `parse_smt2_conjecture` { #parse_smt2_conjecture .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def parse_smt2_conjecture(
+    mut arena: TermArena,
+    src: String,
+    name: String = "smt2_problem",
+) raises -> ParsedProblem
+```
+
+</div>
+
+Parse an SMT-LIB2 (`.smt2`) real-arithmetic problem into negated-goal CNF clauses.
+
+### `format_smt2_clauses` { #format_smt2_clauses .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def format_smt2_clauses(arena: TermArena, clauses: List[List[Literal]]) -> String
+```
+
+</div>
+
+Serialize CNF clauses (negated conjecture) into a round-trippable SMT-LIB2 `.smt2` script.
 
 ## Term arena & symbols { #term-arena-and-symbols }
 
@@ -199,6 +305,7 @@ Hash-consed storage for all terms, symbols, and exact rational constants.
 | `__init__` | `__init__() raises` | Create a fresh arena pre-populated with all built-in `SYM_*` symbols. |
 | `intern_sym` | `intern_sym(name: String, is_skolem: Bool = False) -> SymId` | Look up or register a symbol by name. |
 | `is_skolem_sym` | `is_skolem_sym(sym: SymId) -> Bool` | Return `True` if `sym` was registered as a Skolem constant. |
+| `fresh_skolem_fn` | `fresh_skolem_fn(hint: String = "x") -> SymId` | Register a fresh Skolem symbol (constant or function) `sko_<hint>_<id>`. |
 | `fresh_skolem` | `fresh_skolem(hint: String = "x") -> TermId` | Create a fresh ground 0-ary Skolem constant. |
 | `intern_var` | `intern_var(name: String) -> VarId` | Look up or register a named variable. |
 | `fresh_var` | `fresh_var() -> VarId` | Allocate a fresh unnamed variable ID. |
@@ -227,9 +334,16 @@ Hash-consed storage for all terms, symbols, and exact rational constants.
 | `occurs` | `occurs(v: VarId, tid: TermId, subst: Subst) -> Bool` | Iterative occurs check: does `v` occur in `tid` under `subst`? |
 | `deref` | `deref(tid: TermId, subst: Subst) -> TermId` | Follow variable chains in `subst` iteratively. |
 | `apply_subst` | `apply_subst(tid: TermId, subst: Subst) -> TermId` | Iterative memoized substitution application with cycle guard. |
+| `apply_match_subst` | `apply_match_subst(tid: TermId, subst: Subst) -> TermId` | Iterative single-pass simultaneous substitution for `match_term` results. |
 | `unify` | `unify(a: TermId, b: TermId, mut subst: Subst) -> Bool` | Iterative first-order Robinson unification extending `subst` in-place (on failure, caller discards). |
 | `match_term` | `match_term(pat: TermId, target: TermId, mut subst: Subst) -> Bool` | Iterative one-way matching: find `subst` such that `apply_subst(pat, subst) == target`. |
 | `format_term` | `format_term(tid: TermId) -> String` | Iterative pretty-printer for debugging and TSTP proof output. |
+| `has_skolem_const` | `has_skolem_const(tid: TermId) -> Bool` | Iterative memoized check: True iff `tid` contains at least one 0-ary Skolem constant. |
+| `collect_ground_syms` | `collect_ground_syms(tid: TermId, mut out: Dict[SymId, Bool])` | Iterative memoized collection of all 0-ary constant/Skolem `SymId`s occurring in `tid`. |
+| `collect_nonvar_subterms` | `collect_nonvar_subterms(root: TermId) -> List[TermId]` | Iterative collection of all distinct non-variable application subterms of `root`. |
+| `collect_nonvar_paths` | `collect_nonvar_paths(atom: TermId, max_paths: Int = 4096) -> List[Tuple[List[Int], TermId]]` | Iterative preorder collection of non-variable term occurrences `(path, subterm)` strictly inside `atom`'s arguments (matching `Literal.nonVarTypedSubterms`), capped at `max_paths` so heavily shared DAGs cannot blow up exponentially. |
+| `replace_subterm` | `replace_subterm(root: TermId, target: TermId, repl: TermId) -> TermId` | Iterative subterm replacement (`target -> repl`) inside `root`. |
+| `replace_at_path` | `replace_at_path(root: TermId, path: List[Int], repl: TermId) -> TermId` | Iterative single-occurrence subterm replacement at exact tree `path` inside `root`. |
 
 | Function | Signature | Description |
 |---|---|---|
@@ -254,7 +368,7 @@ A signed atomic formula (`atom` is an APP with predicate `<=`, `=`, or `lgen`).
 | `__ne__` | `__ne__(other: Self) -> Bool` | Negation of `__eq__`. |
 | `key_lt` | `key_lt(other: Self) -> Bool` | Canonical ordering key used when sorting clause literals. |
 | `is_ground` | `is_ground(arena: TermArena) -> Bool` | Return `True` if the literal's atom contains no free variables. |
-| `is_algebraic` | `is_algebraic(arena: TermArena) -> Bool` | True if the literal is a ground polynomial inequality/equality (no special fns, no division, no lgen). |
+| `is_algebraic` | `is_algebraic(arena: TermArena, ground_only: Bool = True) -> Bool` | True if the literal is a polynomial inequality/equality (no special fns, no division, no lgen). |
 
 ### `Clause` { #clause .api-name }
 
@@ -276,7 +390,7 @@ A disjunction of literals with split labels, SOS flag, and proof reference.
 | `is_empty` | `is_empty() -> Bool` | Return `True` if this is the empty clause (`$false`). |
 | `is_unit` | `is_unit() -> Bool` | Return `True` if this clause has exactly one literal. |
 | `is_ground` | `is_ground(arena: TermArena) -> Bool` | Return `True` if every literal in this clause is ground. |
-| `is_algebraic` | `is_algebraic(arena: TermArena) -> Bool` | Return `True` if every literal is a ground polynomial inequality/equality. |
+| `is_algebraic` | `is_algebraic(arena: TermArena, ground_only: Bool = True) -> Bool` | Return `True` if every literal is a ground polynomial inequality/equality. |
 | `symbol_count` | `symbol_count(arena: TermArena) -> Int` | Total term-node size across all literals in this clause. |
 | `canonical_key` | `canonical_key() -> String` | Stable string key for deduplicating clauses. |
 | `format` | `format(arena: TermArena) -> String` | Format this clause into a readable string. |
@@ -305,14 +419,19 @@ Compact refutation proof DAG recorded during saturation.
 |---|---|---|
 | `__init__` | `__init__()` | Create an empty append-only proof DAG. |
 | `record` | `record(rule: UInt8, lits: List[Literal], var parents: List[ProofId], note: String = "") -> ProofId` | Append a proof step and return its assigned `ProofId`. |
-| `extract_cone` | `extract_cone(root: ProofId) -> List[ProofStep]` | Extract only the reachable proof steps in topological order (parents before children). |
+| `extract_cone` | `extract_cone(root: ProofId) -> List[ProofStep]` | Extract only the reachable proof steps in topological order (parents before children), using 3-color cycle detection so cyclic proof DAGs never infinite-loop. |
 
 | Function | Signature | Description |
 |---|---|---|
+| `term_head_tag` | `term_head_tag(arena: TermArena, tid: TermId) -> Int` | Return top-symbol discrimination tag (`HEAD_ANY` for var, `HEAD_RAT` for rat, else `SymId`). |
+| `lit_bucket_key` | `lit_bucket_key(negated: Bool, pred_sym: Int, h0: Int, h1: Int) -> String` | Discrimination bucket key `(polarity, predicate_sym, lhs_head, rhs_head)`. |
+| `inf_rule_name` | `inf_rule_name(rule: UInt8) -> String` | Human-readable and TSTP-compatible name for an `INF_*` proof rule tag. |
 | `sort_and_dedup_lits` | `sort_and_dedup_lits(var lits: List[Literal]) -> Tuple[List[Literal], Bool]` | Sort literals canonically, deduplicate, and return `(lits, is_propositional_tautology)`. |
+| `simplify_clause_eq_rules` | `simplify_clause_eq_rules(arena: TermArena, var lits: List[Literal]) -> Tuple[List[Literal], Bool]` | MetiTarski `Rule.sml:498-528, 560-569` `isTautology` + `removeIrrefl` + `removeSym`: - Detects reflexive tautology `t = t | C` and symmetric tautology `x = y | ~(y = x) | C`. - Removes irreflexive literals `~(t = t)`. - Deterministically collapses symmetric equality duplicates `x = y | y = x` and `~(x = y) | ~(y = x)` regardless of input literal order (canonical sort first). - Returns `(sorted_deduped_lits, is_tautology)`. |
+| `expand_abbrevs_one_step` | `expand_abbrevs_one_step(mut arena: TermArena, lits: List[Literal]) -> Optional[List[Literal]]` | MetiTarski `Rule.sml:531-554` `expandAbbrevs`: if `lits` contains `~(V = t)` or `~(t = V)` where `V` is a variable not occurring in `t`, substitute `V -> t` across the clause and drop `~(V = t)`. |
 | `merge_labels` | `merge_labels(a: List[Int32], b: List[Int32]) -> List[Int32]` | Return sorted deduplicated union of two split-label lists. |
 | `rename_clause_apart` | `rename_clause_apart(mut arena: TermArena, c: Clause) -> List[Literal]` | Rename all variables in `c` to fresh variables for safe resolution/paramodulation. |
-| `clause_subsumes` | `clause_subsumes(arena: TermArena, subsumer: Clause, target: Clause) -> Bool` | Iterative syntactic subsumption: does `subsumer` subsume `target` (ignoring labels)? |
+| `clause_subsumes` | `clause_subsumes(arena: TermArena, subsumer: Clause, target: Clause) -> Bool` | Iterative syntactic subsumption with equality symmetry (`Subsume.sml:28-35` `clauseSym`): does `subsumer` subsume `target` (ignoring labels)? |
 
 ## Status and inference constants { #status-and-inference-constants }
 

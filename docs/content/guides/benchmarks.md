@@ -1,8 +1,8 @@
 # Benchmarks
 
-We evaluate MetiTarski Mojo on the standard **885-problem** MetiTarski 2.4 TPTP
-benchmark suite using a 10-second per-problem timeout and a 1,000 ms per-query
-Z3 limit:
+We evaluate MetiTarski Mojo on the standard **885-problem**
+[MetiTarski 2.4](https://www.cl.cam.ac.uk/~lp15/papers/Arith/) TPTP benchmark
+suite using a 10-second per-problem timeout and a 1,000 ms per-query Z3 limit:
 
 ```sh
 pixi run build-bench

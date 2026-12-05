@@ -1,8 +1,9 @@
 # MetiTarski Mojo
 
-MetiTarski Mojo is an automatic theorem prover for real-valued inequalities
-involving special functions like `exp`, `ln`, `sin`, `cos`, `arctan`, `sqrt`,
-and `abs`. It is written in Mojo 1.2 and runs everything in memory, without
+MetiTarski Mojo is a native Mojo 1.2 implementation of
+[MetiTarski](https://www.cl.cam.ac.uk/~lp15/papers/Arith/), an automatic theorem
+prover for real-valued inequalities involving special functions like `exp`, `ln`,
+`sin`, `cos`, `arctan`, `sqrt`, and `abs`. Everything runs in memory, without
 spawning external solver processes.
 
 Given an inequality, the prover replaces transcendental functions with verified

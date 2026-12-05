@@ -9,6 +9,21 @@ from .term import (
     SYM_ABS, SYM_EQ,
 )
 from .clause import Clause, ClauseId
+from .split_stack import empty_labels_better
+
+
+def _add_term_occurrences(
+    mut occurrences: Dict[Tuple[TermId, Int], Int],
+    mut stack: List[Tuple[TermId, Int]],
+    tid: TermId,
+    depth: Int,
+    count: Int,
+):
+    var key = (tid, depth)
+    var previous = occurrences.get(key).or_else(0)
+    occurrences[key] = previous + count
+    if previous == 0:
+        stack.append(key)
 
 
 def _clause_typed_symbols_and_vars(arena: TermArena, c: Clause) -> Tuple[Int, Int]:
@@ -31,22 +46,24 @@ def _clause_typed_symbols_and_vars(arena: TermArena, c: Clause) -> Tuple[Int, In
         var aarity = Int(anode.arity)
         for ai in range(aarity):
             var term_vars = Dict[VarId, Bool]()
+            var occurrences = Dict[Tuple[TermId, Int], Int]()
             var stack = List[Tuple[TermId, Int]]()
-            stack.append((arena.arg_pool[astart + ai], 1))
+            var root = arena.arg_pool[astart + ai]
+            occurrences[(root, 1)] = 1
+            stack.append((root, 1))
             while len(stack) > 0:
                 var item = stack.pop()
                 var cur = item[0]
                 var depth = item[1]
+                var count = occurrences.get(item).or_else(0)
+                _ = occurrences.pop(item, 0)
                 ref node = arena.nodes[Int(cur)]
                 if node.kind == KIND_VAR:
                     clause_vars[node.data] = True
-                    if node.data in term_vars:
-                        total += 10
-                    else:
-                        term_vars[node.data] = True
-                        total += 450
+                    term_vars[node.data] = True
+                    total += 10 * count
                 elif node.kind == KIND_RAT:
-                    total += 1
+                    total += count
                 else:
                     var sym = node.sym
                     var ar = Int(node.arity)
@@ -54,50 +71,58 @@ def _clause_typed_symbols_and_vars(arena: TermArena, c: Clause) -> Tuple[Int, In
                         continue
                     var start = Int(node.data)
                     if sym == SYM_ADD or sym == SYM_SUB or sym == SYM_NEG:
-                        total += 7
+                        total += 7 * count
                         for i in range(ar):
-                            stack.append((arena.arg_pool[start + i], depth))
+                            _add_term_occurrences(occurrences, stack, arena.arg_pool[start + i], depth, count)
                     elif sym == SYM_MUL:
-                        total += 12
+                        total += 12 * count
                         for i in range(ar):
-                            stack.append((arena.arg_pool[start + i], depth + 1))
+                            _add_term_occurrences(occurrences, stack, arena.arg_pool[start + i], depth + 1, count)
                     elif sym == SYM_POW and ar == 2:
-                        total += 7
-                        stack.append((arena.arg_pool[start], depth + 1))
-                        stack.append((arena.arg_pool[start + 1], depth))
+                        total += 7 * count
+                        _add_term_occurrences(occurrences, stack, arena.arg_pool[start], depth + 1, count)
+                        _add_term_occurrences(occurrences, stack, arena.arg_pool[start + 1], depth, count)
                     elif sym == SYM_DIV:
-                        total += 25
+                        total += 25 * count
                         for i in range(ar):
-                            stack.append((arena.arg_pool[start + i], depth))
+                            _add_term_occurrences(occurrences, stack, arena.arg_pool[start + i], depth, count)
                     elif sym == SYM_ABS:
-                        total += 450
+                        total += 450 * count
                         for i in range(ar):
-                            stack.append((arena.arg_pool[start + i], depth))
+                            _add_term_occurrences(occurrences, stack, arena.arg_pool[start + i], depth, count)
                     else:
-                        total += 100 * depth
+                        total += 100 * depth * count
                         for i in range(ar):
-                            stack.append((arena.arg_pool[start + i], depth))
+                            _add_term_occurrences(occurrences, stack, arena.arg_pool[start + i], depth, count)
+            total += 440 * len(term_vars)
     return (total, len(clause_vars))
 
 
-def clause_priority_weight(arena: TermArena, c: Clause) -> Float64:
-    """MetiTarski 2.4 `Waiting.sml` multiplicative clause weight (smaller = popped earlier):
-      `dist * (typedSymbols / 100) * (numVars + 1)^0.4 * (numLits)^0.1 + ln(id + 2) / 10`
-      multiplied by `2.0` if not in SOS.
+comptime DEFAULT_MAX_WEIGHT: Float64 = 2000.0
+comptime DEFAULT_SOS_WEIGHT_FACTOR: Float64 = 2.0
+
+
+def clause_priority_weight(
+    arena: TermArena,
+    c: Clause,
+    sos_weight_factor: Float64 = DEFAULT_SOS_WEIGHT_FACTOR,
+) -> Float64:
+    """MetiTarski 2.4 `Waiting.sml:141-199` multiplicative clause weight (smaller = popped earlier):
+      `dist * (typedSymbols / 100) * (numVars + 1)^0.4 * (numLits)^0.1 + ln(id) / 10`
+      multiplied by `sos_weight_factor` (default `2.0`) when not in SOS.
     """
     if len(c.lits) == 0:
         return -1.0e9
     var sv = _clause_typed_symbols_and_vars(arena, c)
     var sym_w = Float64(sv[0]) / 100.0
-    if sym_w < 0.05:
-        sym_w = 0.05
     var var_w = Float64(sv[1] + 1) ** 0.4
     var lit_w = Float64(len(c.lits)) ** 0.1
-    var dist = c.distance if c.distance >= 1.0 else 1.0
-    var prio = log(Float64(Int(c.id) + 2)) / 10.0
+    var dist = c.distance if c.distance > 0.0 else 1.0
+    var cid = Int(c.id)
+    var prio = log(Float64(cid if cid >= 1 else 1)) / 10.0
     var total = dist * sym_w * var_w * lit_w + prio
     if not c.is_sos:
-        total *= 2.0
+        total *= sos_weight_factor
     return total
 
 
@@ -113,41 +138,59 @@ struct _HeapEntry(Copyable, Movable):
 
 
 struct WaitingQueue(Movable):
-    """Binary min-heap of passive clauses with immediate `empty_clause` and `priority_clauses` slots
-    (matching MetiTarski 2.4 `Waiting.sml:57-58`).
+    """Binary min-heap of passive clauses with immediate `empty_clauses` and `priority_clauses` slots
+    (matching MetiTarski 2.4 `Waiting.sml:57-58, 209`).
     """
 
     var heap: List[_HeapEntry]
     var priority_clauses: List[Clause]
-    var empty_clause: Optional[Clause]
+    var empty_clauses: List[Clause]
     var max_weight: Float64
+    var sos_weight_factor: Float64
 
-    def __init__(out self, max_weight: Float64 = 0.0):
+    def __init__(
+        out self,
+        max_weight: Float64 = DEFAULT_MAX_WEIGHT,
+        sos_weight_factor: Float64 = DEFAULT_SOS_WEIGHT_FACTOR,
+    ):
         self.heap = List[_HeapEntry]()
         self.priority_clauses = List[Clause]()
-        self.empty_clause = None
+        self.empty_clauses = List[Clause]()
         self.max_weight = max_weight
+        self.sos_weight_factor = sos_weight_factor
 
     def is_empty(self) -> Bool:
-        return (not self.empty_clause) and len(self.priority_clauses) == 0 and len(self.heap) == 0
+        return len(self.empty_clauses) == 0 and len(self.priority_clauses) == 0 and len(self.heap) == 0
 
     def size(self) -> Int:
-        return len(self.heap) + len(self.priority_clauses) + (1 if self.empty_clause else 0)
+        return len(self.heap) + len(self.priority_clauses) + len(self.empty_clauses)
+
+    def _push_empty(mut self, var c: Clause):
+        """Retain all distinct-label empty clauses (deduplicated by exact sorted label list)."""
+        for i in range(len(self.empty_clauses)):
+            ref cur = self.empty_clauses[i]
+            if len(cur.labels) == len(c.labels):
+                var same = True
+                for j in range(len(cur.labels)):
+                    if cur.labels[j] != c.labels[j]:
+                        same = False
+                        break
+                if same:
+                    return
+        self.empty_clauses.append(c^)
 
     def push_front(mut self, var c: Clause):
         """MetiTarski `Waiting.addToFrontOfQueue` (used for `split_right` after backtracking)."""
         if len(c.lits) == 0:
-            if not self.empty_clause or len(c.labels) < len(self.empty_clause.value().labels):
-                self.empty_clause = c^
+            self._push_empty(c^)
             return
         self.priority_clauses.append(c^)
 
     def push(mut self, arena: TermArena, var c: Clause, bypass_max_weight: Bool = False):
         if len(c.lits) == 0:
-            if not self.empty_clause or len(c.labels) < len(self.empty_clause.value().labels):
-                self.empty_clause = c^
+            self._push_empty(c^)
             return
-        var w = clause_priority_weight(arena, c)
+        var w = clause_priority_weight(arena, c, self.sos_weight_factor)
         if not bypass_max_weight and self.max_weight > 0.0 and w > self.max_weight:
             return
         self.heap.append(_HeapEntry(w, c^))
@@ -163,9 +206,12 @@ struct WaitingQueue(Movable):
                 break
 
     def pop(mut self) -> Optional[Clause]:
-        if self.empty_clause:
-            var res = self.empty_clause.take()
-            return res^
+        if len(self.empty_clauses) > 0:
+            var best_idx = 0
+            for i in range(1, len(self.empty_clauses)):
+                if empty_labels_better(self.empty_clauses[i].labels, self.empty_clauses[best_idx].labels):
+                    best_idx = i
+            return self.empty_clauses.pop(best_idx)
         if len(self.priority_clauses) > 0:
             return self.priority_clauses.pop()
         var n = len(self.heap)

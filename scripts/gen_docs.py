@@ -324,8 +324,14 @@ FIELD_DOCS: dict[tuple[str, str], str] = {
     ("ProverConfig", "use_splitting"): "Enable case splitting on ground clauses with 2+ non-algebraic literals",
     ("ProverConfig", "use_algebraic_subsumption"): "Drop clauses algebraically implied by active polynomial facts",
     ("ProverConfig", "use_preflight_refute"): "Run fast numerical counterexample sampling before saturation",
-    ("ProverConfig", "optimize_proof"): "Minimize unsat-core premises to keep proof cones compact",
+    ("ProverConfig", "optimize_proof"): "Minimize unsat-core premises post-hoc to keep proof cones compact",
     ("ProverConfig", "trace"): "Print diagnostic trace lines during saturation (default `False`)",
+    ("ProverConfig", "use_sos"): "Hard-enforce set-of-support restriction (`False` = soft 2× weight penalty, matching Original MetiTarski)",
+    ("ProverConfig", "max_run_outside_sos"): "Maximum consecutive non-SOS given clauses before switching focus (default `150`)",
+    ("ProverConfig", "rerun_high_max_alg"): "Retry in-place with `max_alg_clause_syms = 1001` preserving level-0 clauses on exhaustion",
+    ("ProverConfig", "quick_alg_simp"): "Use fast bounded RCF queries during algebraic literal deletion and subsumption",
+    ("ProverConfig", "use_quotient_zero_split"): "Enable direct ground quotient sign-splitting rule",
+    ("ProverConfig", "use_sturm_deduce"): "Enable Sturm-based special-function bound deduction on nonlinear literals",
     # ProveResult
     ("ProveResult", "status"): "`STATUS_PROVED`, `STATUS_EXHAUSTED`, `STATUS_LIMIT`, or `STATUS_COUNTEREXAMPLE`",
     ("ProveResult", "given_steps"): "Number of given-clause iterations executed",
@@ -340,6 +346,7 @@ FIELD_DOCS: dict[tuple[str, str], str] = {
     ("ParsedProblem", "goal_clauses"): "Negated conjecture lowered into CNF clauses",
     ("ParsedProblem", "axioms"): "Axioms loaded from `include('Axioms/...')` and inline `cnf`/`fof` axioms",
     ("ParsedProblem", "has_explicit_axioms"): "`True` when the file included or defined explicit axioms",
+    ("ParsedProblem", "warnings"): "Non-fatal parser warnings (e.g. missing axiom `include(...)` files)",
     # RCFStats
     ("RCFStats", "queries"): "Total `check_sat` queries received",
     ("RCFStats", "model_hits"): "Queries decided `RCF_SAT` in nanoseconds via cached witness models",
@@ -391,7 +398,8 @@ FIELD_DOCS: dict[tuple[str, str], str] = {
     ("RestoredClause", "proof_id"): "Proof step ID in `MTProof`",
     ("RestoredClause", "distance"): "Search priority distance",
     ("RestoredClause", "is_sos"): "`True` if the clause belongs to the set of support",
-    ("SplitFrame", "level"): "1-based split level identifier",
+    ("SplitFrame", "level"): "1-based split level identifier (odd = left branch, even = right branch)",
+    ("SplitFrame", "is_right"): "`True` for an even right-branch frame (`enterRight`)",
     ("SplitFrame", "left_lit"): "Literal assumed on the active left branch",
     ("SplitFrame", "right_lits"): "Remaining disjunction pushed when the left branch closes",
     ("SplitFrame", "parent_lits"): "Original unsplit parent clause literals",
@@ -399,15 +407,24 @@ FIELD_DOCS: dict[tuple[str, str], str] = {
     ("SplitFrame", "parent_proof_id"): "Proof step ID of the parent clause",
     ("SplitFrame", "parent_distance"): "Search priority distance of the parent clause",
     ("SplitFrame", "parent_is_sos"): "`True` if the parent clause belonged to the set of support",
+    ("SplitFrame", "leaf_marker_proof_id"): "Proof step ID that closed the paired left branch (for `rightCollapse`)",
+    ("SplitFrame", "leaf_marker_labels"): "Split labels of the left-branch refutation",
+    ("DeletedClauseEntry", "deleting_labels"): "Split labels of the clause that caused this deletion",
+    ("DeletedClauseEntry", "clause"): "Saved lower-level clause to restore if `deleting_labels` is popped",
     ("BacktrackResult", "globally_proved"): "`True` if all open branches are closed (conjecture proved)",
     ("BacktrackResult", "new_right_lits"): "Right-branch clause literals to enqueue next",
     ("BacktrackResult", "learned_neg_left"): "Negated left literal learned as a unit clause (if ground)",
     ("BacktrackResult", "new_labels"): "Split labels for the newly opened right branch",
+    ("BacktrackResult", "learn_labels"): "Split labels for the learned negated left literal",
     ("BacktrackResult", "parent_proof_id"): "Proof step ID of the parent split clause",
     ("BacktrackResult", "distance"): "Priority distance for the right-branch clause",
     ("BacktrackResult", "is_sos"): "Set-of-support flag for the right-branch clause",
     ("BacktrackResult", "deleted_levels"): "Split levels popped and invalidated by this backtrack",
     ("BacktrackResult", "restored_parents"): "Lower-level parent clauses to restore to the waiting queue",
+    ("UnforcedBacktrackResult", "did_backtrack"): "`True` if an open split frame was popped on exhaustion",
+    ("UnforcedBacktrackResult", "popped_levels"): "Split levels invalidated by the unforced backtrack",
+    ("UnforcedBacktrackResult", "popped_parent_proof_id"): "Proof ID of the popped split parent (marked no-re-split)",
+    ("UnforcedBacktrackResult", "restored_clauses"): "Saved/deleted clauses restored to `waiting`",
     # metitarski_judgment
     ("MetiTarskiEngine", "stage0_given"): "Given-clause budget for fast Tier-0 pass (default `80`)",
     ("MetiTarskiEngine", "stage1_given"): "Given-clause budget for extended Tier-1 pass (default `250`)",
@@ -537,8 +554,10 @@ HIDE_DATA_INIT = {
     "ParsedProblem",
     "ProofStep",
     "RestoredClause",
+    "DeletedClauseEntry",
     "SplitFrame",
     "BacktrackResult",
+    "UnforcedBacktrackResult",
     "EngineOutcome",
     "DomainCheckResult",
     "JudgmentRecipe",
@@ -908,6 +927,8 @@ def generate_mojo_api() -> str:
 def generate_prover_api() -> str:
     prover_m = parse_mojo_file(SRC_MT / "prover.mojo")
     tptp_m = parse_mojo_file(SRC_MT / "tptp.mojo")
+    smt2_m = parse_mojo_file(SRC_MT / "smt2.mojo")
+    formula_m = parse_mojo_file(SRC_MT / "formula.mojo")
     term_m = parse_mojo_file(SRC_MT / "term.mojo")
     clause_m = parse_mojo_file(SRC_MT / "clause.mojo")
 
@@ -939,11 +960,14 @@ def generate_prover_api() -> str:
     for name, items in _group_functions(prover_m.functions).items():
         lines.extend(_render_grouped_fn_card(name, items, anchors, heading_level=3))
 
-    # Section 2: TPTP Parsing
+    # Section 2: TPTP & SMT-LIB2 Parsing
     lines.extend([f"## TPTP parsing {{ #{anchors.claim('tptp-parsing')} }}", ""])
+    for st in formula_m.structs:
+        if st.name == "ParsedProblem":
+            lines.extend(_render_struct_compact(st, anchors))
     for st in tptp_m.structs:
         lines.extend(_render_struct_compact(st, anchors))
-    for name, items in _group_functions(tptp_m.functions).items():
+    for name, items in _group_functions(tptp_m.functions + smt2_m.functions).items():
         lines.extend(_render_grouped_fn_card(name, items, anchors, heading_level=3))
 
     # Section 3: Term Arena & Symbols

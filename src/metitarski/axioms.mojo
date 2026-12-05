@@ -628,33 +628,51 @@ def add_cbrt_axioms(
     tier: Int = 0,
     record_audit: Bool = False,
 ) raises:
-    """`cbrt-lower.ax` and `cbrt-upper.ax` (Cuyt CF bounds for `x >= 0`)."""
+    """`cbrt-lower.ax` and `cbrt-upper.ax` (Cuyt CF bounds for `x >= 0` and odd-reflected for `x <= 0`)."""
     var x = a.mk_var_named("AX_X")
     var y = a.mk_var_named("AX_Y")
     var zero = a.mk_int(0)
     var one = a.mk_int(1)
     var cbrt_x = a.mk_unary(SYM_CBRT, x)
+    var nx = _neg(a, x)
     var x2 = _pow(a, x, 2)
     var nonneg_x: List[Literal] = [_not_le(a, zero, x)]
+    var nonpos_x: List[Literal] = [_not_le(a, x, zero)]
 
     var cl1 = _div(a, _mul(a, _q(a, 3), x), _add(a, one, _mul(a, _q(a, 2), x)))
     var cu1 = _add(a, _mul(a, _q(a, 1, 3), x), _q(a, 2, 3))
     var cl2 = _div(a, _mul(a, _mul(a, _q(a, 3), x), _add(a, _q(a, 5), _mul(a, _q(a, 4), x))), _add(a, _add(a, _q(a, 2), _mul(a, _q(a, 20), x)), _mul(a, _q(a, 5), x2)))
     var cu2 = _div(a, _add(a, _add(a, _mul(a, _q(a, 2), x2), _mul(a, _q(a, 20), x)), _q(a, 5)), _mul(a, _q(a, 3), _add(a, _mul(a, _q(a, 5), x), _q(a, 4))))
 
+    # Odd symmetry for `x <= 0`: `-cu_k(-x) <= cbrt(x) <= -cl_k(-x)`.
+    var cl1_neg = _sub(a, _mul(a, _q(a, 1, 3), x), _q(a, 2, 3))
+    var cu1_neg = _div(a, _mul(a, _q(a, 3), x), _add(a, one, _mul(a, _q(a, 2), nx)))
+    var cl2_neg = _neg(a, _div(a, _add(a, _add(a, _mul(a, _q(a, 2), x2), _mul(a, _q(a, 20), nx)), _q(a, 5)), _mul(a, _q(a, 3), _add(a, _mul(a, _q(a, 5), nx), _q(a, 4)))))
+    var cu2_neg = _neg(a, _div(a, _mul(a, _mul(a, _q(a, 3), nx), _add(a, _q(a, 5), _mul(a, _q(a, 4), nx))), _add(a, _add(a, _q(a, 2), _mul(a, _q(a, 20), nx)), _mul(a, _q(a, 5), x2))))
+
     _add_lower_bound(a, out, "cbrt_lower_1", nonneg_x, cl1, cbrt_x, y)
     _add_upper_bound(a, out, "cbrt_upper_1", nonneg_x, cu1, cbrt_x, y)
     _add_lower_bound(a, out, "cbrt_lower_2", nonneg_x, cl2, cbrt_x, y)
     _add_upper_bound(a, out, "cbrt_upper_2", nonneg_x, cu2, cbrt_x, y)
+
+    _add_lower_bound(a, out, "cbrt_lower_neg_1", nonpos_x, cl1_neg, cbrt_x, y)
+    _add_upper_bound(a, out, "cbrt_upper_neg_1", nonpos_x, cu1_neg, cbrt_x, y)
+    _add_lower_bound(a, out, "cbrt_lower_neg_2", nonpos_x, cl2_neg, cbrt_x, y)
+    _add_upper_bound(a, out, "cbrt_upper_neg_2", nonpos_x, cu2_neg, cbrt_x, y)
 
     if record_audit:
         audit.append(BoundRecord("cbrt_lower_1", SYM_CBRT, True, cl1, True, 0.0, False, False, 0.0, False))
         audit.append(BoundRecord("cbrt_upper_1", SYM_CBRT, False, cu1, True, 0.0, False, False, 0.0, False))
         audit.append(BoundRecord("cbrt_lower_2", SYM_CBRT, True, cl2, True, 0.0, False, False, 0.0, False))
         audit.append(BoundRecord("cbrt_upper_2", SYM_CBRT, False, cu2, True, 0.0, False, False, 0.0, False))
+        audit.append(BoundRecord("cbrt_lower_neg_1", SYM_CBRT, True, cl1_neg, False, 0.0, False, True, 0.0, False))
+        audit.append(BoundRecord("cbrt_upper_neg_1", SYM_CBRT, False, cu1_neg, False, 0.0, False, True, 0.0, False))
+        audit.append(BoundRecord("cbrt_lower_neg_2", SYM_CBRT, True, cl2_neg, False, 0.0, False, True, 0.0, False))
+        audit.append(BoundRecord("cbrt_upper_neg_2", SYM_CBRT, False, cu2_neg, False, 0.0, False, True, 0.0, False))
 
     if tier >= 1:
         var x3 = _pow(a, x, 3)
+        var nx3 = _neg(a, x3)
         var cl3 = _div(
             a,
             _mul(a, _mul(a, _q(a, 9), x), _add(a, _add(a, _q(a, 10), _mul(a, _q(a, 28), x)), _mul(a, _q(a, 7), x2))),
@@ -665,11 +683,54 @@ def add_cbrt_axioms(
             _add(a, _add(a, _mul(a, _q(a, 7), x3), _mul(a, _q(a, 168), x2)), _add(a, _mul(a, _q(a, 210), x), _q(a, 20))),
             _mul(a, _q(a, 9), _add(a, _add(a, _mul(a, _q(a, 10), x2), _mul(a, _q(a, 28), x)), _q(a, 7))),
         )
+        var cl3_neg = _neg(a, _div(
+            a,
+            _add(a, _add(a, _mul(a, _q(a, 7), nx3), _mul(a, _q(a, 168), x2)), _add(a, _mul(a, _q(a, 210), nx), _q(a, 20))),
+            _mul(a, _q(a, 9), _add(a, _add(a, _mul(a, _q(a, 10), x2), _mul(a, _q(a, 28), nx)), _q(a, 7))),
+        ))
+        var cu3_neg = _neg(a, _div(
+            a,
+            _mul(a, _mul(a, _q(a, 9), nx), _add(a, _add(a, _q(a, 10), _mul(a, _q(a, 28), nx)), _mul(a, _q(a, 7), x2))),
+            _add(a, _add(a, _mul(a, _q(a, 20), nx3), _mul(a, _q(a, 210), x2)), _add(a, _mul(a, _q(a, 168), nx), _q(a, 7))),
+        ))
         _add_lower_bound(a, out, "cbrt_lower_3", nonneg_x, cl3, cbrt_x, y)
         _add_upper_bound(a, out, "cbrt_upper_3", nonneg_x, cu3, cbrt_x, y)
+        _add_lower_bound(a, out, "cbrt_lower_neg_3", nonpos_x, cl3_neg, cbrt_x, y)
+        _add_upper_bound(a, out, "cbrt_upper_neg_3", nonpos_x, cu3_neg, cbrt_x, y)
         if record_audit:
             audit.append(BoundRecord("cbrt_lower_3", SYM_CBRT, True, cl3, True, 0.0, False, False, 0.0, False))
             audit.append(BoundRecord("cbrt_upper_3", SYM_CBRT, False, cu3, True, 0.0, False, False, 0.0, False))
+            audit.append(BoundRecord("cbrt_lower_neg_3", SYM_CBRT, True, cl3_neg, False, 0.0, False, True, 0.0, False))
+            audit.append(BoundRecord("cbrt_upper_neg_3", SYM_CBRT, False, cu3_neg, False, 0.0, False, True, 0.0, False))
+
+
+def add_nthrt_axioms(
+    mut a: TermArena,
+    mut out: List[AxiomDef],
+) raises:
+    """Guarded reduction axioms for small integer degrees of `nthrt(n, x)`."""
+    var x = a.mk_var_named("AX_X")
+    var y = a.mk_var_named("AX_Y")
+    var zero = a.mk_int(0)
+    var nonneg_x: List[Literal] = [_not_le(a, zero, x)]
+    var n1 = a.mk_binary(SYM_NTHRT, a.mk_int(1), x)
+    var n2 = a.mk_binary(SYM_NTHRT, a.mk_int(2), x)
+    var n3 = a.mk_binary(SYM_NTHRT, a.mk_int(3), x)
+    var n4 = a.mk_binary(SYM_NTHRT, a.mk_int(4), x)
+    var sq_x = a.mk_unary(SYM_SQRT, x)
+    var cb_x = a.mk_unary(SYM_CBRT, x)
+    # Direct rational bounds for `nthrt(4, x)` on `x >= 0` so `nthrt(4, x)` stays strictly KBO-maximal:
+    # `4*x / (3*x + 1) <= x^(1/4) <= (x + 3) / 4` (tight at `x = 1`, zero poles for `x >= 0`).
+    var n4_lo = _div(a, _mul(a, _q(a, 4), x), _add(a, _mul(a, _q(a, 3), x), a.mk_int(1)))
+    var n4_hi = _div(a, _add(a, x, _q(a, 3)), _q(a, 4))
+    _add_lower_bound(a, out, "nthrt_1_lower", List[Literal](), x, n1, y)
+    _add_upper_bound(a, out, "nthrt_1_upper", List[Literal](), x, n1, y)
+    _add_lower_bound(a, out, "nthrt_2_lower", nonneg_x, sq_x, n2, y)
+    _add_upper_bound(a, out, "nthrt_2_upper", nonneg_x, sq_x, n2, y)
+    _add_lower_bound(a, out, "nthrt_3_lower", List[Literal](), cb_x, n3, y)
+    _add_upper_bound(a, out, "nthrt_3_upper", List[Literal](), cb_x, n3, y)
+    _add_lower_bound(a, out, "nthrt_4_lower", nonneg_x, n4_lo, n4, y)
+    _add_upper_bound(a, out, "nthrt_4_upper", nonneg_x, n4_hi, n4, y)
 
 
 def add_arctan_axioms(
@@ -785,8 +846,9 @@ def add_arcsin_arccos_axioms(
 
     var pi_half = _div(a, a.mk_const(SYM_PI), _q(a, 2))
     var acos_def = _sub(a, pi_half, asin_x)
-    _add_lower_bound(a, out, "arccos_lower", List[Literal](), acos_def, acos_x, y)
-    _add_upper_bound(a, out, "arccos_upper", List[Literal](), acos_def, acos_x, y)
+    var dom_cl: List[Literal] = [_not_le(a, neg_one, x), _not_le(a, x, one)]
+    _add_lower_bound(a, out, "arccos_lower", dom_cl, acos_def, acos_x, y)
+    _add_upper_bound(a, out, "arccos_upper", dom_cl, acos_def, acos_x, y)
 
     if record_audit:
         audit.append(BoundRecord("arcsin_lower_pos_1", SYM_ARCSIN, True, m1, True, 0.0, False, True, 1.0, False))
@@ -983,6 +1045,9 @@ def auto_include_axioms(
         syms[SYM_SQRT] = True
     if SYM_LOG in syms:
         syms[SYM_LN] = True
+    if SYM_NTHRT in syms:
+        syms[SYM_SQRT] = True
+        syms[SYM_CBRT] = True
 
     var out = List[AxiomDef]()
     var no_audit = List[BoundRecord]()
@@ -1005,6 +1070,8 @@ def auto_include_axioms(
         add_sqrt_axioms(arena, out, no_audit, tier=tier)
     if SYM_CBRT in syms:
         add_cbrt_axioms(arena, out, no_audit, tier=tier)
+    if SYM_NTHRT in syms:
+        add_nthrt_axioms(arena, out)
     if SYM_ARCTAN in syms:
         add_arctan_axioms(arena, out, no_audit, tier=tier)
     if (SYM_ARCSIN in syms) or (SYM_ARCCOS in syms):

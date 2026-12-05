@@ -10,6 +10,7 @@ parsing needed.
 
 from std.collections import Dict
 from std.memory import ArcPointer
+from std.time import perf_counter_ns
 from apn_mojo import Integer, Rational
 from .term import (
     TermArena, TermId, SymId,
@@ -19,6 +20,7 @@ from .term import (
     SYM_ARCSIN, SYM_ARCCOS, SYM_ARCTAN,
     SYM_SINH, SYM_COSH, SYM_TANH,
     SYM_SQRT, SYM_CBRT, SYM_NTHRT, SYM_ABS, SYM_MIN, SYM_MAX, SYM_PI,
+    SYM_FIRST_USER,
 )
 from .clause import (
     Literal, Clause,
@@ -26,33 +28,30 @@ from .clause import (
     INF_SUBST, INF_RESOLVE, INF_REFL, INF_EQUALITY,
 )
 from .axioms import AxiomDef
+from .formula import (
+    FNode,
+    FM_LIT, FM_NOT, FM_AND, FM_OR, FM_IMP, FM_IFF, FM_TRUE, FM_FALSE,
+    parse_exact_rational, formula_to_cnf,
+)
 from .rcf import RCFEngine
 from .refute import preflight_refute
-from .prover import Prover, ProverConfig, ProveResult, prove_staged
+from .prover import Prover, ProverConfig, ProveResult
 
 
-# Internal formula AST node tags (strictly iterative CNF lowering & formatting).
-comptime _FM_LIT: UInt8 = 0
-comptime _FM_NOT: UInt8 = 1
-comptime _FM_AND: UInt8 = 2
-comptime _FM_OR: UInt8 = 3
-comptime _FM_IMP: UInt8 = 4
-comptime _FM_IFF: UInt8 = 5
-comptime _FM_TRUE: UInt8 = 6
-comptime _FM_FALSE: UInt8 = 7
-
-
-@fieldwise_init
-struct _FormulaNode(Copyable, Movable):
-    var kind: UInt8
-    var left: Int
-    var right: Int
-    var lit: Literal
+def _intern_user_fn_sym(mut arena: TermArena, name: String) -> SymId:
+    """Bijectively intern a user-defined function name so it can never alias built-in `SymId < SYM_FIRST_USER`."""
+    var existing = arena.sym_to_id.get(name)
+    if case .Some(sid) = existing:
+        if sid < SYM_FIRST_USER:
+            return arena.intern_sym(String("__user_fn_", name))
+    if name.startswith("__user_fn_"):
+        return arena.intern_sym(String("__user_fn_u_", name))
+    return arena.intern_sym(name)
 
 
 struct _ContextOwner(Movable):
     var arena: TermArena
-    var fnodes: List[_FormulaNode]
+    var fnodes: List[FNode]
     var skolem_vars: Dict[String, TermId]
     var exist_vars: Dict[String, TermId]
     var axiom_vars: Dict[String, TermId]
@@ -60,14 +59,14 @@ struct _ContextOwner(Movable):
 
     def __init__(out self) raises:
         self.arena = TermArena()
-        self.fnodes = List[_FormulaNode]()
+        self.fnodes = List[FNode]()
         self.skolem_vars = Dict[String, TermId]()
         self.exist_vars = Dict[String, TermId]()
         self.axiom_vars = Dict[String, TermId]()
         self.sym_to_user_name = Dict[SymId, String]()
 
     def push_fnode(mut self, kind: UInt8, left: Int, right: Int, lit: Literal) -> Int:
-        self.fnodes.append(_FormulaNode(kind, left, right, lit))
+        self.fnodes.append(FNode(kind, left, right, lit))
         return len(self.fnodes) - 1
 
 
@@ -82,209 +81,6 @@ def _split_names(names: String) -> List[String]:
 
 def _same_owner(a: ArcPointer[_ContextOwner], b: ArcPointer[_ContextOwner]) -> Bool:
     return a.ptr() == b.ptr()
-
-
-def _parse_exact_rational(text: String) raises -> Rational:
-    """Parse an exact integer, decimal, scientific, or fraction string into `apn_mojo.Rational`.
-
-    Supports `"42"`, `"-7"`, `"3.15"`, `".1"`, `"-0.25"`, `"1e-5"`, `"2.5e+2"`, and `"22/7"`.
-    """
-    var s = String(text.strip())
-    if s.byte_length() == 0:
-        raise Error("metitarski: empty numeric literal string")
-
-    var slash = s.find("/")
-    if slash >= 0:
-        var num_s = String(s[byte=:slash].strip())
-        var den_s = String(s[byte=slash + 1:].strip())
-        if num_s.byte_length() == 0 or den_s.byte_length() == 0:
-            raise Error(String("metitarski: invalid fraction literal '", text, "'"))
-        var num = Integer(num_s)
-        var den = Integer(den_s)
-        if den == Integer(0):
-            raise Error(String("metitarski: zero denominator in fraction literal '", text, "'"))
-        return Rational(num, den)
-
-    var b = s.as_bytes()
-    var n = len(b)
-    var i = 0
-    var neg = False
-    if b[i] == UInt8(ord("-")):
-        neg = True
-        i += 1
-    elif b[i] == UInt8(ord("+")):
-        i += 1
-    if i >= n:
-        raise Error(String("metitarski: invalid numeric literal '", text, "'"))
-
-    var digits = String()
-    var frac_digits = 0
-    var seen_dot = False
-    while i < n and b[i] != UInt8(ord("e")) and b[i] != UInt8(ord("E")):
-        var c = b[i]
-        if c == UInt8(ord(".")):
-            if seen_dot:
-                raise Error(String("metitarski: multiple decimal points in '", text, "'"))
-            seen_dot = True
-        elif c >= UInt8(ord("0")) and c <= UInt8(ord("9")):
-            digits += chr(Int(c))
-            if seen_dot:
-                frac_digits += 1
-        else:
-            raise Error(String("metitarski: unexpected character in numeric literal '", text, "'"))
-        i += 1
-
-    if digits.byte_length() == 0:
-        raise Error(String("metitarski: no digits in numeric literal '", text, "'"))
-
-    var exp10 = -frac_digits
-    if i < n and (b[i] == UInt8(ord("e")) or b[i] == UInt8(ord("E"))):
-        i += 1
-        var esign = 1
-        if i < n and b[i] == UInt8(ord("-")):
-            esign = -1
-            i += 1
-        elif i < n and b[i] == UInt8(ord("+")):
-            i += 1
-        if i >= n:
-            raise Error(String("metitarski: missing exponent digits in '", text, "'"))
-        var ev = 0
-        while i < n:
-            var c = b[i]
-            if c < UInt8(ord("0")) or c > UInt8(ord("9")):
-                raise Error(String("metitarski: invalid exponent in '", text, "'"))
-            ev = ev * 10 + Int(c - UInt8(ord("0")))
-            i += 1
-        exp10 += esign * ev
-
-    var mantissa = Integer(digits)
-    if neg:
-        mantissa = -mantissa
-    var ten = Integer(10)
-    if exp10 >= 0:
-        var p = Integer(1)
-        for _ in range(exp10):
-            p = p * ten
-        return Rational(mantissa * p, Integer(1))
-    var p = Integer(1)
-    for _ in range(-exp10):
-        p = p * ten
-    return Rational(mantissa, p)
-
-
-def _formula_to_cnf(nodes: List[_FormulaNode], root: Int, negate_root: Bool) raises -> List[List[Literal]]:
-    """Iterative NNF + distributive CNF lowering for `Formula` trees."""
-    var work: List[Tuple[Int, Bool, Bool]] = [(root, negate_root, False)]
-    var results = List[List[List[Literal]]]()
-
-    while len(work) > 0:
-        var item = work.pop()
-        var nid = item[0]
-        var neg = item[1]
-        var combine = item[2]
-        ref nd = nodes[nid]
-
-        if nd.kind == _FM_LIT:
-            var l = nd.lit.negate() if neg else nd.lit
-            var cl: List[Literal] = [l]
-            var cnf = List[List[Literal]]()
-            cnf.append(cl^)
-            results.append(cnf^)
-        elif nd.kind == _FM_TRUE:
-            var cnf = List[List[Literal]]()
-            if neg:
-                cnf.append(List[Literal]())
-            results.append(cnf^)
-        elif nd.kind == _FM_FALSE:
-            var cnf = List[List[Literal]]()
-            if not neg:
-                cnf.append(List[Literal]())
-            results.append(cnf^)
-        elif nd.kind == _FM_NOT:
-            work.append((nd.left, not neg, False))
-        elif nd.kind == _FM_AND or nd.kind == _FM_OR or nd.kind == _FM_IMP:
-            var is_conj: Bool
-            var neg_l: Bool
-            var neg_r: Bool
-            if nd.kind == _FM_AND:
-                is_conj = not neg
-                neg_l = neg
-                neg_r = neg
-            elif nd.kind == _FM_OR:
-                is_conj = neg
-                neg_l = neg
-                neg_r = neg
-            else:
-                is_conj = neg
-                neg_l = not neg
-                neg_r = neg
-            if not combine:
-                work.append((nid, neg, True))
-                work.append((nd.right, neg_r, False))
-                work.append((nd.left, neg_l, False))
-            else:
-                var right_cnf = results.pop()
-                var left_cnf = results.pop()
-                if is_conj:
-                    for i in range(len(right_cnf)):
-                        left_cnf.append(right_cnf[i].copy())
-                    results.append(left_cnf^)
-                else:
-                    if len(left_cnf) * len(right_cnf) > 512:
-                        raise Error("metitarski: formula CNF expansion exceeded 512 clauses")
-                    var out = List[List[Literal]](capacity=len(left_cnf) * len(right_cnf))
-                    for i in range(len(left_cnf)):
-                        for j in range(len(right_cnf)):
-                            var cl = left_cnf[i].copy()
-                            for k in range(len(right_cnf[j])):
-                                cl.append(right_cnf[j][k])
-                            out.append(cl^)
-                    results.append(out^)
-        elif nd.kind == _FM_IFF:
-            if not combine:
-                work.append((nid, neg, True))
-                work.append((nd.right, True, False))
-                work.append((nd.right, False, False))
-                work.append((nd.left, True, False))
-                work.append((nd.left, False, False))
-            else:
-                var nr = results.pop()
-                var pr = results.pop()
-                var nl = results.pop()
-                var pl = results.pop()
-                var out = List[List[Literal]]()
-                if not neg:
-                    if len(nl) * len(pr) + len(pl) * len(nr) > 512:
-                        raise Error("metitarski: formula CNF expansion exceeded 512 clauses")
-                    for i in range(len(nl)):
-                        for j in range(len(pr)):
-                            var cl = nl[i].copy()
-                            for k in range(len(pr[j])):
-                                cl.append(pr[j][k])
-                            out.append(cl^)
-                    for i in range(len(pl)):
-                        for j in range(len(nr)):
-                            var cl = pl[i].copy()
-                            for k in range(len(nr[j])):
-                                cl.append(nr[j][k])
-                            out.append(cl^)
-                else:
-                    if len(pl) * len(pr) + len(nl) * len(nr) > 512:
-                        raise Error("metitarski: formula CNF expansion exceeded 512 clauses")
-                    for i in range(len(pl)):
-                        for j in range(len(pr)):
-                            var cl = pl[i].copy()
-                            for k in range(len(pr[j])):
-                                cl.append(pr[j][k])
-                            out.append(cl^)
-                    for i in range(len(nl)):
-                        for j in range(len(nr)):
-                            var cl = nl[i].copy()
-                            for k in range(len(nr[j])):
-                                cl.append(nr[j][k])
-                            out.append(cl^)
-                results.append(out^)
-    return results.pop()
 
 
 def _format_literal(arena: TermArena, lit: Literal) -> String:
@@ -302,7 +98,7 @@ def _format_literal(arena: TermArena, lit: Literal) -> String:
     return arena.format_term(atom)
 
 
-def _format_formula(arena: TermArena, nodes: List[_FormulaNode], root: Int) -> String:
+def _format_formula(arena: TermArena, nodes: List[FNode], root: Int) -> String:
     """Strictly iterative human-readable formatter for `Formula` trees."""
     var work: List[Tuple[Int, Bool]] = [(root, False)]
     var results = List[String]()
@@ -311,13 +107,13 @@ def _format_formula(arena: TermArena, nodes: List[_FormulaNode], root: Int) -> S
         var nid = item[0]
         var combine = item[1]
         ref nd = nodes[nid]
-        if nd.kind == _FM_LIT:
+        if nd.kind == FM_LIT:
             results.append(_format_literal(arena, nd.lit))
-        elif nd.kind == _FM_TRUE:
+        elif nd.kind == FM_TRUE:
             results.append("true")
-        elif nd.kind == _FM_FALSE:
+        elif nd.kind == FM_FALSE:
             results.append("false")
-        elif nd.kind == _FM_NOT:
+        elif nd.kind == FM_NOT:
             if not combine:
                 work.append((nid, True))
                 work.append((nd.left, False))
@@ -333,11 +129,11 @@ def _format_formula(arena: TermArena, nodes: List[_FormulaNode], root: Int) -> S
                 var rs = results.pop()
                 var ls = results.pop()
                 var op: String
-                if nd.kind == _FM_AND:
+                if nd.kind == FM_AND:
                     op = " & "
-                elif nd.kind == _FM_OR:
+                elif nd.kind == FM_OR:
                     op = " | "
-                elif nd.kind == _FM_IMP:
+                elif nd.kind == FM_IMP:
                     op = " => "
                 else:
                     op = " <=> "
@@ -422,7 +218,7 @@ struct Context(Copyable, ImplicitlyCopyable, Movable):
 
     def function(self, name: String) -> Func:
         """Declare a callable user-defined function symbol `name` bound to this context."""
-        var sid = self._owner[].arena.intern_sym(name)
+        var sid = _intern_user_fn_sym(self._owner[].arena, name)
         return Func(self._owner, sid, name)
 
     def val(self, n: Int) raises -> Expr:
@@ -439,7 +235,7 @@ struct Context(Copyable, ImplicitlyCopyable, Movable):
 
     def val(self, text: String) raises -> Expr:
         """Parse an exact integer, decimal, scientific, or fraction string (e.g. `"3.15"`, `".1"`, `"22/7"`)."""
-        return Expr(self._owner, self._owner[].arena.mk_rat(_parse_exact_rational(text)))
+        return Expr(self._owner, self._owner[].arena.mk_rat(parse_exact_rational(text)))
 
     def rat(self, num: Int, den: Int) raises -> Expr:
         """Create an exact rational fraction expression `num / den`."""
@@ -456,7 +252,7 @@ struct Context(Copyable, ImplicitlyCopyable, Movable):
     def bool_val(self, v: Bool) -> Formula:
         """Return the constant Boolean formula `$true` or `$false`."""
         var dummy = Literal(False, 0)
-        var kind = _FM_TRUE if v else _FM_FALSE
+        var kind = FM_TRUE if v else FM_FALSE
         var fid = self._owner[].push_fnode(kind, -1, -1, dummy)
         return Formula(self._owner, fid)
 
@@ -471,7 +267,7 @@ struct Context(Copyable, ImplicitlyCopyable, Movable):
             if not _same_owner(self._owner, args[i]._owner):
                 raise Error("metitarski: cannot combine Expr values from different Contexts")
             tids.append(args[i]._tid)
-        var sid = self._owner[].arena.intern_sym(name)
+        var sid = _intern_user_fn_sym(self._owner[].arena, name)
         return Expr(self._owner, self._owner[].arena.mk_app(sid, tids))
 
 
@@ -583,7 +379,7 @@ struct Expr(Copyable, ImplicitlyCopyable, Movable, Equatable, Writable):
 
     def _mk_lit_formula(self, negated: Bool, sym: SymId, lhs: TermId, rhs: TermId) -> Formula:
         var atom = self._owner[].arena.mk_binary(sym, lhs, rhs)
-        var fid = self._owner[].push_fnode(_FM_LIT, -1, -1, Literal(negated, atom))
+        var fid = self._owner[].push_fnode(FM_LIT, -1, -1, Literal(negated, atom))
         return Formula(self._owner, fid)
 
     def write_to(self, mut writer: Some[Writer]):
@@ -895,8 +691,8 @@ struct Expr(Copyable, ImplicitlyCopyable, Movable, Equatable, Writable):
     ) raises -> Formula:
         """Build an interval membership formula with exact decimal/fraction string endpoints (e.g. `x.between(".1", ".5")`)."""
         return self.between(
-            self._from_rational(_parse_exact_rational(lo)),
-            self._from_rational(_parse_exact_rational(hi)),
+            self._from_rational(parse_exact_rational(lo)),
+            self._from_rational(parse_exact_rational(hi)),
             lo_closed,
             hi_closed,
         )
@@ -926,6 +722,11 @@ struct Formula(Copyable, ImplicitlyCopyable, Movable, Writable):
         if not _same_owner(self._owner, other._owner):
             raise Error("metitarski: cannot combine Formula values from different Contexts")
 
+    def check_same_context(self, expr: Expr) raises:
+        """Raise an error if `expr` does not belong to the same `Context` as this formula."""
+        if not _same_owner(self._owner, expr._owner):
+            raise Error("metitarski: Expr belongs to a different Context than Formula")
+
     def write_to(self, mut writer: Some[Writer]):
         """Format this formula into human-readable infix notation."""
         writer.write(_format_formula(self._owner[].arena, self._owner[].fnodes, self._fid))
@@ -933,26 +734,26 @@ struct Formula(Copyable, ImplicitlyCopyable, Movable, Writable):
     def __invert__(self) -> Formula:
         """Logical negation `~self`."""
         var dummy = Literal(False, 0)
-        var fid = self._owner[].push_fnode(_FM_NOT, self._fid, -1, dummy)
+        var fid = self._owner[].push_fnode(FM_NOT, self._fid, -1, dummy)
         return Formula(self._owner, fid)
 
     def __and__(self, other: Formula) raises -> Formula:
         """Logical conjunction `self & other`."""
         self._check_same_ctx(other)
         var dummy = Literal(False, 0)
-        var fid = self._owner[].push_fnode(_FM_AND, self._fid, other._fid, dummy)
+        var fid = self._owner[].push_fnode(FM_AND, self._fid, other._fid, dummy)
         return Formula(self._owner, fid)
 
     def __or__(self, other: Formula) raises -> Formula:
         """Logical disjunction `self | other`."""
         self._check_same_ctx(other)
         var dummy = Literal(False, 0)
-        var fid = self._owner[].push_fnode(_FM_OR, self._fid, other._fid, dummy)
+        var fid = self._owner[].push_fnode(FM_OR, self._fid, other._fid, dummy)
         return Formula(self._owner, fid)
 
     def to_clauses(self, negate: Bool = True) raises -> List[List[Literal]]:
         """Lower this formula (or its negation when `negate=True`) into CNF clauses."""
-        return _formula_to_cnf(self._owner[].fnodes, self._fid, negate)
+        return formula_to_cnf(self._owner[].fnodes, self._fid, negate)
 
 
 # ---------------------------------------------------------------------------
@@ -1016,7 +817,8 @@ def LowerBoundAxiom(
 ) raises -> List[AxiomDef]:
     """Build MetiTarski Horn lower-bound axioms `cond => (bound <= fn_expr)` (both `<=` and `<` forms)."""
     fn_expr._check_same_ctx(bound)
-    var y = fn_expr.ctx().axiom_var("__MT_BOUND_Y")
+    var vid = fn_expr._owner[].arena.fresh_var()
+    var y = Expr(fn_expr._owner, fn_expr._owner[].arena.mk_var(vid))
     var f_le = Implies(y <= bound, y <= fn_expr)
     var f_lt = Implies(y < bound, y < fn_expr)
     if len(cond) > 0:
@@ -1038,7 +840,8 @@ def UpperBoundAxiom(
 ) raises -> List[AxiomDef]:
     """Build MetiTarski Horn upper-bound axioms `cond => (fn_expr <= bound)` (both `<=` and `<` forms)."""
     fn_expr._check_same_ctx(bound)
-    var y = fn_expr.ctx().axiom_var("__MT_BOUND_Y")
+    var vid = fn_expr._owner[].arena.fresh_var()
+    var y = Expr(fn_expr._owner, fn_expr._owner[].arena.mk_var(vid))
     var f_le = Implies(bound <= y, fn_expr <= y)
     var f_lt = Implies(bound < y, fn_expr < y)
     if len(cond) > 0:
@@ -1131,7 +934,7 @@ def Implies(premise: Formula, conclusion: Formula) raises -> Formula:
     """Logical implication `premise => conclusion`."""
     premise._check_same_ctx(conclusion)
     var dummy = Literal(False, 0)
-    var fid = premise._owner[].push_fnode(_FM_IMP, premise._fid, conclusion._fid, dummy)
+    var fid = premise._owner[].push_fnode(FM_IMP, premise._fid, conclusion._fid, dummy)
     return Formula(premise._owner, fid)
 
 
@@ -1139,7 +942,7 @@ def Iff(lhs: Formula, rhs: Formula) raises -> Formula:
     """Logical biconditional `lhs <=> rhs`."""
     lhs._check_same_ctx(rhs)
     var dummy = Literal(False, 0)
-    var fid = lhs._owner[].push_fnode(_FM_IFF, lhs._fid, rhs._fid, dummy)
+    var fid = lhs._owner[].push_fnode(FM_IFF, lhs._fid, rhs._fid, dummy)
     return Formula(lhs._owner, fid)
 
 
@@ -1492,7 +1295,14 @@ def build_goal_clauses(
         claim._check_same_ctx(assume[i])
         var hyp_cnf = assume[i].to_clauses(negate=False)
         for j in range(len(hyp_cnf)):
-            clauses.append(hyp_cnf[j].copy())
+            ref hcl = hyp_cnf[j]
+            for li in range(len(hcl)):
+                if not claim._owner[].arena.is_ground(hcl[li].atom):
+                    raise Error(
+                        "metitarski: ExistsReal/AxiomVar cannot be used inside assume=[...]; "
+                        "place existential constraints inside the claim formula or pass universally quantified rules via axioms=[...]"
+                    )
+            clauses.append(hcl.copy())
     var neg_claim = claim.to_clauses(negate=True)
     for j in range(len(neg_claim)):
         clauses.append(neg_claim[j].copy())
@@ -1518,7 +1328,18 @@ def check_sat(mut rcf: RCFEngine, formulas: List[Formula]) raises -> UInt8:
     if len(formulas) == 0:
         raise Error("metitarski: check_sat() requires at least one Formula")
     var clauses = _formulas_to_positive_clauses(formulas)
-    return rcf.check_sat(formulas[0]._owner[].arena, clauses)
+    ref arena = formulas[0]._owner[].arena
+    var has_vars = False
+    for ci in range(len(clauses)):
+        for li in range(len(clauses[ci])):
+            if not arena.is_ground(clauses[ci][li].atom):
+                has_vars = True
+                break
+        if has_vars:
+            break
+    if has_vars:
+        return rcf.check_sat_with_vars(arena, clauses)
+    return rcf.check_sat(arena, clauses)
 
 
 def check_sat(formulas: List[Formula]) raises -> UInt8:
@@ -1616,6 +1437,11 @@ struct Solver(Copyable, Movable):
     def ctx(self) -> Context:
         """Return the `Context` bound to this solver."""
         return self._ctx
+
+    def check_same_context(self, claim: Formula) raises:
+        """Raise an error if `claim` does not belong to the same `Context` as this solver."""
+        if not _same_owner(self._ctx._owner, claim._owner):
+            raise Error("metitarski: Solver claim belongs to a different Context")
 
     def assume(mut self, hyp: Formula) raises:
         """Add a hypothesis `hyp` to the active assumption list."""
@@ -1757,42 +1583,35 @@ def prove(
     var clauses = build_goal_clauses(claim, assume)
 
     if staged:
+        var t0_ns = perf_counter_ns()
         var s0 = config.max_given if config.max_given < 80 else 80
-        if len(axioms) == 0:
-            return prove_staged(
-                claim._owner[].arena,
-                clauses,
-                stage0_given=s0,
-                stage1_given=config.max_given,
-                rcf_tlimit_ms=config.rcf_tlimit_ms,
-            )
-        var p0 = Prover(
-            ProverConfig(
-                max_given=s0,
-                max_clauses=2000,
-                rcf_rlimit=80_000,
-                rcf_tlimit_ms=config.rcf_tlimit_ms,
-                axiom_tier=0,
-                max_split_depth=6,
-                use_splitting=True,
-                use_preflight_refute=True,
-            )
-        )
+        var stage0_time = (config.time_limit_ms // 3) if config.time_limit_ms > 0 else 0
+        if config.time_limit_ms > 0 and stage0_time < 500:
+            stage0_time = config.time_limit_ms
+        var cfg0 = config.copy()
+        cfg0.max_given = s0
+        if cfg0.max_clauses > 2000:
+            cfg0.max_clauses = 2000
+        cfg0.time_limit_ms = stage0_time
+        cfg0.axiom_tier = 0
+        var p0 = Prover(cfg0)
         var r0 = p0.prove(claim._owner[].arena, clauses, extra_axioms=axioms)
         if r0.is_proved() or r0.is_counterexample():
             return r0^
-        var p1 = Prover(
-            ProverConfig(
-                max_given=config.max_given,
-                max_clauses=4500,
-                rcf_rlimit=150_000,
-                rcf_tlimit_ms=config.rcf_tlimit_ms * 2,
-                axiom_tier=1,
-                max_split_depth=12,
-                use_splitting=True,
-                use_preflight_refute=False,
-            )
-        )
+        var rem_time = 0
+        if config.time_limit_ms > 0:
+            var elapsed_ms = Int(perf_counter_ns() - t0_ns) // 1_000_000
+            rem_time = config.time_limit_ms - elapsed_ms
+            if rem_time <= 100:
+                return r0^
+        var cfg1 = config.copy()
+        if cfg1.max_clauses < 4500:
+            cfg1.max_clauses = 4500
+        cfg1.rcf_tlimit_ms = config.rcf_tlimit_ms * 2
+        cfg1.time_limit_ms = rem_time
+        cfg1.axiom_tier = 1
+        cfg1.use_preflight_refute = False
+        var p1 = Prover(cfg1)
         return p1.prove(claim._owner[].arena, clauses, extra_axioms=axioms)
     var prover = Prover(config)
     return prover.prove(claim._owner[].arena, clauses, extra_axioms=axioms)
