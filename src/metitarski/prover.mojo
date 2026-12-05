@@ -10,8 +10,8 @@ from .term import (
 from .clause import (
     Literal, Clause, ClauseId, ProofId, NO_PROOF, MTProof,
     INF_AXIOM, INF_ASSUME, INF_ARITH, INF_DECISION, INF_SPLIT, INF_CASE_SPLIT,
-    INF_SUBST, INF_RESOLVE, INF_REFL, INF_EQUALITY,
-    sort_and_dedup_lits, simplify_clause_eq_rules, expand_abbrevs_one_step,
+    INF_SUBST, INF_RESOLVE,
+    sort_and_dedup_lits, simplify_clause_eq_rules,
     merge_labels, clause_subsumes,
 )
 from .kbo import kbo_compare, KBO_GREATER, KBO_LESS, select_maximal_literals
@@ -19,7 +19,7 @@ from .arith import simplify_clause_arith
 from .rcf import RCFEngine, RCF_UNSAT
 from .waiting import WaitingQueue, clause_priority_weight
 from .net import LiteralNet
-from .rewrite import RewriteSet, UnitStore, rewrite_neq_convs_one_step
+from .rewrite import RewriteSet, UnitStore
 from .split_stack import SplitStack, RestoredClause, labels_subset, labels_contains, empty_labels_better
 from .refute import preflight_refute
 from .axioms import AxiomDef, auto_include_axioms
@@ -28,6 +28,7 @@ from .prove_result import (
     ProveResult,
     STATUS_PROVED, STATUS_EXHAUSTED, STATUS_LIMIT, STATUS_COUNTEREXAMPLE,
 )
+from .clause_simplification import demodulate_clause, apply_neq_convs, expand_abbrevs
 from .inference import (
     _idx_in_list, _DerivedClause,
     collect_case_split_inferences, collect_sturm_inferences,
@@ -198,114 +199,6 @@ struct Prover(Movable):
 
         self.rewrites.purge_deleted(arena, self.splits)
         self.units.purge_deleted(arena, self.splits)
-
-    def _demodulate_clause(
-        mut self,
-        mut arena: TermArena,
-        mut lits: List[Literal],
-        labels: List[Int32],
-        mut pid: ProofId,
-        skip_pid: ProofId,
-        poly_def_only: Bool = False,
-    ) raises -> Bool:
-        """Eager ordered/unordered unit rewriting (`Rewrite.sml`): returns `False` if simplified to tautology."""
-        if len(self.rewrites.rules) == 0 or len(lits) == 0:
-            return True
-        var seen_keys = Dict[String, Bool]()
-        var init_k = String()
-        for i in range(len(lits)):
-            if i > 0:
-                init_k += ","
-            init_k += String("-" if lits[i].negated else "+", Int(lits[i].atom))
-        seen_keys[init_k] = True
-        var min_li = 0
-        for _ in range(64):
-            var step = self.rewrites.rewrite_one_step_from(
-                arena, lits, labels, skip_pid, start_li=min_li, poly_def_only=poly_def_only
-            )
-            if not step:
-                break
-            var st = step.take()
-            var next_lits: List[Literal]
-            if poly_def_only:
-                var cleaned = sort_and_dedup_lits(st[0].copy())
-                if cleaned[1]:
-                    return False
-                next_lits = cleaned[0].copy()
-            else:
-                var simp = simplify_clause_arith(arena, st[0], ground_only=self._arith_ground_only())
-                if not simp:
-                    return False
-                next_lits = simp.take()
-            var nk = String()
-            for i in range(len(next_lits)):
-                if i > 0:
-                    nk += ","
-                nk += String("-" if next_lits[i].negated else "+", Int(next_lits[i].atom))
-            if nk in seen_keys:
-                # Guard-reemission cycle on literal `st[2]` (e.g. rewriting scalar guard `f2(x) = 0`
-                # before rewriting `/ f2(x)` in a later literal): skip past `st[2]` so later
-                # occurrences get rewritten first!
-                min_li = st[2] + 1
-                continue
-            seen_keys[nk] = True
-            min_li = 0
-            lits = next_lits^
-            var rp: List[ProofId] = [st[1], pid]
-            pid = self.proof.record(INF_EQUALITY, lits, rp^, "demod")
-            if len(lits) == 0:
-                break
-        return True
-
-    def _apply_neq_convs(
-        mut self,
-        mut arena: TermArena,
-        mut lits: List[Literal],
-        mut pid: ProofId,
-    ) raises -> Bool:
-        """MetiTarski `Rewrite.sml:272-397` `mkNeqConvs`: rewrite sibling literals using orientable
-        negative equalities `~(l = r)` within the clause; returns `False` if simplified to tautology.
-        """
-        if len(lits) < 2:
-            return True
-        for _ in range(32):
-            var step = rewrite_neq_convs_one_step(arena, lits)
-            if not step:
-                break
-            var simp = simplify_clause_arith(arena, step.take(), ground_only=self._arith_ground_only())
-            if not simp:
-                return False
-            lits = simp.take()
-            var rp: List[ProofId] = [pid]
-            pid = self.proof.record(INF_EQUALITY, lits, rp^, "neq_conv")
-            if len(lits) < 2:
-                break
-        return True
-
-    def _apply_expand_abbrevs(
-        mut self,
-        mut arena: TermArena,
-        mut lits: List[Literal],
-        mut pid: ProofId,
-    ) raises -> Bool:
-        """MetiTarski `Rule.sml:531-554` `expandAbbrevs`: eliminate `~(V = t) | C` -> `C[t/V]`
-        (when variable `V` does not occur in `t`); returns `False` if simplified to a tautology.
-        """
-        if len(lits) == 0:
-            return True
-        for _ in range(16):
-            var step = expand_abbrevs_one_step(arena, lits)
-            if not step:
-                break
-            var simp = simplify_clause_arith(arena, step.take(), ground_only=self._arith_ground_only())
-            if not simp:
-                return False
-            lits = simp.take()
-            var rp: List[ProofId] = [pid]
-            pid = self.proof.record(INF_REFL, lits, rp^, "expand_abbrev")
-            if len(lits) == 0:
-                break
-        return True
 
     def _check_alg_refutation(
         mut self,
@@ -563,11 +456,11 @@ struct Prover(Movable):
                 if self.splits.is_deleted(ecl.labels):
                     continue
                 var old_pid = ecl.proof_id
-                if not self._demodulate_clause(arena, ecl.lits, ecl.labels, ecl.proof_id, ecl.proof_id):
+                if not demodulate_clause(arena, self.rewrites, self.proof, ecl.lits, ecl.labels, ecl.proof_id, ecl.proof_id, self._arith_ground_only()):
                     continue
-                if not self._apply_neq_convs(arena, ecl.lits, ecl.proof_id):
+                if not apply_neq_convs(arena, self.proof, ecl.lits, ecl.proof_id, self._arith_ground_only()):
                     continue
-                if not self._apply_expand_abbrevs(arena, ecl.lits, ecl.proof_id):
+                if not expand_abbrevs(arena, self.proof, ecl.lits, ecl.proof_id, self._arith_ground_only()):
                     continue
                 if len(ecl.lits) == 0:
                     if len(ecl.labels) == 0:
@@ -663,19 +556,19 @@ struct Prover(Movable):
         # Eager ordered/unordered unit rewriting (`Rewrite.sml`), subset-label hygienic!
         if len(self.rewrites.rules) > 0:
             var rw_skip = skip_rewrite_pid if skip_rewrite_pid != NO_PROOF else pid
-            if not self._demodulate_clause(arena, lits, labels, pid, rw_skip, poly_def_only=(rule == INF_AXIOM)):
+            if not demodulate_clause(arena, self.rewrites, self.proof, lits, labels, pid, rw_skip, self._arith_ground_only(), poly_def_only=(rule == INF_AXIOM)):
                 return (None, None)
             if len(lits) == 0:
                 return ((pid, labels^), None)
 
         # In-clause `mkNeqConvs` (`Rewrite.sml:272-397`) and `expandAbbrevs` (`Rule.sml:531-554`).
         if rule != INF_AXIOM and len(lits) >= 2:
-            if not self._apply_neq_convs(arena, lits, pid):
+            if not apply_neq_convs(arena, self.proof, lits, pid, self._arith_ground_only()):
                 return (None, None)
             if len(lits) == 0:
                 return ((pid, labels^), None)
         if rule != INF_AXIOM and len(lits) >= 1:
-            if not self._apply_expand_abbrevs(arena, lits, pid):
+            if not expand_abbrevs(arena, self.proof, lits, pid, self._arith_ground_only()):
                 return (None, None)
             if len(lits) == 0:
                 return ((pid, labels^), None)
@@ -1047,7 +940,7 @@ struct Prover(Movable):
             return (pid, labels^)
 
         if len(self.rewrites.rules) > 0:
-            if not self._demodulate_clause(arena, lits, labels, pid, pid):
+            if not demodulate_clause(arena, self.rewrites, self.proof, lits, labels, pid, pid, self._arith_ground_only()):
                 return None
             if len(lits) == 0:
                 return (pid, labels^)
@@ -1361,7 +1254,7 @@ struct Prover(Movable):
             return (UInt8(0), None, (pid, left_labels^), List[Int32]())
 
         if len(self.rewrites.rules) > 0:
-            if not self._demodulate_clause(arena, lits, left_labels, pid, pid):
+            if not demodulate_clause(arena, self.rewrites, self.proof, lits, left_labels, pid, pid, self._arith_ground_only()):
                 return (UInt8(1), None, None, self._strip_label(left_labels, new_lvl))
             if len(lits) == 0:
                 return (UInt8(0), None, (pid, left_labels^), List[Int32]())
@@ -1946,7 +1839,7 @@ struct Prover(Movable):
         if ((not self.config.use_sos or given.is_sos)
                 and given.origin_name != "equals_split"
                 and len(self.rewrites.rules) > 0):
-            if not self._demodulate_clause(arena, given.lits, given.labels, given.proof_id, given.proof_id):
+            if not demodulate_clause(arena, self.rewrites, self.proof, given.lits, given.labels, given.proof_id, given.proof_id, self._arith_ground_only()):
                 return (False, None)
             if given.is_empty():
                 var proved = self._resolve_contradiction_loop(arena, given.proof_id, given.labels.copy())
@@ -1955,7 +1848,7 @@ struct Prover(Movable):
                 return (False, None)
 
         if len(given.lits) >= 2:
-            if not self._apply_neq_convs(arena, given.lits, given.proof_id):
+            if not apply_neq_convs(arena, self.proof, given.lits, given.proof_id, self._arith_ground_only()):
                 return (False, None)
             if given.is_empty():
                 var proved = self._resolve_contradiction_loop(arena, given.proof_id, given.labels.copy())
@@ -1964,7 +1857,7 @@ struct Prover(Movable):
                 return (False, None)
 
         if len(given.lits) >= 1:
-            if not self._apply_expand_abbrevs(arena, given.lits, given.proof_id):
+            if not expand_abbrevs(arena, self.proof, given.lits, given.proof_id, self._arith_ground_only()):
                 return (False, None)
             if given.is_empty():
                 var proved = self._resolve_contradiction_loop(arena, given.proof_id, given.labels.copy())

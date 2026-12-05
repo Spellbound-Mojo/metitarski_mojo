@@ -36,6 +36,7 @@ MetiTarski Mojo is split into two packages and a small CLI runner:
 | `src/metitarski/tptp.mojo` | Iterative MetiTarski 2.4 TPTP FOF/CNF/Axiom lexer, parser, `include(...)` loader, and CNF converter |
 | `src/metitarski/prover.mojo` | Main iterative saturation loop (`Prover`, `prove_staged`) |
 | `src/metitarski/inference.mojo` | Derived clauses and pure case-split, Sturm, ordered resolution, reflexivity, and paramodulation generation |
+| `src/metitarski/clause_simplification.mojo` | Demodulation, negative-equality conversion, and abbreviation expansion |
 | `src/metitarski/prover_config.mojo` | Prover tuning options and faithful MetiTarski 2.4 preset (`ProverConfig`) |
 | `src/metitarski/prove_result.mojo` | Proof-search outcome, status constants, and search statistics (`ProveResult`) |
 | `src/metitarski_judgment/domain_check.mojo` | Finite-real domain classifier (`DomainContext`, `classify_scalar_domain`) |
