@@ -12,7 +12,7 @@ interval conflicts, and 1D nonlinear polynomial systems never call Z3 at all.
 
 | Tier | Method | Typical cost | What it handles |
 |---|---|---|---|
-| **Tier 0** | `ModelHistory` ring buffer | Nanoseconds | Re-tests new algebraic clauses against recent exact `apn_mojo.Rational` witness points. Returns `RCF_SAT` right away if a saved model satisfies all clauses. |
+| **Tier 0** | `ModelHistory` bounded history | Nanoseconds | Re-tests new algebraic clauses against recent exact `apn_mojo.Rational` witness points. Returns `RCF_SAT` right away if a saved model satisfies all clauses. |
 | **Tier 0.5** | Canonical & subset UNSAT cache | Microseconds | Caches canonical query keys and checks whether a known UNSAT subset is already contained in the query (immediate `RCF_UNSAT`). |
 | **Tier 1** | Exact-rational ICP + linear elimination | Microseconds | Propagates exact rational bounds, substitutes linear equalities (`x = P(other_vars)`), extracts sum-of-squares boxes (`x^2 + y^2 <= c`), and prunes empty boxes. |
 | **Tier 1.25** | Box-interior probing & 1D relaxation | Microseconds | Samples rational box midpoints and diagonal 1D projections to catch easy multivariate `RCF_SAT` cases without calling Z3. |

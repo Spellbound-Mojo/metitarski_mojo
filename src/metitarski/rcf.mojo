@@ -1,5 +1,5 @@
 """In-process 4-tier RCF cascade for MetiTarski:
-  Tier 0:   Exact rational Model-History ring buffer (nanoseconds; Passmore/Paulson/de Moura 2012)
+  Tier 0:   Exact rational bounded model history (nanoseconds; Passmore/Paulson/de Moura 2012)
   Tier 0.5: Bounded canonical query memoization cache
   Tier 1:   Fast exact-rational Interval Constraint Propagation (ICP) (microseconds)
   Tier 1.5: Exact-rational univariate CAD (`poly_mojo` Descartes root isolation)
@@ -20,6 +20,10 @@ from z3_mojo import (
     Ast as Z3Ast,
 )
 from .z3_backend import Z3Backend
+from .z3_translation import translate_term_with_vars_z3, assert_ground_clauses_z3
+from .model_eval import _eval_term_rat, _eval_lit_rat_memo, _model_satisfies_clauses
+from .model_history import ModelHistory
+from .rcf_cache import RCFCache, _query_cache_key
 from .term import (
     TermArena, TermId, SymId, VarId,
     KIND_VAR, KIND_RAT, KIND_APP,
@@ -92,138 +96,6 @@ def _assert_pi_bounds_z3(ctx: Z3Context, mut solver: Z3Solver, pi_ast: Z3Ast, ti
     solver.assert_formula(ctx.mk_lt(pi_ast, ctx.mk_real(bounds[1])))
 
 
-def _eval_term_rat_memo(
-    arena: TermArena,
-    root: TermId,
-    model: Dict[SymId, Rational],
-    mut memo: Dict[TermId, Rational],
-) raises -> Optional[Rational]:
-    """Iterative exact rational evaluation of a ground algebraic term under `model`, reusing `memo`."""
-    if root in memo:
-        return memo[root]
-    var work: List[Tuple[TermId, Bool]] = [(root, False)]
-    while len(work) > 0:
-        var item = work.pop()
-        var cur = item[0]
-        var visited = item[1]
-        if cur in memo:
-            continue
-        ref node = arena.nodes[Int(cur)]
-        if node.kind == KIND_RAT:
-            memo[cur] = arena.rat_value(cur)
-            continue
-        if node.kind == KIND_VAR:
-            return None
-        var sym = node.sym
-        var arity = Int(node.arity)
-        if arity == 0:
-            var v = model.get(sym)
-            if case .Some(rv) = v:
-                memo[cur] = rv
-                continue
-            return None
-        if not visited:
-            work.append((cur, True))
-            var start = Int(node.data)
-            for i in range(arity - 1, -1, -1):
-                work.append((arena.arg_pool[start + i], False))
-            continue
-        var start = Int(node.data)
-        if sym == SYM_NEG and arity == 1:
-            memo[cur] = -memo[arena.arg_pool[start]]
-        elif sym == SYM_ADD and arity == 2:
-            memo[cur] = memo[arena.arg_pool[start]] + memo[arena.arg_pool[start + 1]]
-        elif sym == SYM_SUB and arity == 2:
-            memo[cur] = memo[arena.arg_pool[start]] - memo[arena.arg_pool[start + 1]]
-        elif sym == SYM_MUL and arity == 2:
-            memo[cur] = memo[arena.arg_pool[start]] * memo[arena.arg_pool[start + 1]]
-        elif sym == SYM_DIV and arity == 2:
-            var den = memo[arena.arg_pool[start + 1]]
-            if den.sign() == 0:
-                return None
-            memo[cur] = memo[arena.arg_pool[start]] / den
-        elif sym == SYM_POW and arity == 2:
-            var base = memo[arena.arg_pool[start]]
-            var exp_r = memo[arena.arg_pool[start + 1]]
-            if exp_r.denominator() != Integer(1) or exp_r.sign() < 0 or exp_r.numerator() > Integer(4096):
-                return None
-            var ei: Int
-            try:
-                ei = Int(exp_r.numerator())
-            except:
-                return None
-            if ei < 0 or ei > 4096:
-                return None
-            if ei == 0 and base.sign() == 0:
-                return None
-            var acc = Rational(1)
-            var b = base
-            var e = ei
-            while e > 0:
-                if (e & 1) != 0:
-                    acc = acc * b
-                e >>= 1
-                if e > 0:
-                    b = b * b
-            memo[cur] = acc
-        else:
-            return None
-    if root in memo:
-        return memo[root]
-    return None
-
-
-def _eval_term_rat(arena: TermArena, root: TermId, model: Dict[SymId, Rational]) raises -> Optional[Rational]:
-    """Iterative exact rational evaluation of a ground algebraic term under `model`."""
-    var memo = Dict[TermId, Rational]()
-    return _eval_term_rat_memo(arena, root, model, memo)
-
-
-def _eval_lit_rat_memo(
-    arena: TermArena,
-    lit: Literal,
-    model: Dict[SymId, Rational],
-    mut memo: Dict[TermId, Rational],
-) raises -> Optional[Bool]:
-    if not arena.is_app(lit.atom):
-        return None
-    var sym = arena.nodes[Int(lit.atom)].sym
-    if sym != SYM_LE and sym != SYM_EQ:
-        return None
-    var lv = _eval_term_rat_memo(arena, arena.arg(lit.atom, 0), model, memo)
-    var rv = _eval_term_rat_memo(arena, arena.arg(lit.atom, 1), model, memo)
-    if not lv or not rv:
-        return None
-    var holds = (lv.value() <= rv.value()) if sym == SYM_LE else (lv.value() == rv.value())
-    return (not holds) if lit.negated else holds
-
-
-def _eval_lit_rat(arena: TermArena, lit: Literal, model: Dict[SymId, Rational]) raises -> Optional[Bool]:
-    var memo = Dict[TermId, Rational]()
-    return _eval_lit_rat_memo(arena, lit, model, memo)
-
-
-def _model_satisfies_clauses(
-    arena: TermArena,
-    clauses: List[List[Literal]],
-    model: Dict[SymId, Rational],
-) raises -> Bool:
-    # Share one term-evaluation memo across all clauses and check newest clauses first!
-    var memo = Dict[TermId, Rational]()
-    for i in range(len(clauses) - 1, -1, -1):
-        ref cl = clauses[i]
-        var clause_sat = False
-        for j in range(len(cl)):
-            var ev = _eval_lit_rat_memo(arena, cl[j], model, memo)
-            if case .Some(val) = ev:
-                if val:
-                    clause_sat = True
-                    break
-        if not clause_sat:
-            return False
-    return True
-
-
 def _eval_zero_var_clauses(
     arena: TermArena,
     clauses: List[List[Literal]],
@@ -253,38 +125,6 @@ def _eval_zero_var_clauses(
                 return RCF_UNSAT
             any_unknown = True
     return RCF_UNKNOWN if any_unknown else RCF_SAT
-
-
-def _clause_key(cl: List[Literal]) -> String:
-    var s = String()
-    for j in range(len(cl)):
-        if j > 0:
-            s += "|"
-        if cl[j].negated:
-            s += "~"
-        s += String(Int(cl[j].atom))
-    return s^
-
-
-def _query_cache_key(clauses: List[List[Literal]]) -> String:
-    """Canonical sorted string key for a set of ground algebraic clauses."""
-    var parts = List[String](capacity=len(clauses))
-    for i in range(len(clauses)):
-        parts.append(_clause_key(clauses[i]))
-    # Insertion sort clause strings.
-    for i in range(1, len(parts)):
-        var key = parts[i]
-        var j = i - 1
-        while j >= 0 and key < parts[j]:
-            parts[j + 1] = parts[j]
-            j -= 1
-        parts[j + 1] = key
-    var out = String()
-    for i in range(len(parts)):
-        if i > 0:
-            out += ";"
-        out += parts[i]
-    return out^
 
 
 def _subst_sym_in_term(
@@ -1116,7 +956,7 @@ def sturm_deduce_sf_bounds(
 
 struct RCFEngine(Movable):
     """In-process RCF oracle with:
-      - Tier 0:   Model-History ring buffer
+      - Tier 0:   bounded model history
       - Tier 0.5: Exact canonical cache + subset UNSAT cache (`RCF.sml` `rcf_fml_ht`)
       - Tier 0.75: Constdef & linear variable elimination (`RCF.sml` `no_constdefs`)
       - Tier 1:   Linear + sum-of-squares ICP
@@ -1127,15 +967,9 @@ struct RCFEngine(Movable):
       - Tier 2/3: In-process `z3_mojo` (`libz3` `qfnra-nlsat` / `QF_NRA` / `NRA`)
     """
 
-    var model_history: List[Dict[SymId, Rational]]
-    var cache: Dict[String, UInt8]
-    var cache_used_smt: Dict[String, Bool]
-    var unsat_cores: List[List[String]]
-    var unsat_core_used_smt: List[Bool]
+    var model_history: ModelHistory
+    var cache: RCFCache
     var last_unsat_used_smt: Bool
-    var max_models: Int
-    var max_cache: Int
-    var max_unsat_cores: Int
     var rlimit: Int
     var tlimit_ms: Int
     var stats: RCFStats
@@ -1148,95 +982,21 @@ struct RCFEngine(Movable):
         max_models: Int = 64,
         max_cache: Int = 4096,
     ):
-        self.model_history = List[Dict[SymId, Rational]]()
-        self.cache = Dict[String, UInt8]()
-        self.cache_used_smt = Dict[String, Bool]()
-        self.unsat_cores = List[List[String]]()
-        self.unsat_core_used_smt = List[Bool]()
+        self.model_history = ModelHistory(max_models)
+        self.cache = RCFCache(max_cache)
         self.last_unsat_used_smt = False
-        self.max_models = max_models
-        self.max_cache = max_cache
-        self.max_unsat_cores = 512
         self.rlimit = rlimit
         self.tlimit_ms = tlimit_ms
         self.stats = RCFStats()
         self._z3 = Z3Backend()
 
-    def _record_model(mut self, var m: Dict[SymId, Rational]):
-        if len(m) == 0:
-            return
-        # Guard against huge-denominator witnesses poisoning `_eval_term_rat` on high-degree queries.
-        for entry in m.items():
-            if (
-                entry.value.numerator().magnitude_bit_length() > 36
-                or entry.value.denominator().magnitude_bit_length() > 20
-            ):
-                return
-        if len(self.model_history) >= self.max_models:
-            _ = self.model_history.pop(0)
-        self.model_history.append(m^)
-
-    def _record_cache(mut self, key: String, verdict: UInt8):
-        if len(self.cache) >= self.max_cache:
-            self.cache.clear()
-            self.cache_used_smt.clear()
-        self.cache[key] = verdict
-
     def clear_unknown_cache(mut self):
         """Remove cached `RCF_UNKNOWN` entries before a full-budget retry."""
-        var to_drop = List[String]()
-        for entry in self.cache.items():
-            if entry.value == RCF_UNKNOWN:
-                to_drop.append(entry.key)
-        for i in range(len(to_drop)):
-            _ = self.cache.pop(to_drop[i], RCF_UNKNOWN)
-            _ = self.cache_used_smt.pop(to_drop[i], False)
-
-    def _record_unsat_core(mut self, clauses: List[List[Literal]], used_smt: Bool = False):
-        if len(clauses) == 0 or len(clauses) > 12:
-            return
-        var keys = List[String](capacity=len(clauses))
-        var seen = Dict[String, Bool]()
-        for i in range(len(clauses)):
-            var k = _clause_key(clauses[i])
-            if k not in seen:
-                seen[k] = True
-                keys.append(k^)
-        if len(self.unsat_cores) >= self.max_unsat_cores:
-            _ = self.unsat_cores.pop(0)
-            _ = self.unsat_core_used_smt.pop(0)
-        self.unsat_cores.append(keys^)
-        self.unsat_core_used_smt.append(used_smt)
-
-    def _has_subset_unsat(self, clauses: List[List[Literal]]) -> Tuple[Bool, Bool]:
-        if len(self.unsat_cores) == 0:
-            return (False, False)
-        var q_set = Dict[String, Bool]()
-        for i in range(len(clauses)):
-            q_set[_clause_key(clauses[i])] = True
-        var matched_smt = False
-        for ci in range(len(self.unsat_cores) - 1, -1, -1):
-            ref core = self.unsat_cores[ci]
-            if len(core) > len(q_set):
-                continue
-            var sub = True
-            for j in range(len(core)):
-                if core[j] not in q_set:
-                    sub = False
-                    break
-            if sub:
-                if not self.unsat_core_used_smt[ci]:
-                    return (True, False)
-                matched_smt = True
-        if matched_smt:
-            return (True, True)
-        return (False, False)
+        self.cache.clear_unknown(RCF_UNKNOWN)
 
     def _finish_unsat(mut self, ckey: String, clauses: List[List[Literal]], used_smt: Bool = False) -> UInt8:
         self.last_unsat_used_smt = used_smt
-        self._record_cache(ckey, RCF_UNSAT)
-        self.cache_used_smt[ckey] = used_smt
-        self._record_unsat_core(clauses, used_smt=used_smt)
+        self.cache.record_unsat(ckey, clauses, RCF_UNSAT, used_smt)
         return RCF_UNSAT
 
     def _mk_z3_const_map(
@@ -1256,56 +1016,6 @@ struct RCFEngine(Movable):
             if sid == SYM_PI and inject_pi:
                 _assert_pi_bounds_z3(ctx, solver, ct, tight=tight_pi)
         return const_map^
-
-    def _assert_ground_clauses_z3(
-        mut self,
-        arena: TermArena,
-        ctx: Z3Context,
-        mut solver: Z3Solver,
-        clauses: List[List[Literal]],
-        const_map: Dict[SymId, Z3Ast],
-    ) raises -> UInt8:
-        """Translate and assert ground polynomial clauses into `solver`.
-
-        Returns `0` (asserted), `1` (empty clause encountered -> UNSAT), or `2` (untranslatable).
-        """
-        for i in range(len(clauses)):
-            ref cl = clauses[i]
-            if len(cl) == 0:
-                return 1
-            var z3_lits = List[Z3Ast](capacity=len(cl))
-            for j in range(len(cl)):
-                ref lit = cl[j]
-                if not arena.is_app(lit.atom):
-                    self.stats.smt_unknowns += 1
-                    return 2
-                var psym = arena.nodes[Int(lit.atom)].sym
-                if psym != SYM_LE and psym != SYM_EQ:
-                    self.stats.smt_unknowns += 1
-                    return 2
-                var lt_opt = self._translate_term(arena, arena.arg(lit.atom, 0), ctx, const_map)
-                var rt_opt = self._translate_term(arena, arena.arg(lit.atom, 1), ctx, const_map)
-                if not lt_opt or not rt_opt:
-                    self.stats.smt_unknowns += 1
-                    return 2
-                var atom_t = (
-                    ctx.mk_le(lt_opt.value(), rt_opt.value())
-                    if psym == SYM_LE
-                    else ctx.mk_eq(lt_opt.value(), rt_opt.value())
-                )
-                z3_lits.append(ctx.mk_not(atom_t) if lit.negated else atom_t)
-            solver.assert_formula(z3_lits[0] if len(z3_lits) == 1 else ctx.mk_or(z3_lits))
-        return 0
-
-    def _translate_term(
-        self,
-        arena: TermArena,
-        root: TermId,
-        ctx: Z3Context,
-        const_map: Dict[SymId, Z3Ast],
-    ) raises -> Optional[Z3Ast]:
-        """Iterative translation of ground polynomial term to `z3_mojo.Ast`."""
-        return self._translate_term_with_vars(arena, root, ctx, const_map, Dict[VarId, Z3Ast]())
 
     def _try_univar_cad(
         mut self,
@@ -1341,8 +1051,8 @@ struct RCFEngine(Movable):
                 var m = Dict[SymId, Rational]()
                 m[s0] = qv
                 if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, m):
-                    self._record_model(m^)
-            self._record_cache(ckey, RCF_SAT)
+                    self.model_history.record(m^)
+            self.cache.record(ckey, RCF_SAT)
             return RCF_SAT
         return RCF_UNKNOWN
 
@@ -1391,8 +1101,8 @@ struct RCFEngine(Movable):
                     m[SYM_PI] = (bx_pi.lo + bx_pi.hi) / Rational(2)
                     if _model_satisfies_clauses(arena, work_clauses, m):
                         if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, m):
-                            self._record_model(m^)
-                        self._record_cache(ckey, RCF_SAT)
+                            self.model_history.record(m^)
+                        self.cache.record(ckey, RCF_SAT)
                         return RCF_SAT
         return RCF_UNKNOWN
 
@@ -1420,8 +1130,8 @@ struct RCFEngine(Movable):
                     m[sym_list[si]] = qv
                 if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, m):
                     self.stats.model_hits += 1
-                    self._record_model(m^)
-            self._record_cache(ckey, RCF_SAT)
+                    self.model_history.record(m^)
+            self.cache.record(ckey, RCF_SAT)
             return RCF_SAT
         return RCF_UNKNOWN
 
@@ -1486,8 +1196,8 @@ struct RCFEngine(Movable):
                     return RCF_UNKNOWN
                 if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, bm):
                     self.stats.model_hits += 1
-                    self._record_model(bm^)
-            self._record_cache(ckey, RCF_SAT)
+                    self.model_history.record(bm^)
+            self.cache.record(ckey, RCF_SAT)
             return RCF_SAT
         return RCF_UNKNOWN
 
@@ -1524,10 +1234,11 @@ struct RCFEngine(Movable):
         solver.set_timeout_ms(hard_tlim)
 
         var const_map = self._mk_z3_const_map(ctx, solver, sym_list, inject_pi_fallback, tight_pi=False)
-        var assert_rc = self._assert_ground_clauses_z3(arena, ctx, solver, work_clauses, const_map)
+        var assert_rc = assert_ground_clauses_z3(arena, ctx, solver, work_clauses, const_map)
         if assert_rc == 1:
             return self._finish_unsat(ckey, clauses)
         if assert_rc == 2:
+            self.stats.smt_unknowns += 1
             return RCF_UNKNOWN
 
         var t_smt0 = perf_counter_ns()
@@ -1560,13 +1271,13 @@ struct RCFEngine(Movable):
                         break
                 if all_rat and len(new_model) > 0:
                     if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, new_model):
-                        self._record_model(new_model^)
-            self._record_cache(ckey, RCF_SAT)
+                        self.model_history.record(new_model^)
+            self.cache.record(ckey, RCF_SAT)
             return RCF_SAT
         if not quick:
             self.stats.smt_unknowns += 1
             if cache_unknown:
-                self._record_cache(ckey, RCF_UNKNOWN)
+                self.cache.record(ckey, RCF_UNKNOWN)
         return RCF_UNKNOWN
 
     def check_sat(
@@ -1588,28 +1299,22 @@ struct RCFEngine(Movable):
         if case .Some(v) = cached:
             self.stats.cache_hits += 1
             if v == RCF_UNSAT:
-                self.last_unsat_used_smt = self.cache_used_smt.get(ckey).or_else(False)
+                self.last_unsat_used_smt = self.cache.used_smt_for(ckey)
             return v
-        var sub_hit = self._has_subset_unsat(clauses)
+        var sub_hit = self.cache.has_subset_unsat(clauses)
         if sub_hit[0]:
             self.stats.cache_hits += 1
             self.last_unsat_used_smt = sub_hit[1]
-            self._record_cache(ckey, RCF_UNSAT)
-            self.cache_used_smt[ckey] = sub_hit[1]
+            self.cache.record(ckey, RCF_UNSAT)
+            self.cache.set_used_smt(ckey, sub_hit[1])
             return RCF_UNSAT
 
-        # Tier 0.5: Exact rational Model-History ring buffer (most recent first).
+        # Tier 0.5: Exact rational bounded model history (most recent first).
         var pi_b7_hist = _pi_bounds_7()
-        for m_idx in range(len(self.model_history) - 1, -1, -1):
-            ref hm = self.model_history[m_idx]
-            if SYM_PI in hm:
-                var pv = hm[SYM_PI]
-                if pv <= pi_b7_hist[0] or pv >= pi_b7_hist[1]:
-                    continue
-            if _model_satisfies_clauses(arena, clauses, hm):
-                self.stats.model_hits += 1
-                self._record_cache(ckey, RCF_SAT)
-                return RCF_SAT
+        if self.model_history.has_satisfying_model(arena, clauses, pi_b7_hist):
+            self.stats.model_hits += 1
+            self.cache.record(ckey, RCF_SAT)
+            return RCF_SAT
 
         # Tier 0.75: Exact constdef & linear variable elimination (`x = q` / `x = P(other_vars)`).
         var elim = _eliminate_linear_eqs(arena, clauses)
@@ -1632,8 +1337,8 @@ struct RCFEngine(Movable):
             var pm = probe_model.take()
             if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, pm):
                 self.stats.model_hits += 1
-                self._record_model(pm^)
-                self._record_cache(ckey, RCF_SAT)
+                self.model_history.record(pm^)
+                self.cache.record(ckey, RCF_SAT)
                 return RCF_SAT
 
         # Tier 1.4: Single-polynomial univariate Sturm check against tight ICP boxes.
@@ -1665,8 +1370,8 @@ struct RCFEngine(Movable):
             if zv == RCF_SAT:
                 if len(elim_defs) == 0 or _back_substitute_model(arena, clauses, elim_defs, empty_m):
                     if len(empty_m) > 0:
-                        self._record_model(empty_m^)
-                self._record_cache(ckey, RCF_SAT)
+                        self.model_history.record(empty_m^)
+                self.cache.record(ckey, RCF_SAT)
                 return RCF_SAT
             if zv == RCF_UNSAT:
                 self.stats.icp_unsats += 1
@@ -1904,8 +1609,8 @@ struct RCFEngine(Movable):
             for j in range(len(cl)):
                 ref lit = cl[j]
                 var psym = arena.nodes[Int(lit.atom)].sym
-                var lt_opt = self._translate_term_with_vars(arena, arena.arg(lit.atom, 0), ctx, const_map, var_map)
-                var rt_opt = self._translate_term_with_vars(arena, arena.arg(lit.atom, 1), ctx, const_map, var_map)
+                var lt_opt = translate_term_with_vars_z3(arena, arena.arg(lit.atom, 0), ctx, const_map, var_map)
+                var rt_opt = translate_term_with_vars_z3(arena, arena.arg(lit.atom, 1), ctx, const_map, var_map)
                 if not lt_opt or not rt_opt:
                     self.stats.smt_unknowns += 1
                     return RCF_UNKNOWN
@@ -2030,103 +1735,6 @@ struct RCFEngine(Movable):
         )
         return verdict == RCF_UNSAT
 
-    def _translate_term_with_vars(
-        self,
-        arena: TermArena,
-        root: TermId,
-        ctx: Z3Context,
-        const_map: Dict[SymId, Z3Ast],
-        var_map: Dict[VarId, Z3Ast],
-    ) raises -> Optional[Z3Ast]:
-        """Iterative translation of polynomial term (with optional `KIND_VAR` variables) to `z3_mojo.Ast`."""
-        var memo = Dict[TermId, Z3Ast]()
-        var work: List[Tuple[TermId, Bool]] = [(root, False)]
-        while len(work) > 0:
-            var item = work.pop()
-            var cur = item[0]
-            var visited = item[1]
-            if cur in memo:
-                continue
-            ref node = arena.nodes[Int(cur)]
-            if node.kind == KIND_RAT:
-                memo[cur] = ctx.mk_real(arena.rat_value(cur))
-                continue
-            if node.kind == KIND_VAR:
-                var found_v = var_map.get(node.data)
-                if case .Some(vt) = found_v:
-                    memo[cur] = vt
-                    continue
-                return None
-            var sym = node.sym
-            var arity = Int(node.arity)
-            if arity == 0:
-                var found = const_map.get(sym)
-                if case .Some(ct) = found:
-                    memo[cur] = ct
-                    continue
-                return None
-            if not visited:
-                work.append((cur, True))
-                var start = Int(node.data)
-                for i in range(arity - 1, -1, -1):
-                    work.append((arena.arg_pool[start + i], False))
-                continue
-            var start = Int(node.data)
-            if sym == SYM_NEG and arity == 1:
-                memo[cur] = ctx.mk_neg(memo[arena.arg_pool[start]])
-            elif sym == SYM_ADD and arity == 2:
-                memo[cur] = ctx.mk_add(memo[arena.arg_pool[start]], memo[arena.arg_pool[start + 1]])
-            elif sym == SYM_SUB and arity == 2:
-                memo[cur] = ctx.mk_sub(memo[arena.arg_pool[start]], memo[arena.arg_pool[start + 1]])
-            elif sym == SYM_MUL and arity == 2:
-                memo[cur] = ctx.mk_mul(memo[arena.arg_pool[start]], memo[arena.arg_pool[start + 1]])
-            elif sym == SYM_POW and arity == 2:
-                var exp_id = arena.arg_pool[start + 1]
-                if not arena.is_rat(exp_id):
-                    return None
-                var er = arena.rat_value(exp_id)
-                if er.denominator() != Integer(1) or er.sign() < 0 or er.numerator() > Integer(4096):
-                    return None
-                var ei: Int
-                try:
-                    ei = Int(er.numerator())
-                except:
-                    return None
-                if ei < 0 or ei > 4096:
-                    return None
-                if ei == 0:
-                    var base_id = arena.arg_pool[start]
-                    var provably_nonzero = (
-                        (arena.is_rat(base_id) and arena.rat_value(base_id).sign() != 0)
-                        or (arena.is_app(base_id) and Int(arena.nodes[Int(base_id)].arity) == 0
-                            and arena.nodes[Int(base_id)].sym == SYM_PI)
-                    )
-                    if not provably_nonzero:
-                        return None
-                    memo[cur] = ctx.mk_real(1)
-                else:
-                    var base = memo[arena.arg_pool[start]]
-                    var acc = base
-                    var has_acc = False
-                    var p = base
-                    var e = ei
-                    while e > 0:
-                        if (e & 1) != 0:
-                            if not has_acc:
-                                acc = p
-                                has_acc = True
-                            else:
-                                acc = ctx.mk_mul(acc, p)
-                        e >>= 1
-                        if e > 0:
-                            p = ctx.mk_mul(p, p)
-                    memo[cur] = acc
-            else:
-                return None
-        if root in memo:
-            return memo[root]
-        return None
-
     def check_univ_clause_false(
         mut self,
         mut arena: TermArena,
@@ -2206,8 +1814,8 @@ struct RCFEngine(Movable):
             for i in range(len(lits)):
                 ref lit = lits[i]
                 var psym = arena.nodes[Int(lit.atom)].sym
-                var lt_opt = self._translate_term_with_vars(arena, arena.arg(lit.atom, 0), ctx, const_map, var_map)
-                var rt_opt = self._translate_term_with_vars(arena, arena.arg(lit.atom, 1), ctx, const_map, var_map)
+                var lt_opt = translate_term_with_vars_z3(arena, arena.arg(lit.atom, 0), ctx, const_map, var_map)
+                var rt_opt = translate_term_with_vars_z3(arena, arena.arg(lit.atom, 1), ctx, const_map, var_map)
                 if not lt_opt or not rt_opt:
                     self.stats.smt_unknowns += 1
                     return False
@@ -2256,10 +1864,11 @@ struct RCFEngine(Movable):
             bvars.append(bv)
 
         # Assert ground algebraic clauses.
-        var assert_rc = self._assert_ground_clauses_z3(arena, ctx, solver, alg_clauses, const_map)
+        var assert_rc = assert_ground_clauses_z3(arena, ctx, solver, alg_clauses, const_map)
         if assert_rc == 1:
             return True
         if assert_rc == 2:
+            self.stats.smt_unknowns += 1
             return False
 
         # Build `(forall ((q_0 Real) ...) (or L1 ... Lk))`.
@@ -2267,8 +1876,8 @@ struct RCFEngine(Movable):
         for i in range(len(lits)):
             ref lit = lits[i]
             var psym = arena.nodes[Int(lit.atom)].sym
-            var lt_opt = self._translate_term_with_vars(arena, arena.arg(lit.atom, 0), ctx, const_map, var_map)
-            var rt_opt = self._translate_term_with_vars(arena, arena.arg(lit.atom, 1), ctx, const_map, var_map)
+            var lt_opt = translate_term_with_vars_z3(arena, arena.arg(lit.atom, 0), ctx, const_map, var_map)
+            var rt_opt = translate_term_with_vars_z3(arena, arena.arg(lit.atom, 1), ctx, const_map, var_map)
             if not lt_opt or not rt_opt:
                 self.stats.smt_unknowns += 1
                 return False
@@ -2368,10 +1977,11 @@ struct RCFEngine(Movable):
         var inject_pi_u = (SYM_PI in syms)
         var const_map = self._mk_z3_const_map(ctx, solver, sym_list, inject_pi_u, tight_pi=True)
 
-        var assert_rc = self._assert_ground_clauses_z3(arena, ctx, solver, alg_clauses, const_map)
+        var assert_rc = assert_ground_clauses_z3(arena, ctx, solver, alg_clauses, const_map)
         if assert_rc == 1:
             return True
         if assert_rc == 2:
+            self.stats.smt_unknowns += 1
             return False
 
         for ci in range(len(univ_clauses)):
@@ -2396,8 +2006,8 @@ struct RCFEngine(Movable):
             for j in range(len(ucl)):
                 ref lit = ucl[j]
                 var psym = arena.nodes[Int(lit.atom)].sym
-                var lt_opt = self._translate_term_with_vars(arena, arena.arg(lit.atom, 0), ctx, const_map, var_map)
-                var rt_opt = self._translate_term_with_vars(arena, arena.arg(lit.atom, 1), ctx, const_map, var_map)
+                var lt_opt = translate_term_with_vars_z3(arena, arena.arg(lit.atom, 0), ctx, const_map, var_map)
+                var rt_opt = translate_term_with_vars_z3(arena, arena.arg(lit.atom, 1), ctx, const_map, var_map)
                 if not lt_opt or not rt_opt:
                     self.stats.smt_unknowns += 1
                     return False

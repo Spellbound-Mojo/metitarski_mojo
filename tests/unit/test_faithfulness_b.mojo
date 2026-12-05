@@ -40,7 +40,7 @@ from metitarski.rewrite import rewrite_neq_convs_one_step, _term_contains_sym
 from metitarski.waiting import WaitingQueue, DEFAULT_MAX_WEIGHT, clause_priority_weight
 from metitarski.univar_cad import _f64_iv_mul, _f64_iv_pow, bap_multivar_icp, CAD_UNKNOWN
 from metitarski.net import LiteralNet
-from metitarski.prover import _DerivedClause
+from metitarski.inference import _DerivedClause
 from metitarski_judgment import reconstruct_recipe
 
 

@@ -15,11 +15,8 @@ from .clause import (
     merge_labels, rename_clause_apart, clause_subsumes,
 )
 from .kbo import kbo_compare, KBO_GREATER, KBO_LESS, KBO_EQUAL, KBO_INCOMPARABLE, select_maximal_literals
-from .arith import (
-    simplify_clause_arith, product_split_clause, equals_split_clause,
-    square_split_clause, quotient_zero_split_clause,
-)
-from .rcf import RCFEngine, RCF_UNSAT, sturm_deduce_sf_bounds
+from .arith import simplify_clause_arith
+from .rcf import RCFEngine, RCF_UNSAT
 from .waiting import WaitingQueue, clause_priority_weight
 from .net import LiteralNet
 from .rewrite import RewriteSet, UnitStore, rewrite_neq_convs_one_step
@@ -31,13 +28,7 @@ from .prove_result import (
     ProveResult,
     STATUS_PROVED, STATUS_EXHAUSTED, STATUS_LIMIT, STATUS_COUNTEREXAMPLE,
 )
-
-
-def _idx_in_list(idx: Int, lst: List[Int]) -> Bool:
-    for i in range(len(lst)):
-        if lst[i] == idx:
-            return True
-    return False
+from .inference import _idx_in_list, _DerivedClause, collect_case_split_inferences, collect_sturm_inferences
 
 
 def _clause_utility(arena: TermArena, lits: List[Literal]) -> Int:
@@ -55,23 +46,6 @@ def _clause_utility(arena: TermArena, lits: List[Literal]) -> Int:
     return n
 
 
-def _split_lits_by_max(
-    arena: TermArena,
-    lits: List[Literal],
-    ground_only: Bool = True,
-) -> Tuple[List[Literal], List[Literal]]:
-    """Partition `lits` into `(largest_lits, non_largest_lits)` via `select_maximal_literals`."""
-    var sel = select_maximal_literals(arena, lits, ground_only)
-    var max_lits = List[Literal](capacity=len(sel))
-    var non_max = List[Literal](capacity=len(lits))
-    for i in range(len(lits)):
-        if _idx_in_list(i, sel):
-            max_lits.append(lits[i])
-        else:
-            non_max.append(lits[i])
-    return (max_lits^, non_max^)
-
-
 def _has_positive_max_eq(arena: TermArena, cl: Clause, ground_only: Bool = True) -> Bool:
     var sel = select_maximal_literals(arena, cl.lits, ground_only)
     for i in range(len(sel)):
@@ -79,47 +53,6 @@ def _has_positive_max_eq(arena: TermArena, cl: Clause, ground_only: Bool = True)
         if not lit.negated and arena.is_app(lit.atom) and arena.nodes[Int(lit.atom)].sym == SYM_EQ:
             return True
     return False
-
-
-struct _DerivedClause(Copyable, Movable):
-    """One candidate clause derived during a given-clause deduction step prior to uniform-distance
-    and utility-sorted admission (`Resolution.sml:463`, `Active.sml:1325`).
-    """
-
-    var lits: List[Literal]
-    var labels: List[Int32]
-    var is_sos: Bool
-    var rule: UInt8
-    var parents: List[ProofId]
-    var note: String
-    var skip_rewrite_pid: ProofId
-
-    def __init__(
-        out self,
-        var lits: List[Literal],
-        var labels: List[Int32],
-        is_sos: Bool,
-        rule: UInt8,
-        var parents: List[ProofId],
-        note: String,
-        skip_rewrite_pid: ProofId = NO_PROOF,
-    ):
-        self.lits = lits^
-        self.labels = labels^
-        self.is_sos = is_sos
-        self.rule = rule
-        self.parents = parents^
-        self.note = note
-        self.skip_rewrite_pid = skip_rewrite_pid
-
-    def __init__(out self, *, copy: Self):
-        self.lits = copy.lits.copy()
-        self.labels = copy.labels.copy()
-        self.is_sos = copy.is_sos
-        self.rule = copy.rule
-        self.parents = copy.parents.copy()
-        self.note = copy.note
-        self.skip_rewrite_pid = copy.skip_rewrite_pid
 
 
 struct Prover(Movable):
@@ -2429,81 +2362,13 @@ struct Prover(Movable):
         """Collect all deductions of `given` (`Active.deduce`): splits, reflexivity, Sturm bounds,
         indexed binary resolution, and paramodulation. Returns `False` if timed out.
         """
-        var max_part = _split_lits_by_max(arena, given.lits, self.ground_only)
-        ref max_lits = max_part[0]
-        ref non_max_lits = max_part[1]
-
-        # 1. Product sign-splitting restricted to `largestLiterals` (`Active.sml:103`).
-        var p_splits = product_split_clause(arena, max_lits, ground_only=self.ground_only)
-        for si in range(len(p_splits)):
-            var br = p_splits[si].copy()
-            for ni in range(len(non_max_lits)):
-                br.append(non_max_lits[ni])
-            var parents: List[ProofId] = [given.proof_id]
-            # Zero-factor branches contain three replacement literals plus one equality per guard.
-            var product_note = String("product_split_zero") if si == 2 and len(br) > len(given.lits) + 2 else String("product_split")
-            step_derived.append(_DerivedClause(br^, given.labels.copy(), given.is_sos, INF_SPLIT, parents^, product_note))
-
-        # 2. Ground quotient sign-splitting restricted to `largestLiterals` (guarded by config toggle).
-        if self.config.use_quotient_zero_split and (not self.config.use_sos or given.is_sos):
-            var q_splits = quotient_zero_split_clause(arena, max_lits)
-            for si in range(len(q_splits)):
-                var br = q_splits[si].copy()
-                for ni in range(len(non_max_lits)):
-                    br.append(non_max_lits[ni])
-                var parents: List[ProofId] = [given.proof_id]
-                step_derived.append(_DerivedClause(br^, given.labels.copy(), given.is_sos, INF_SPLIT, parents^, "quotient_split"))
-
-        # 3. Equality splitting restricted to `largestLiterals` + Skolem check (`Active.sml:117, 134`).
-        if not self.config.use_sos or given.is_sos:
-            var eq_cands = List[Literal]()
-            var eq_rest = non_max_lits.copy()
-            for mi in range(len(max_lits)):
-                ref ml = max_lits[mi]
-                if (not ml.negated and arena.is_app(ml.atom)
-                        and arena.nodes[Int(ml.atom)].sym == SYM_EQ
-                        and arena.has_skolem_const(ml.atom)):
-                    eq_cands.append(ml)
-                else:
-                    eq_rest.append(ml)
-            if len(eq_cands) > 0:
-                var eq_splits = equals_split_clause(
-                    arena, eq_cands,
-                    skip_piecewise=self.config.skip_piecewise_eq_split,
-                    ground_only=self.ground_only,
-                )
-                for si in range(len(eq_splits)):
-                    var br = eq_splits[si].copy()
-                    for ni in range(len(eq_rest)):
-                        br.append(eq_rest[ni])
-                    var parents: List[ProofId] = [given.proof_id]
-                    step_derived.append(
-                        _DerivedClause(
-                            br^, given.labels.copy(), given.is_sos, INF_SPLIT,
-                            parents^, "equals_split", skip_rewrite_pid=given.proof_id,
-                        )
-                    )
-
-            # 4. Square/product-zero splitting restricted to `largestLiterals` (`Active.sml:236`).
-            var sq_splits = square_split_clause(arena, max_lits, ground_only=self.ground_only)
-            for si in range(len(sq_splits)):
-                var br = sq_splits[si].copy()
-                for ni in range(len(non_max_lits)):
-                    br.append(non_max_lits[ni])
-                var parents: List[ProofId] = [given.proof_id]
-                step_derived.append(_DerivedClause(br^, given.labels.copy(), given.is_sos, INF_SPLIT, parents^, "square_split"))
+        collect_case_split_inferences(arena, given, self.config, self.ground_only, step_derived)
 
         # 5. Reflexivity resolution (`Clause.sml`).
         self._collect_reflexivity_resolve(arena, given, step_derived)
 
         # 6. Exact Sturm nonlinear special-function bound deduction (guarded by config toggle).
-        if self.config.use_sturm_deduce and (not self.config.use_sos or given.is_sos):
-            var sf_bounds = sturm_deduce_sf_bounds(arena, given.lits)
-            for bi in range(len(sf_bounds)):
-                var parents: List[ProofId] = [given.proof_id]
-                step_derived.append(
-                    _DerivedClause(sf_bounds[bi].copy(), given.labels.copy(), given.is_sos, INF_DECISION, parents^, "sturm_sf_bound")
-                )
+        collect_sturm_inferences(arena, given, self.config, step_derived)
 
         # 7. Indexed binary resolution via `LiteralNet`.
         var given_is_lgen_or_gen = (

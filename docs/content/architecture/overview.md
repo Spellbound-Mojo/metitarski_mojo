@@ -27,10 +27,15 @@ MetiTarski Mojo is split into two packages and a small CLI runner:
 | `src/metitarski/univar_cad.mojo` | Exact 1D multi-polynomial Descartes CAD backed by `poly_mojo` (`decide_univariate_rcf`, `check_univar_poly_unsat_on_box`) and nonlinear branch-and-prune ICP (`bap_multivar_icp`) |
 | `src/metitarski/rcf.mojo` | 4-tier in-process `RCFEngine` (`ModelHistory` → subset cache → ICP / linear elim / witness probing → `univar_cad` → `z3_mojo`), algebraic literal deletion, and unsat-core minimization |
 | `src/metitarski/z3_backend.mojo` | Owned lazy Z3 context and cached MetiTarski 2.4 tactic pipelines (`Z3Backend`) |
+| `src/metitarski/z3_translation.mojo` | Iterative polynomial term and ground-clause translation to Z3 ASTs |
+| `src/metitarski/model_eval.mojo` | Pure exact-rational evaluation of terms, literals, and clause models |
+| `src/metitarski/model_history.mojo` | Bounded newest-first exact-model history (`ModelHistory`) |
+| `src/metitarski/rcf_cache.mojo` | Canonical query verdicts, SMT provenance, and bounded subset-UNSAT cores (`RCFCache`) |
 | `src/metitarski/axioms.mojo` | Guarded Tier-0 / Tier-1 special-function bound library (`auto_include_axioms`) and bound audit catalog (`collect_all_audit_bounds`) |
 | `src/metitarski/refute.mojo` | Deterministic multi-scale grid + Halton pre-flight counterexample refuter (`preflight_refute`) |
 | `src/metitarski/tptp.mojo` | Iterative MetiTarski 2.4 TPTP FOF/CNF/Axiom lexer, parser, `include(...)` loader, and CNF converter |
 | `src/metitarski/prover.mojo` | Main iterative saturation loop (`Prover`, `prove_staged`) |
+| `src/metitarski/inference.mojo` | Derived clauses and pure case-split/Sturm inference generation |
 | `src/metitarski/prover_config.mojo` | Prover tuning options and faithful MetiTarski 2.4 preset (`ProverConfig`) |
 | `src/metitarski/prove_result.mojo` | Proof-search outcome, status constants, and search statistics (`ProveResult`) |
 | `src/metitarski_judgment/domain_check.mojo` | Finite-real domain classifier (`DomainContext`, `classify_scalar_domain`) |
