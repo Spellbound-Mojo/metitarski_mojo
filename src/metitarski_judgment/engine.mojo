@@ -12,10 +12,12 @@ Imports ZERO private `_` APIs from `judgment_core`, `termbank`, or `judgment_she
 from metitarski.term import TermArena
 from metitarski.clause import Literal
 from metitarski.axioms import AxiomDef
-from metitarski.prover import (
-    Prover, ProverConfig, ProveResult, prove_staged,
+from metitarski.prover_config import ProverConfig
+from metitarski.prove_result import (
+    ProveResult,
     STATUS_PROVED, STATUS_EXHAUSTED, STATUS_LIMIT, STATUS_COUNTEREXAMPLE,
 )
+from metitarski.prover import Prover, prove_staged
 from metitarski.api import Expr, Formula, Solver, build_goal_clauses
 from .domain_check import DomainContext, DomainCheckResult, classify_scalar_domain, DOMAIN_EMPTY_GOAL
 from .reconstruct import JudgmentRecipe, reconstruct_recipe, EVIDENCE_UNCHECKED

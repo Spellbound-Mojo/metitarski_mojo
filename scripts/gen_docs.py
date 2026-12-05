@@ -926,6 +926,8 @@ def generate_mojo_api() -> str:
 
 def generate_prover_api() -> str:
     prover_m = parse_mojo_file(SRC_MT / "prover.mojo")
+    config_m = parse_mojo_file(SRC_MT / "prover_config.mojo")
+    result_m = parse_mojo_file(SRC_MT / "prove_result.mojo")
     tptp_m = parse_mojo_file(SRC_MT / "tptp.mojo")
     smt2_m = parse_mojo_file(SRC_MT / "smt2.mojo")
     formula_m = parse_mojo_file(SRC_MT / "formula.mojo")
@@ -953,7 +955,7 @@ def generate_prover_api() -> str:
 
     # Section 1: Prover & Configuration
     lines.extend([f"## Prover & configuration {{ #{anchors.claim('prover-and-configuration')} }}", ""])
-    for st in prover_m.structs:
+    for st in config_m.structs + result_m.structs + prover_m.structs:
         featured = {"prove"} if st.name == "Prover" else None
         show_f = st.name != "Prover"
         lines.extend(_render_struct_compact(st, anchors, snippet=SNIPPETS.get(st.name), show_fields=show_f, featured_methods=featured))
@@ -1007,7 +1009,7 @@ def generate_prover_api() -> str:
         "INF_REFL": "Reflexivity resolution on `t != t`",
         "INF_EQUALITY": "Ordered paramodulation or unit demodulation",
     }
-    status_consts = prover_m.consts + [c for c in clause_m.consts if c.name.startswith("INF_") or c.name in ("ProofId", "ClauseId", "NO_PROOF")]
+    status_consts = result_m.consts + [c for c in clause_m.consts if c.name.startswith("INF_") or c.name in ("ProofId", "ClauseId", "NO_PROOF")]
     lines.extend(_render_consts_table(status_consts, "Status and inference constants", anchors, notes=status_notes))
     sym_consts = [c for c in term_m.consts if c.name.startswith("SYM_") or c.name in ("TermId", "SymId", "VarId", "NO_TERM")]
     lines.extend(_render_consts_table(sym_consts, "Built-in symbol IDs", anchors))

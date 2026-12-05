@@ -29,10 +29,12 @@ from .rewrite import RewriteSet, UnitStore
 from .split_stack import SplitStack, SplitFrame, BacktrackResult, labels_subset
 from .refute import preflight_refute
 from .axioms import AxiomDef, BoundRecord, auto_include_axioms, collect_all_audit_bounds
-from .prover import (
-    Prover, ProverConfig, ProveResult, prove_staged,
+from .prover_config import ProverConfig
+from .prove_result import (
+    ProveResult,
     STATUS_PROVED, STATUS_EXHAUSTED, STATUS_LIMIT, STATUS_COUNTEREXAMPLE,
 )
+from .prover import Prover, prove_staged
 from .tptp import ParsedProblem, parse_tptp_conjecture, parse_tptp_file
 from .api import (
     Context, Func, Expr, Formula, Solver,

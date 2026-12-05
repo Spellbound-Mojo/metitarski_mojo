@@ -18,9 +18,8 @@ from z3_mojo import (
     Context as Z3Context,
     Solver as Z3Solver,
     Ast as Z3Ast,
-    Tactic as Z3Tactic,
-    Params as Z3Params,
 )
+from .z3_backend import Z3Backend
 from .term import (
     TermArena, TermId, SymId, VarId,
     KIND_VAR, KIND_RAT, KIND_APP,
@@ -91,32 +90,6 @@ def _assert_pi_bounds_z3(ctx: Z3Context, mut solver: Z3Solver, pi_ast: Z3Ast, ti
     var bounds = _pi_bounds_14() if tight else _pi_bounds_7()
     solver.assert_formula(ctx.mk_lt(ctx.mk_real(bounds[0]), pi_ast))
     solver.assert_formula(ctx.mk_lt(pi_ast, ctx.mk_real(bounds[1])))
-
-
-def _build_nlsat_tactic(
-    ctx: Z3Context,
-    factor: Bool,
-    quick: Bool = False,
-    with_min_mag: Bool = True,
-) raises -> Z3Tactic:
-    """Build MetiTarski 2.4's `nlsat` preprocessing + solving tactic pipeline (`SMT.sml:543-606`)."""
-    var p = Z3Params(ctx)
-    if quick:
-        p.set_uint("max_conflicts", 3)
-    p.set_bool("factor", factor)
-    if with_min_mag:
-        p.set_uint("min_mag", 256)
-    p.set_uint("seed", 0)
-    var t = Z3Tactic("simplify", ctx)
-    t = t.and_then(Z3Tactic("purify-arith", ctx))
-    t = t.and_then(Z3Tactic("propagate-values", ctx))
-    t = t.and_then(Z3Tactic("elim-term-ite", ctx))
-    t = t.and_then(Z3Tactic("solve-eqs", ctx))
-    t = t.and_then(Z3Tactic("simplify", ctx))
-    t = t.and_then(Z3Tactic("tseitin-cnf", ctx))
-    var nl = Z3Tactic("nlsat", ctx).with_params(p)
-    t = t.and_then(nl)
-    return t^
 
 
 def _eval_term_rat_memo(
@@ -1166,11 +1139,7 @@ struct RCFEngine(Movable):
     var rlimit: Int
     var tlimit_ms: Int
     var stats: RCFStats
-    var _z3_ctx: Optional[Z3Context]
-    var _z3_tac_univ: Optional[Z3Tactic]
-    var _z3_tac_multiv: Optional[Z3Tactic]
-    var _z3_tac_univ_quick: Optional[Z3Tactic]
-    var _z3_tac_multiv_quick: Optional[Z3Tactic]
+    var _z3: Z3Backend
 
     def __init__(
         out self,
@@ -1191,43 +1160,7 @@ struct RCFEngine(Movable):
         self.rlimit = rlimit
         self.tlimit_ms = tlimit_ms
         self.stats = RCFStats()
-        self._z3_ctx = None
-        self._z3_tac_univ = None
-        self._z3_tac_multiv = None
-        self._z3_tac_univ_quick = None
-        self._z3_tac_multiv_quick = None
-
-    def _get_z3_ctx(mut self) raises -> Z3Context:
-        """Lazily initialize and reuse a single `Z3Context` per `RCFEngine`."""
-        if not self._z3_ctx:
-            self._z3_ctx = Z3Context()
-        return self._z3_ctx.value().copy()
-
-    def _get_z3_tactic(mut self, is_univariate: Bool, quick: Bool = False) raises -> Z3Tactic:
-        """Build and cache Original MetiTarski 2.4's Z3 tactic pipelines (`SMT.sml:543-606, 660`),
-        with `tseitin-cnf` placed immediately before `nlsat` so Z3 5.3.3's `factor`/`simplify`
-        rewrites never feed non-CNF goals into `nlsat`:
-
-        - Full univariate (`len(xvars) == 1`): `nlsat_no_factor_str`
-        - Full multivariate (`len(xvars) >= 2`): `nlsat_factor_before_str`
-        - Quick speculative (`quick=True`): `nlsat_quick_check_{univ,multiv}_str` (`:max-conflicts 3`)
-        """
-        var ctx = self._get_z3_ctx()
-        if quick:
-            if is_univariate:
-                if not self._z3_tac_univ_quick:
-                    self._z3_tac_univ_quick = _build_nlsat_tactic(ctx, factor=False, quick=True, with_min_mag=True)
-                return self._z3_tac_univ_quick.value().copy()
-            if not self._z3_tac_multiv_quick:
-                self._z3_tac_multiv_quick = _build_nlsat_tactic(ctx, factor=True, quick=True, with_min_mag=True)
-            return self._z3_tac_multiv_quick.value().copy()
-        if is_univariate:
-            if not self._z3_tac_univ:
-                self._z3_tac_univ = _build_nlsat_tactic(ctx, factor=False, quick=False, with_min_mag=True)
-            return self._z3_tac_univ.value().copy()
-        if not self._z3_tac_multiv:
-            self._z3_tac_multiv = _build_nlsat_tactic(ctx, factor=True, quick=False, with_min_mag=False)
-        return self._z3_tac_multiv.value().copy()
+        self._z3 = Z3Backend()
 
     def _record_model(mut self, var m: Dict[SymId, Rational]):
         if len(m) == 0:
@@ -1574,7 +1507,7 @@ struct RCFEngine(Movable):
     ) raises -> UInt8:
         """Tier 2/3: In-process `z3_mojo` QF_NRA solver with MetiTarski 2.4 `nlsat` tactics."""
         self.stats.smt_calls += 1
-        var ctx = self._get_z3_ctx()
+        var ctx = self._z3.context()
         var max_atom_sz = 0
         for i in range(len(work_clauses)):
             for j in range(len(work_clauses[i])):
@@ -1585,7 +1518,7 @@ struct RCFEngine(Movable):
             len(sym_list) == 1
             or (len(sym_list) == 2 and (SYM_PI in syms or max_atom_sz > 40))
         )
-        var tac = self._get_z3_tactic(use_no_factor, quick=quick)
+        var tac = self._z3.tactic(use_no_factor, quick=quick)
         var hard_tlim = eff_tlim if eff_tlim > 0 else (self.tlimit_ms if self.tlimit_ms > 0 else 250)
         var solver = tac.try_for(hard_tlim).to_solver()
         solver.set_timeout_ms(hard_tlim)
@@ -1943,9 +1876,9 @@ struct RCFEngine(Movable):
 
         self.stats.queries += 1
         self.stats.smt_calls += 1
-        var ctx = self._get_z3_ctx()
+        var ctx = self._z3.context()
         var n_total = len(vars) + len(syms)
-        var tac = self._get_z3_tactic(n_total <= 1, quick=quick)
+        var tac = self._z3.tactic(n_total <= 1, quick=quick)
         var eff_tlim = self.tlimit_ms if self.tlimit_ms > 0 else 250
         if quick and eff_tlim > 100:
             eff_tlim = 100
@@ -2254,13 +2187,13 @@ struct RCFEngine(Movable):
             return False
 
         self.stats.smt_calls += 1
-        var ctx = self._get_z3_ctx()
+        var ctx = self._z3.context()
 
         if not has_skolem and SYM_PI not in syms:
             # Pure-variable clause `forall X. (L1 | ... | Lk)` without `pi` is FALSE iff
             # `~L1 & ... & ~Lk` is SAT! (When `SYM_PI in syms`, `pi` is fixed, NOT existential,
             # so we must route to the universal-UNSAT path below!)
-            var tac = self._get_z3_tactic(len(vars) == 1)
+            var tac = self._z3.tactic(len(vars) == 1)
             var u_tlim = self.tlimit_ms if self.tlimit_ms > 0 else 250
             var solver = tac.try_for(u_tlim).to_solver()
             solver.set_timeout_ms(u_tlim)
@@ -2421,7 +2354,7 @@ struct RCFEngine(Movable):
                 arena.collect_ground_syms(ucl[j].atom, syms)
 
         self.stats.smt_calls += 1
-        var ctx = self._get_z3_ctx()
+        var ctx = self._z3.context()
         var solver = Z3Solver(ctx)
         var q_tlim = self.tlimit_ms if (self.tlimit_ms > 0 and self.tlimit_ms < 500) else 500
         solver.set_timeout_ms(q_tlim)

@@ -35,7 +35,9 @@ from .formula import (
 )
 from .rcf import RCFEngine
 from .refute import preflight_refute
-from .prover import Prover, ProverConfig, ProveResult
+from .prover import Prover
+from .prover_config import ProverConfig
+from .prove_result import ProveResult
 
 
 def _intern_user_fn_sym(mut arena: TermArena, name: String) -> SymId:
