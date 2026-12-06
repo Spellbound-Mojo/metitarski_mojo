@@ -1,5 +1,6 @@
 """Owned, lazily initialized Z3 context and MetiTarski tactic pipelines."""
 
+from std.os import abort
 from z3_mojo import Context as Z3Context, Tactic as Z3Tactic, Params as Z3Params
 
 
@@ -30,6 +31,12 @@ def _build_nlsat_tactic(
 
 
 struct Z3Backend(Movable):
+    """Move-only owner of one lazy Z3 context and four cached tactic pipelines.
+
+    Returned contexts share the reference-counted context owner. Returned tactics are
+    reference-counted handles to the cached pipelines, not rebuilt pipelines. A backend
+    is mutable and intended for one prover at a time, not concurrent solver calls.
+    """
     var _ctx: Optional[Z3Context]
     var _tac_univ: Optional[Z3Tactic]
     var _tac_multiv: Optional[Z3Tactic]
@@ -47,7 +54,11 @@ struct Z3Backend(Movable):
         """Lazily initialize and reuse a single Z3 context for this backend."""
         if not self._ctx:
             self._ctx = Z3Context()
-        return self._ctx.value().copy()
+        match self._ctx:
+            case .Some(ctx):
+                return ctx.copy()
+            case .None:
+                abort("Z3 context initialization did not produce a handle")
 
     def tactic(mut self, is_univariate: Bool, quick: Bool = False) raises -> Z3Tactic:
         """Build and cache Original MetiTarski 2.4's Z3 tactic pipelines (`SMT.sml:543-606, 660`),

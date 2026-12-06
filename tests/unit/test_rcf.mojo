@@ -1,6 +1,8 @@
 """Unit tests for the in-process 4-tier RCF cascade (ModelHistory, ICP, poly_mojo 1D CAD, z3_mojo QF_NRA)."""
 
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
+from z3_mojo import Context as Z3Context, Tactic as Z3Tactic
+from metitarski.z3_backend import Z3Backend
 from metitarski import (
     TermArena, Literal,
     SYM_ADD, SYM_SUB, SYM_MUL, SYM_POW, SYM_LE, SYM_EQ,
@@ -128,6 +130,45 @@ def test_phase_c_internal_rcf_parity() raises:
     assert_equal(rcf.check_sat(a, [[x_ge_0], [x_le_1], [y_ge_0], [y_le_1], [sq_ge_3]]), RCF_UNSAT)
     assert_equal(rcf.stats.smt_calls, 0)
     print("  [PASS] Phase C internal RCF parity (univar CAD, subset cache, lin-elim, univ-relax, BAP ICP; 0 SMT calls)")
+
+
+def _detached_z3_handles() raises -> Tuple[Z3Context, Z3Tactic]:
+    var backend = Z3Backend()
+    var ctx = backend.context()
+    var tactic = backend.tactic(False)
+    return (ctx^, tactic^)
+
+
+def test_z3_backend_handle_ownership_and_cache_reuse() raises:
+    var backend = Z3Backend()
+    var ctx = backend.context()
+    var same_ctx = backend.context()
+    assert_true(ctx._owner[].ctx == same_ctx._owner[].ctx)
+
+    var full = backend.tactic(False)
+    var full_again = backend.tactic(False)
+    assert_true(full._raw == full_again._raw)
+    var quick = backend.tactic(False, quick=True)
+    assert_true(quick._raw == backend.tactic(False, quick=True)._raw)
+    var univ = backend.tactic(True)
+    assert_true(univ._raw == backend.tactic(True)._raw)
+    var univ_quick = backend.tactic(True, quick=True)
+    assert_true(univ_quick._raw == backend.tactic(True, quick=True)._raw)
+
+    var other = Z3Backend()
+    assert_false(ctx._owner[].ctx == other.context()._owner[].ctx)
+    assert_false(full._raw == other.tactic(False)._raw)
+
+    var moved = backend^
+    assert_true(full._raw == moved.tactic(False)._raw)
+    assert_true(ctx._owner[].ctx == moved.context()._owner[].ctx)
+
+    var detached = _detached_z3_handles()
+    var solver = detached[1].to_solver()
+    var zero = detached[0].mk_real(0)
+    var one = detached[0].mk_real(1)
+    solver.assert_formula(detached[0].mk_le(zero, one))
+    assert_true(solver.check().is_sat())
 
 
 def main() raises:

@@ -49,6 +49,8 @@ In-process polynomial solver moving from fast exact checks to Z3 only when neede
 - **Tier 1.5:** Complete exact 1D CAD via `poly_mojo` and branch-and-prune multivariate ICP
 - **Tier 2/3:** In-process `z3_mojo` (`libz3` `qfnra-nlsat`, `QF_NRA`, `NRA`)
 
+`RCFEngine` is deliberately move-only: each instance owns mutable query caches and an independent Z3 backend. Z3 handle copies share their reference-counted context; engine instances never implicitly copy or share that mutable state.
+
 ```mojo
 var ctx = Context()
 var x = Real("x", ctx)

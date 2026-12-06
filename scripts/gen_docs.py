@@ -482,7 +482,9 @@ STRUCT_DOCS: dict[str, str] = {
         "- **Tier 0:** Cached witness models (`ModelHistory`) and canonical/subset UNSAT cache\n"
         "- **Tier 1:** Exact-rational linear and sum-of-squares interval propagation (ICP) plus box-interior probing\n"
         "- **Tier 1.5:** Complete exact 1D CAD via `poly_mojo` and branch-and-prune multivariate ICP\n"
-        "- **Tier 2/3:** In-process `z3_mojo` (`libz3` `qfnra-nlsat`, `QF_NRA`, `NRA`)"
+        "- **Tier 2/3:** In-process `z3_mojo` (`libz3` `qfnra-nlsat`, `QF_NRA`, `NRA`)\n\n"
+        "`RCFEngine` is deliberately move-only: each instance owns mutable query caches and an independent Z3 backend. "
+        "Z3 handle copies share their reference-counted context; engine instances never implicitly copy or share that mutable state."
     ),
     "AxiomDef": "A named CNF axiom clause passed to `Prover` or returned by `auto_include_axioms` / `Axiom` / `LowerBoundAxiom`.",
     "EngineOutcome": "Structured result returned by `MetiTarskiEngine.prove_checked(...)`.",

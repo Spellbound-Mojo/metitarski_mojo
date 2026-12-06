@@ -965,6 +965,10 @@ struct RCFEngine(Movable):
       - Tier 1.6: Univariate relaxation SAT filter (`RCF.sml` `univ_relax_fm`)
       - Tier 1.75: Nonlinear branch-and-prune multivariate ICP (`IntvlsFP.sml` `bap_on_fml`)
       - Tier 2/3: In-process `z3_mojo` (`libz3` `qfnra-nlsat` / `QF_NRA` / `NRA`)
+
+    `RCFEngine` is deliberately move-only: each instance owns mutable query caches and
+    an independent `Z3Backend`. Z3 handle copies share their reference-counted context;
+    engine instances never implicitly copy or share that mutable state.
     """
 
     var model_history: ModelHistory
