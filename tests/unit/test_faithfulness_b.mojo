@@ -580,10 +580,14 @@ def test_round3_nonground_rcf_eq_net_factor_only_shortest_label_and_abs() raises
     var cl_q_eq = Clause(1, [neq_lit], List[Int32](), True, 1.0, ProofId(1), "q_eq")
     var cl_q_le = Clause(2, [le_lit.negate()], List[Int32](), True, 1.0, ProofId(2), "q_le")
     net.insert_clause(a2, 0, cl_net)
+    var cl_net_same_bucket = Clause(3, [le_lit], List[Int32](), True, 1.0, ProofId(3), "net_cl_same")
+    net.insert_clause(a2, 1, cl_net_same_bucket)
     var eq_hits = net.query_complementary(a2, cl_q_eq)
     var le_hits = net.query_complementary(a2, cl_q_le)
     assert_equal(len(eq_hits), 0)
-    assert_equal(len(le_hits), 1)
+    assert_equal(len(le_hits), 2)
+    assert_true(0 in le_hits)
+    assert_true(1 in le_hits)
 
     # 3. Item #4: When a popped given clause simplifies (`_process_popped_algebraic`),
     #    it re-enqueues into `waiting` via `Active.factorOnly` instead of activating immediately!

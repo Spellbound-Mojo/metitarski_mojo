@@ -28,7 +28,7 @@ struct LiteralNet(Movable):
         active_idx: Int,
         cl: Clause,
         ground_only: Bool = True,
-    ):
+    ) raises:
         var sel = select_maximal_literals(arena, cl.lits, ground_only)
         var added_keys = Dict[String, Bool]()
         for i in range(len(sel)):
@@ -51,30 +51,24 @@ struct LiteralNet(Movable):
                 lst.append(active_idx)
                 self.buckets[key] = lst^
             else:
-                try:
-                    self.buckets[key].append(active_idx)
-                except:
-                    pass
+                self.buckets[key].append(active_idx)
 
-    def _collect_bucket(self, key: String, mut seen: Dict[Int, Bool], mut out: List[Int]):
+    def _collect_bucket(self, key: String, mut seen: Dict[Int, Bool], mut out: List[Int]) raises:
         if key not in self.buckets:
             return
-        try:
-            ref lst = self.buckets[key]
-            for i in range(len(lst)):
-                var idx = lst[i]
-                if idx not in seen:
-                    seen[idx] = True
-                    out.append(idx)
-        except:
-            pass
+        ref lst = self.buckets[key]
+        for i in range(len(lst)):
+            var idx = lst[i]
+            if idx not in seen:
+                seen[idx] = True
+                out.append(idx)
 
     def query_complementary(
         self,
         arena: TermArena,
         cl: Clause,
         ground_only: Bool = True,
-    ) -> List[Int]:
+    ) raises -> List[Int]:
         """Return candidate active clause indices whose maximal literals may unify complementarily with `cl`."""
         var sel = select_maximal_literals(arena, cl.lits, ground_only)
         var seen = Dict[Int, Bool]()

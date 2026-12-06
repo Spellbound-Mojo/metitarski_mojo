@@ -166,7 +166,7 @@ struct Prover(Movable):
     def _arith_ground_only(self) -> Bool:
         return self.config.faithful_nonground_arith and self.ground_only
 
-    def _rebuild_active_indices(mut self, arena: TermArena):
+    def _rebuild_active_indices(mut self, arena: TermArena) raises:
         self.lit_net.clear()
         self.eq_active.clear()
         for i in range(len(self.active)):
