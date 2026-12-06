@@ -4,6 +4,7 @@ from std.sys import argv
 from std.time import perf_counter_ns
 from metitarski import (
     TermArena, Prover, ProverConfig, ProveResult, prove_staged, parse_tptp_file,
+    make_prove_result, prove_result_status, prove_result_proof_root, prove_result_proof,
     STATUS_PROVED, STATUS_EXHAUSTED, STATUS_LIMIT, STATUS_COUNTEREXAMPLE,
 )
 from metitarski.clause import Literal, ProofId, MTProof, NO_PROOF
@@ -45,7 +46,7 @@ def _prove_one_goal(
             extra_axioms=axioms,
         )
         # MetiTarski 2.4 `Resolution.sml:272`: if exhausted with `maxalg=100`, rerun with `maxalg=1000`!
-        if res.status == STATUS_EXHAUSTED:
+        if prove_result_status(res) == STATUS_EXHAUSTED:
             var elapsed_ms = Int(Float64(perf_counter_ns() - t_start) / 1.0e6)
             var rem2_ms = rem_ms - elapsed_ms
             if rem2_ms > 200:
@@ -193,14 +194,18 @@ def main() raises:
                     agg_stats.cad_ns += sres.rcf_stats.cad_ns
                     agg_stats.smt_ns += sres.rcf_stats.smt_ns
                     agg_stats.min_ns += sres.rcf_stats.min_ns
-                    last_status = sres.status
-                    last_root = sres.proof_root
-                    last_proof = sres.proof.copy()
+                    last_status = prove_result_status(sres)
+                    last_root = prove_result_proof_root(sres)
+                    var current_proof = prove_result_proof(sres)
+                    if current_proof:
+                        last_proof = current_proof.value().copy()
+                    else:
+                        last_proof = MTProof()
                     if last_status == STATUS_PROVED:
-                        subgoal_proofs.append((sres.proof.copy(), sres.proof_root))
+                        subgoal_proofs.append((current_proof.value().copy(), last_root))
                     else:
                         break
-                res = ProveResult(
+                res = make_prove_result(
                     last_status,
                     agg_given,
                     agg_gen,
@@ -221,17 +226,18 @@ def main() raises:
                     trace,
                 )
                 if res.is_proved():
-                    subgoal_proofs.append((res.proof.copy(), res.proof_root))
+                    var proved = prove_result_proof(res)
+                    subgoal_proofs.append((proved.value().copy(), prove_result_proof_root(res)))
             var dt_ms = Float64(perf_counter_ns() - t0) / 1.0e6
             total_ms += dt_ms
             var tag: String
-            if res.status == STATUS_PROVED:
+            if prove_result_status(res) == STATUS_PROVED:
                 proved += 1
                 tag = "PROVED   "
-            elif res.status == STATUS_COUNTEREXAMPLE:
+            elif prove_result_status(res) == STATUS_COUNTEREXAMPLE:
                 counterex += 1
                 tag = "COUNTEREX"
-            elif res.status == STATUS_EXHAUSTED:
+            elif prove_result_status(res) == STATUS_EXHAUSTED:
                 exhausted += 1
                 tag = "EXHAUSTED"
             else:

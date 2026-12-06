@@ -3,6 +3,7 @@
 from std.testing import assert_true
 from metitarski import (
     Context, Real, Solver, ProverConfig, prove,
+    prove_result_proof, prove_result_proof_root,
     exp, ln, sin, cos,
     TermArena, Literal, Prover,
     SYM_ADD, SYM_SUB, SYM_MUL, SYM_POW, SYM_LE, SYM_COS,
@@ -17,7 +18,7 @@ def prove_high_level_examples() raises:
     # 1. One-shot `prove(claim, assume=[...])` for classic transcendental inequalities.
     var r_cos = prove(cos(x) - 1 + x**2 / 2 >= 0, config=cfg)
     assert_true(r_cos.is_proved())
-    var cone = r_cos.proof.extract_cone(r_cos.proof_root)
+    var cone = prove_result_proof(r_cos).value().extract_cone(prove_result_proof_root(r_cos))
     print(
         "[Mojo API] cos_taylor | given:", r_cos.given_steps,
         "| proof_steps:", len(cone),
@@ -57,7 +58,7 @@ def prove_with_term_arena() raises:
     var prover = Prover(ProverConfig(max_given=100))
     var res = prover.prove(a, [[neg_goal]])
     assert_true(res.is_proved())
-    var cone = res.proof.extract_cone(res.proof_root)
+    var cone = prove_result_proof(res).value().extract_cone(prove_result_proof_root(res))
     print("[TermArena] cos(x) - 1 + x^2/2 >= 0 | proof_steps:", len(cone))
 
 

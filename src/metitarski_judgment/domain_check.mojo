@@ -8,6 +8,9 @@ prover runs.
 """
 
 from std.collections import Dict
+import fp
+from fp.adt import Cases, Choice, Data, Value
+from fp.data import Result, Ok, Err
 from apn_mojo import Integer, Rational
 from metitarski.term import (
     TermArena, TermId, SymId,
@@ -60,28 +63,108 @@ struct DomainContext(Copyable, Movable):
         return sym in self.real_skolems
 
 
-struct DomainCheckResult(Copyable, Movable):
-    var status: UInt8
+@fieldwise_init
+struct ValidatedDomain(Copyable, Movable):
+    pass
+
+
+@fieldwise_init
+struct DomainMissingRealGuard(Copyable, Movable):
     var missing_real_syms: List[String]
+
+
+@fieldwise_init
+struct DomainEmptyGoal(Copyable, Movable):
+    pass
+
+
+@fieldwise_init
+struct DomainOutOfDomain(Copyable, Movable):
     var reason: String
 
-    def __init__(
-        out self,
-        status: UInt8,
-        var missing_real_syms: List[String],
-        reason: String,
-    ):
-        self.status = status
-        self.missing_real_syms = missing_real_syms^
-        self.reason = reason
 
-    def __init__(out self, *, copy: Self):
-        self.status = copy.status
-        self.missing_real_syms = copy.missing_real_syms.copy()
-        self.reason = copy.reason
+struct DomainError(Data):
+    comptime Layer[R: Value] = Cases[DomainMissingRealGuard, DomainEmptyGoal, DomainOutOfDomain]
 
-    def is_ok(self) -> Bool:
-        return self.status == DOMAIN_OK
+
+comptime DomainCheckResult = Result[ValidatedDomain, Choice[DomainError]]
+
+
+def _valid_domain_status(value: ValidatedDomain) -> UInt8:
+    return DOMAIN_OK
+
+
+def _missing_guard_status(error: DomainMissingRealGuard) -> UInt8:
+    return DOMAIN_MISSING_REAL_GUARD
+
+
+def _empty_goal_status(error: DomainEmptyGoal) -> UInt8:
+    return DOMAIN_EMPTY_GOAL
+
+
+def _out_of_domain_status(error: DomainOutOfDomain) -> UInt8:
+    return DOMAIN_OUT_OF_DOMAIN
+
+
+def _domain_error_status(error: Choice[DomainError]) -> UInt8:
+    return fp.match(error, _missing_guard_status, _empty_goal_status, _out_of_domain_status)
+
+
+def domain_check_status(result: DomainCheckResult) -> UInt8:
+    return result.fold(_valid_domain_status, _domain_error_status)
+
+
+def _valid_domain_reason(value: ValidatedDomain) -> String:
+    return "All real/special-function symbols certified finite real"
+
+
+def _missing_guard_reason(error: DomainMissingRealGuard) -> String:
+    var message = String("Domain refusal: missing finite-real guards for: ")
+    for i in range(len(error.missing_real_syms)):
+        if i > 0:
+            message += ", "
+        message += error.missing_real_syms[i]
+    return message^
+
+
+def _empty_goal_reason(error: DomainEmptyGoal) -> String:
+    return "Empty negated goal"
+
+
+def _out_of_domain_reason(error: DomainOutOfDomain) -> String:
+    return error.reason
+
+
+def _domain_error_reason(error: Choice[DomainError]) -> String:
+    return fp.match(error, _missing_guard_reason, _empty_goal_reason, _out_of_domain_reason)
+
+
+def domain_check_reason(result: DomainCheckResult) -> String:
+    return result.fold(_valid_domain_reason, _domain_error_reason)
+
+
+def _valid_domain_missing(value: ValidatedDomain) -> List[String]:
+    return List[String]()
+
+
+def _missing_guard_symbols(error: DomainMissingRealGuard) -> List[String]:
+    return error.missing_real_syms.copy()
+
+
+def _empty_goal_missing(error: DomainEmptyGoal) -> List[String]:
+    return List[String]()
+
+
+def _out_of_domain_missing(error: DomainOutOfDomain) -> List[String]:
+    return List[String]()
+
+
+def _domain_error_missing(error: Choice[DomainError]) -> List[String]:
+    return fp.match(error, _missing_guard_symbols, _empty_goal_missing, _out_of_domain_missing)
+
+
+def domain_missing_real_symbols(result: DomainCheckResult) -> List[String]:
+    return result.fold(_valid_domain_missing, _domain_error_missing)
 
 
 def _collect_required_real_syms(
@@ -322,11 +405,13 @@ def classify_scalar_domain(
 ) -> DomainCheckResult:
     """Refuse any goal with uncertified finite-real symbols or constant partial-function domain violations."""
     if len(negated_goal_clauses) == 0:
-        return DomainCheckResult(DOMAIN_EMPTY_GOAL, List[String](), "Empty negated goal")
+        var error: Choice[DomainError] = DomainEmptyGoal()
+        return Err(error^)
 
     var ood = _find_constant_domain_violation(arena, negated_goal_clauses)
     if ood.byte_length() > 0:
-        return DomainCheckResult(DOMAIN_OUT_OF_DOMAIN, List[String](), ood)
+        var error: Choice[DomainError] = DomainOutOfDomain(ood)
+        return Err(error^)
 
     var required = _collect_required_real_syms(arena, negated_goal_clauses)
     var missing = List[String]()
@@ -336,11 +421,7 @@ def classify_scalar_domain(
             missing.append(arena.sym_names[Int(sid)])
 
     if len(missing) > 0:
-        var msg = String("Domain refusal: missing finite-real guards for: ")
-        for i in range(len(missing)):
-            if i > 0:
-                msg += ", "
-            msg += missing[i]
-        return DomainCheckResult(DOMAIN_MISSING_REAL_GUARD, missing^, msg)
+        var error: Choice[DomainError] = DomainMissingRealGuard(missing^)
+        return Err(error^)
 
-    return DomainCheckResult(DOMAIN_OK, List[String](), "All real/special-function symbols certified finite real")
+    return Ok(ValidatedDomain())

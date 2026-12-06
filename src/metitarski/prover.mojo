@@ -25,7 +25,7 @@ from .refute import preflight_refute
 from .axioms import AxiomDef, auto_include_axioms
 from .prover_config import ProverConfig
 from .prove_result import (
-    ProveResult,
+    ProveResult, make_prove_result,
     STATUS_PROVED, STATUS_EXHAUSTED, STATUS_LIMIT, STATUS_COUNTEREXAMPLE,
 )
 from .clause_simplification import demodulate_clause, apply_neq_convs, expand_abbrevs
@@ -1111,7 +1111,7 @@ struct Prover(Movable):
                         self.proof.steps[Int(st.id)].parents = new_parents^
 
     def _make_result(self, status: UInt8, root: ProofId) -> ProveResult:
-        return ProveResult(
+        return make_prove_result(
             status,
             self.given_steps,
             self.clauses_generated,

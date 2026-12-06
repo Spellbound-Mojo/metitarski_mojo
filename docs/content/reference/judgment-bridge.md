@@ -15,6 +15,11 @@ Everything on this page is exported from `metitarski_judgment` (`from metitarski
 
 ## `MetiTarskiEngine` facade { #metitarskiengine-facade }
 
+### `EngineOutcome` { #engineoutcome .api-name }
+
+Closed `Choice[EngineOutcomeKind]`: checked proof, domain refusal, counterexample, incomplete search, or verification failure. Each alternative stores only its required payloads.
+Use `engine_outcome_status`, `engine_outcome_is_checked`, `engine_outcome_message`, `engine_outcome_domain_check`, `engine_outcome_recipe`, and `engine_outcome_prove_result` for compatibility projections.
+
 ### `EngineDescriptorInfo` { #enginedescriptorinfo .api-name }
 
 Static metadata describing `MetiTarskiEngine`.
@@ -29,21 +34,43 @@ Static metadata describing `MetiTarskiEngine`.
 |---|---|---|
 | `__init__` | `__init__()` | Construct default metadata for `MetiTarskiEngine`. |
 
-### `EngineOutcome` { #engineoutcome .api-name }
-
-Structured result returned by `MetiTarskiEngine.prove_checked(...)`.
+### `EngineCheckedProof` { #enginecheckedproof .api-name }
 
 | Field | Type | Meaning |
 |---|---|---|
-| `status` | `UInt8` | `ENGINE_PROVED_CHECKED`, `ENGINE_REFUSED_DOMAIN`, `ENGINE_COUNTEREXAMPLE`, `ENGINE_INCOMPLETE`, or `ENGINE_VERIFY_FAILED` |
-| `domain_check` | `DomainCheckResult` | Result of the finite-real domain check (`DomainCheckResult`) |
-| `prove_result` | `Optional[ProveResult]` | Underlying `ProveResult` when the prover ran |
-| `recipe` | `Optional[JudgmentRecipe]` | Verified `JudgmentRecipe` when `status == ENGINE_PROVED_CHECKED` |
-| `message` | `String` | Human-readable status or refusal message |
+| `domain_check` | `DomainCheckResult` | — |
+| `prove_result` | `ProveResult` | — |
+| `recipe` | `JudgmentRecipe` | — |
 
-| Method | Signature | Description |
+### `EngineDomainRefusal` { #enginedomainrefusal .api-name }
+
+| Field | Type | Meaning |
 |---|---|---|
-| `is_checked` | `is_checked() -> Bool` | Return `True` iff `status == ENGINE_PROVED_CHECKED` and the recipe passed replay. |
+| `domain_check` | `DomainCheckResult` | — |
+
+### `EngineCounterexample` { #enginecounterexample .api-name }
+
+| Field | Type | Meaning |
+|---|---|---|
+| `domain_check` | `DomainCheckResult` | — |
+| `prove_result` | `ProveResult` | — |
+
+### `EngineIncomplete` { #engineincomplete .api-name }
+
+| Field | Type | Meaning |
+|---|---|---|
+| `domain_check` | `DomainCheckResult` | — |
+| `prove_result` | `ProveResult` | — |
+
+### `EngineVerificationFailure` { #engineverificationfailure .api-name }
+
+| Field | Type | Meaning |
+|---|---|---|
+| `domain_check` | `DomainCheckResult` | — |
+| `prove_result` | `ProveResult` | — |
+| `recipe` | `JudgmentRecipe` | — |
+
+### `EngineOutcomeKind` { #engineoutcomekind .api-name }
 
 ### `MetiTarskiEngine` { #metitarskiengine .api-name }
 
@@ -115,6 +142,11 @@ def prove_checked(
 
 ## Finite-real domain checking { #scalar-domain-checking }
 
+### `DomainCheckResult` { #domaincheckresult .api-name }
+
+`Result[ValidatedDomain, Choice[DomainError]]`. Domain errors are closed alternatives for missing finite-real guards, an empty goal, or an out-of-domain term.
+Use `domain_check_status`, `domain_check_reason`, and `domain_missing_real_symbols` for computed compatibility projections.
+
 ### `DomainContext` { #domaincontext .api-name }
 
 Tracks which variables and Skolem constants are explicitly certified finite real (`real(x)`) before proving.
@@ -140,19 +172,53 @@ def declare_real(mut self, expr: Expr) raises
 
 </details>
 
-### `DomainCheckResult` { #domaincheckresult .api-name }
+### `ValidatedDomain` { #validateddomain .api-name }
 
-Outcome of `classify_scalar_domain(...)` listing any symbols missing a finite-real guard.
+### `DomainMissingRealGuard` { #domainmissingrealguard .api-name }
 
 | Field | Type | Meaning |
 |---|---|---|
-| `status` | `UInt8` | `DOMAIN_OK`, `DOMAIN_MISSING_REAL_GUARD`, or `DOMAIN_EMPTY_GOAL` |
-| `missing_real_syms` | `List[String]` | Names of symbols missing a finite-real guard |
-| `reason` | `String` | Human-readable diagnostic message |
+| `missing_real_syms` | `List[String]` | — |
 
-| Method | Signature | Description |
+### `DomainEmptyGoal` { #domainemptygoal .api-name }
+
+### `DomainOutOfDomain` { #domainoutofdomain .api-name }
+
+| Field | Type | Meaning |
 |---|---|---|
-| `is_ok` | `is_ok() -> Bool` | Return `True` iff `status == DOMAIN_OK`. |
+| `reason` | `String` | — |
+
+### `DomainError` { #domainerror .api-name }
+
+### `domain_check_status` { #domain_check_status .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def domain_check_status(result: DomainCheckResult) -> UInt8
+```
+
+</div>
+
+### `domain_check_reason` { #domain_check_reason .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def domain_check_reason(result: DomainCheckResult) -> String
+```
+
+</div>
+
+### `domain_missing_real_symbols` { #domain_missing_real_symbols .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def domain_missing_real_symbols(result: DomainCheckResult) -> List[String]
+```
+
+</div>
 
 ### `classify_scalar_domain` { #classify_scalar_domain .api-name }
 
@@ -238,15 +304,17 @@ any `z3_mojo` obligation as `DEP_EXTERNAL`) and rejects any tampered or invalid 
 
 | Constant | Value | Meaning |
 |---|---|---|
-| `ENGINE_PROVED_CHECKED` | `0` | Proved and independently verified (`outcome.recipe` is populated) |
+| `ENGINE_PROVED_CHECKED` | `0` | Computed status for the checked-proof alternative, which always contains a verified recipe |
 | `ENGINE_REFUSED_DOMAIN` | `1` | Refused before search because one or more variables lacked a finite-real guard |
 | `ENGINE_COUNTEREXAMPLE` | `2` | Refuted by pre-flight counterexample sampling |
 | `ENGINE_INCOMPLETE` | `3` | Prover did not close a proof within the configured budget |
 | `ENGINE_VERIFY_FAILED` | `4` | Independent proof-cone verifier rejected the proof |
+| `EngineOutcome` | `Choice[EngineOutcomeKind]` | — |
 | `DOMAIN_OK` | `0` | All ordered and special-function variables are certified finite real |
 | `DOMAIN_MISSING_REAL_GUARD` | `1` | One or more symbols are missing from `DomainContext` |
 | `DOMAIN_EMPTY_GOAL` | `2` | No goal clauses were supplied |
 | `DOMAIN_OUT_OF_DOMAIN` | `3` | — |
+| `DomainCheckResult` | `Result[ValidatedDomain, Choice[DomainError]]` | — |
 
 ## Dependency, evidence, and recipe constants { #dependency-evidence-and-recipe-constants }
 

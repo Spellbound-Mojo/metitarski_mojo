@@ -31,7 +31,8 @@ from .refute import preflight_refute
 from .axioms import AxiomDef, BoundRecord, auto_include_axioms, collect_all_audit_bounds
 from .prover_config import ProverConfig
 from .prove_result import (
-    ProveResult,
+    ProveResult, ProveOutcome, ProofSucceeded, ProofCounterexample, ProofExhausted, ProofLimit,
+    make_prove_result, prove_result_status, prove_result_proof_root, prove_result_proof,
     STATUS_PROVED, STATUS_EXHAUSTED, STATUS_LIMIT, STATUS_COUNTEREXAMPLE,
 )
 from .prover import Prover, prove_staged

@@ -12,6 +12,7 @@ from std.testing import assert_true, assert_false, assert_equal
 from apn_mojo import Rational
 from metitarski import (
     TermArena, Literal, Clause, ProofId, MTProof, NO_PROOF,
+    prove_result_proof, prove_result_proof_root,
     INF_ASSUME, INF_AXIOM, INF_RESOLVE, INF_CASE_SPLIT, INF_DECISION,
     SYM_ADD, SYM_SUB, SYM_MUL, SYM_DIV, SYM_NEG, SYM_POW, SYM_LE, SYM_EQ,
     SYM_EXP, SYM_SINH, SYM_COSH, SYM_TANH, SYM_LN, SYM_SIN, SYM_COS, SYM_TAN, SYM_ARCTAN, SYM_ARCCOS, SYM_ARCSIN,
@@ -45,7 +46,8 @@ from metitarski.tptp import (
     parse_tptp_file, parse_smt2_file, _check_missing_includes,
 )
 from metitarski_judgment import (
-    DomainContext, MetiTarskiEngine, classify_scalar_domain, reconstruct_recipe,
+    DomainContext, MetiTarskiEngine, classify_scalar_domain, domain_check_status, reconstruct_recipe,
+    engine_outcome_status, engine_outcome_is_checked, engine_outcome_domain_check, engine_outcome_recipe,
     DOMAIN_OK, DOMAIN_MISSING_REAL_GUARD, ENGINE_REFUSED_DOMAIN,
     DEP_THEOREM, DEP_IMPORTED_STATEMENT, DEP_EXTERNAL, OP_RCF_EXTERNAL_CLAIM,
 )
@@ -203,7 +205,7 @@ def test_item8_tptp_tstp_smt2() raises:
     var x = Real("x", ctx)
     var res = prove(exp(x) >= 1 + x)
     assert_true(res.is_proved())
-    var tstp = format_tstp_proof(ctx.arena(), "exp_lb", res.proof, res.proof_root)
+    var tstp = format_tstp_proof(ctx.arena(), "exp_lb", prove_result_proof(res).value(), prove_result_proof_root(res))
     assert_true("% SZS status Theorem for exp_lb" in tstp)
     assert_true("% SZS output start CNFRefutation for exp_lb" in tstp)
     assert_true("$false" in tstp)
@@ -787,16 +789,16 @@ def test_round8_track_local_soundness() raises:
     var a9_eq = TermArena()
     var x9_eq = a9_eq.fresh_skolem("x")
     var eq_cl: List[List[Literal]] = [[Literal(False, a9_eq.mk_binary(SYM_EQ, a9_eq.mk_binary(SYM_ADD, a9_eq.mk_binary(SYM_POW, x9_eq, a9_eq.mk_int(2)), a9_eq.mk_int(1)), a9_eq.mk_int(0)))]]
-    assert_equal(classify_scalar_domain(a9_eq, eq_cl, DomainContext()).status, DOMAIN_MISSING_REAL_GUARD)
+    assert_equal(domain_check_status(classify_scalar_domain(a9_eq, eq_cl, DomainContext())), DOMAIN_MISSING_REAL_GUARD)
     # Uncertified user function `f(x) <= 1` MUST be refused even when `x` is certified real!
     var f9 = Function("my_u_fn", ctx9a)
     var dc9 = DomainContext()
     dc9.declare_real(x9a)
     var f9_cl = build_goal_clauses(f9(x9a) <= 1)
-    assert_equal(classify_scalar_domain(ctx9a.arena(), f9_cl, dc9).status, DOMAIN_MISSING_REAL_GUARD)
+    assert_equal(domain_check_status(classify_scalar_domain(ctx9a.arena(), f9_cl, dc9)), DOMAIN_MISSING_REAL_GUARD)
     # Constant out-of-domain `sqrt(-1) >= 0` MUST be refused!
     var ood_cl = build_goal_clauses(sqrt(ctx9a.val(-1)) >= 0)
-    assert_equal(classify_scalar_domain(ctx9a.arena(), ood_cl, dc9).status, DOMAIN_OUT_OF_DOMAIN)
+    assert_equal(domain_check_status(classify_scalar_domain(ctx9a.arena(), ood_cl, dc9)), DOMAIN_OUT_OF_DOMAIN)
     # `engine.prove_checked(solver, ...)` forwards `solver.axioms()` and tags them `DEP_IMPORTED_STATEMENT`!
     var ctx9c = Context()
     var x9c = Real("x", ctx9c)
@@ -808,8 +810,8 @@ def test_round8_track_local_soundness() raises:
     dc9c.declare_real(x9c)
     dc9c.declare_real_sym(ctx9c.arena().intern_sym("g_custom"))
     var out_ax = eng.prove_checked(g9c(x9c) >= 1, dc9c, extra_axioms=s9c.axioms())
-    assert_true(out_ax.is_checked())
-    var rec_ax = out_ax.recipe.value().copy()
+    assert_true(engine_outcome_is_checked(out_ax))
+    var rec_ax = engine_outcome_recipe(out_ax).value().copy()
     assert_true(rec_ax.has_dependency_class(DEP_IMPORTED_STATEMENT))
     # Verify the custom axiom named `"sqrt_spoof_name"` was NOT misclassified as native `DEP_THEOREM`!
     for oi in range(len(rec_ax.ops)):
@@ -1080,7 +1082,7 @@ def test_round9_track_local_soundness() raises:
     ]
     for oi in range(len(ood_formulas)):
         var cl = build_goal_clauses(ood_formulas[oi])
-        assert_equal(classify_scalar_domain(ctx13.arena(), cl, dc13).status, DOMAIN_OUT_OF_DOMAIN)
+        assert_equal(domain_check_status(classify_scalar_domain(ctx13.arena(), cl, dc13)), DOMAIN_OUT_OF_DOMAIN)
     # `extra_axioms` with uncertified Skolem `c_uncert` MUST be refused by `engine.prove_checked`!
     var ctx13b = Context()
     var x13b = Real("x", ctx13b)
@@ -1088,7 +1090,7 @@ def test_round9_track_local_soundness() raises:
     var eng13 = MetiTarskiEngine()
     var bad_ax = Axiom("uncert_ax", c_uncert**2 + 1 <= 0)
     var out_bad_ax = eng13.prove_checked(x13b**2 >= 0, real_vars=[x13b], extra_axioms=bad_ax)
-    assert_equal(out_bad_ax.status, ENGINE_REFUSED_DOMAIN)
+    assert_equal(engine_outcome_status(out_bad_ax), ENGINE_REFUSED_DOMAIN)
 
     print("  [PASS] Round-9 Track Local: reconstruct bypass/alpha/subset-ext, poly overflow/horner, kbo wf/DAG, smt2, api, domain_check")
 
@@ -1220,17 +1222,17 @@ def test_round10_track_local_soundness() raises:
     ]
     for oi in range(len(pi_ood)):
         var cl = build_goal_clauses(pi_ood[oi])
-        assert_equal(classify_scalar_domain(ctx4.arena(), cl, dc4).status, DOMAIN_OUT_OF_DOMAIN)
+        assert_equal(domain_check_status(classify_scalar_domain(ctx4.arena(), cl, dc4)), DOMAIN_OUT_OF_DOMAIN)
     # Zero false positives: `arcsin(pi/4)` is strictly inside `[-1, 1]`!
     var cl_ok = build_goal_clauses(arcsin(pi(ctx4) / 4) >= 0)
-    assert_equal(classify_scalar_domain(ctx4.arena(), cl_ok, dc4).status, DOMAIN_OK)
+    assert_equal(domain_check_status(classify_scalar_domain(ctx4.arena(), cl_ok, dc4)), DOMAIN_OK)
 
     # Empty `negated_goal_clauses` MUST still return `DOMAIN_EMPTY_GOAL` even when `extra_axioms` is non-empty!
     var eng4 = MetiTarskiEngine()
     var ax_ok = Axiom("ok_ax", x4**2 >= 0)
     var out_empty = eng4.prove_checked(ctx4.arena(), List[List[Literal]](), dc4, extra_axioms=ax_ok)
-    assert_equal(out_empty.status, ENGINE_REFUSED_DOMAIN)
-    assert_equal(out_empty.domain_check.status, DOMAIN_EMPTY_GOAL)
+    assert_equal(engine_outcome_status(out_empty), ENGINE_REFUSED_DOMAIN)
+    assert_equal(domain_check_status(engine_outcome_domain_check(out_empty)), DOMAIN_EMPTY_GOAL)
 
     # 5. `reconstruct.mojo`: non-greedy `SYM_EQ` backtracking in `_clauses_alpha_equiv`!
     var a5 = TermArena()

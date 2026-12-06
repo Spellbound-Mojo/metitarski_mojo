@@ -10,10 +10,11 @@ from metitarski import (
     RealVal, RatVal, pi,
     Not, And, Or, Implies, Iff, Eq, Ne, Le, Lt, Ge, Gt,
     exp, ln, sin, cos, arctan, cosh, tanh, sqrt, cbrt, Abs, Min, Max,
-    check_sat, refute, format_proof, prove,
+    check_sat, refute, format_proof, prove, prove_result_proof,
 )
 from metitarski_judgment import (
     DomainContext, MetiTarskiEngine,
+    engine_outcome_status, engine_outcome_is_checked, engine_outcome_recipe, engine_outcome_prove_result,
     ENGINE_PROVED_CHECKED, ENGINE_REFUSED_DOMAIN,
     DEP_EXTERNAL, EVIDENCE_CHECKED,
 )
@@ -87,6 +88,7 @@ def test_counterexample_and_context_safety() raises:
     var x = Real("x", ctx)
     var bad = prove(exp(x) >= 2 + x)
     assert_true(bad.is_counterexample())
+    assert_false(Bool(prove_result_proof(bad)))
 
     # Combining expressions or formulas from different Contexts must raise.
     var ctx2 = Context()
@@ -133,12 +135,14 @@ def test_judgment_high_level_prove_checked() raises:
     # Refused without declaring real(x) (Gate MT-G5).
     var empty_vars = List[Expr]()
     var refused = engine.prove_checked(exp(x) > 0, real_vars=empty_vars)
-    assert_equal(refused.status, ENGINE_REFUSED_DOMAIN)
+    assert_equal(engine_outcome_status(refused), ENGINE_REFUSED_DOMAIN)
+    assert_false(Bool(engine_outcome_recipe(refused)))
+    assert_false(Bool(engine_outcome_prove_result(refused)))
 
     # Native checked proof with real(x) certified (Gate MT-G6).
     var out1 = engine.prove_checked(cos(x) - 1 + x**2 / 2 >= 0, real_vars=[x])
-    assert_equal(out1.status, ENGINE_PROVED_CHECKED)
-    var rec1 = out1.recipe.value().copy()
+    assert_equal(engine_outcome_status(out1), ENGINE_PROVED_CHECKED)
+    var rec1 = engine_outcome_recipe(out1).value().copy()
     assert_true(rec1.verified)
     assert_equal(rec1.evidence_level, EVIDENCE_CHECKED)
     assert_false(rec1.has_external_claims())
@@ -149,8 +153,8 @@ def test_judgment_high_level_prove_checked() raises:
         real_vars=[x, y],
         assume=[y > 0, y < x],
     )
-    assert_true(out2.is_checked())
-    var rec2 = out2.recipe.value().copy()
+    assert_true(engine_outcome_is_checked(out2))
+    var rec2 = engine_outcome_recipe(out2).value().copy()
     assert_true(rec2.has_external_claims())
     assert_true(rec2.has_dependency_class(DEP_EXTERNAL))
 
@@ -162,7 +166,7 @@ def test_judgment_high_level_prove_checked() raises:
     # Solver overload of prove_checked.
     var s = Solver(ctx)
     s.assume(x >= 0)
-    assert_true(engine.prove_checked(s, sin(x) <= x, real_vars=[x]).is_checked())
+    assert_true(engine_outcome_is_checked(engine.prove_checked(s, sin(x) <= x, real_vars=[x])))
 
 
 def test_user_functions_and_axioms() raises:

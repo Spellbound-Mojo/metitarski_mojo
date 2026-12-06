@@ -5,6 +5,7 @@ from Table 1 of Akbarpour & Paulson (`MetiTarski-jar.pdf`).
 from std.testing import assert_true, TestSuite
 from metitarski import (
     TermArena, Literal, Prover, ProverConfig, parse_tptp_conjecture,
+    prove_result_proof, prove_result_proof_root,
     SYM_ADD, SYM_SUB, SYM_MUL, SYM_DIV, SYM_NEG, SYM_POW, SYM_LE,
     SYM_EXP, SYM_LN, SYM_SIN, SYM_COS, SYM_ARCTAN, SYM_SQRT, SYM_ABS,
 )
@@ -22,7 +23,7 @@ def test_cos_taylor_inequality() raises:
     var prover = Prover(ProverConfig(max_given=100))
     var res = prover.prove(a, [[neg_goal]])
     assert_true(res.is_proved())
-    var cone = res.proof.extract_cone(res.proof_root)
+    var cone = prove_result_proof(res).value().extract_cone(prove_result_proof_root(res))
     print("  [PASS] cos(x) - 1 + x^2/2 >= 0 | given:", res.given_steps, "proof_steps:", len(cone), "smt:", res.rcf_stats.smt_calls)
 
 
@@ -42,7 +43,7 @@ def test_exp_lower_bound_inequality() raises:
     var prover = Prover(ProverConfig(max_given=200))
     var res = prover.prove(a, [[h1], [h2], [neg_c]])
     assert_true(res.is_proved())
-    var cone = res.proof.extract_cone(res.proof_root)
+    var cone = prove_result_proof(res).value().extract_cone(prove_result_proof_root(res))
     print("  [PASS] 0 <= x <= 1 => exp(x - x^2) <= 1 + x | given:", res.given_steps, "proof_steps:", len(cone), "smt:", res.rcf_stats.smt_calls)
 
 
@@ -60,7 +61,7 @@ def test_ln_rational_lower_bound() raises:
     var prover = Prover(ProverConfig(max_given=200))
     var res = prover.prove(a, [[h1], [neg_c]])
     assert_true(res.is_proved())
-    var cone = res.proof.extract_cone(res.proof_root)
+    var cone = prove_result_proof(res).value().extract_cone(prove_result_proof_root(res))
     print("  [PASS] 0 <= x => 2x/(2+x) <= ln(1+x) | given:", res.given_steps, "proof_steps:", len(cone), "smt:", res.rcf_stats.smt_calls)
 
 
@@ -79,7 +80,7 @@ def test_ln_ratio_two_vars() raises:
     var prover = Prover(ProverConfig(max_given=250))
     var res = prover.prove(a, [[h1], [h2], [neg_c]])
     assert_true(res.is_proved())
-    var cone = res.proof.extract_cone(res.proof_root)
+    var cone = prove_result_proof(res).value().extract_cone(prove_result_proof_root(res))
     print("  [PASS] 0 < y < x => (1/2)ln(x/y) > (x-y)/(x+y) | given:", res.given_steps, "proof_steps:", len(cone), "smt:", res.rcf_stats.smt_calls)
 
 
@@ -97,7 +98,7 @@ def test_arctan_product_split() raises:
     var prover = Prover(ProverConfig(max_given=250))
     var res = prover.prove(a, [[h1], [neg_c]])
     assert_true(res.is_proved())
-    var cone = res.proof.extract_cone(res.proof_root)
+    var cone = prove_result_proof(res).value().extract_cone(prove_result_proof_root(res))
     print("  [PASS] x > 0 => (x + 1/x)*arctan(x) > 1 | given:", res.given_steps, "proof_steps:", len(cone), "smt:", res.rcf_stats.smt_calls)
 
 
@@ -112,7 +113,7 @@ def test_abs_exp_inequality() raises:
     var prover = Prover(ProverConfig(max_given=350))
     var res = prover.prove(a, [[neg_c]])
     assert_true(res.is_proved())
-    var cone = res.proof.extract_cone(res.proof_root)
+    var cone = prove_result_proof(res).value().extract_cone(prove_result_proof_root(res))
     print("  [PASS] |exp(x) - 1| <= exp(|x|) - 1 | given:", res.given_steps, "proof_steps:", len(cone), "smt:", res.rcf_stats.smt_calls)
 
 

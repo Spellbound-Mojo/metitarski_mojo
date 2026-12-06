@@ -6,6 +6,7 @@ from std.testing import assert_true, assert_equal, TestSuite
 from metitarski import (
     TermArena, Literal, RCFEngine, RCF_UNSAT, RCF_SAT,
     Prover, ProverConfig, prove_staged, parse_tptp_conjecture,
+    prove_result_status, prove_result_proof, prove_result_proof_root,
     STATUS_PROVED, STATUS_COUNTEREXAMPLE,
     SYM_ADD, SYM_SUB, SYM_MUL, SYM_POW, SYM_LE,
 )
@@ -75,7 +76,7 @@ def test_split_stack_backtracking_and_minmax() raises:
     var p1 = parse_tptp_conjecture(a1, src1)
     var r1 = prove_staged(a1, p1[1])
     assert_true(r1.is_proved())
-    var cone1 = r1.proof.extract_cone(r1.proof_root)
+    var cone1 = prove_result_proof(r1).value().extract_cone(prove_result_proof_root(r1))
     assert_true(len(cone1) >= 3)
     print("  [PASS] Piecewise abs/exp | splits:", r1.total_splits, "backtracks:", r1.total_backtracks, "proof:", len(cone1))
 
@@ -117,7 +118,7 @@ def test_extended_special_function_families() raises:
         var parsed = parse_tptp_conjecture(a, problems[i])
         var res = prove_staged(a, parsed[1])
         if not res.is_proved():
-            print("  [FAIL]", parsed[0], "status:", Int(res.status), "given:", res.given_steps)
+            print("  [FAIL]", parsed[0], "status:", Int(prove_result_status(res)), "given:", res.given_steps)
         assert_true(res.is_proved())
         print("  [PASS]", parsed[0], "| given:", res.given_steps, "smt:", res.rcf_stats.smt_calls, "sturm:", res.rcf_stats.sturm_unsats)
 
@@ -185,7 +186,7 @@ def test_phase_a_calculus_parity() raises:
     var pr1 = Prover(ProverConfig(max_given=50, use_preflight_refute=False))
     var r1 = pr1.prove(a1, p1[1], use_auto_axioms=False)
     assert_true(r1.is_proved())
-    var rec1 = reconstruct_recipe(a1, p1[1], r1.proof, r1.proof_root)
+    var rec1 = reconstruct_recipe(a1, p1[1], prove_result_proof(r1).value(), prove_result_proof_root(r1))
     assert_true(rec1.verified)
 
     # 2. Definitional function expansion via RewriteSet: `f(X) = X^2 + 1` & `f(a) <= 0` -> UNSAT!
@@ -200,7 +201,7 @@ def test_phase_a_calculus_parity() raises:
     var pr2 = Prover(ProverConfig(max_given=50, use_preflight_refute=False))
     var r2 = pr2.prove(a2, goals2, use_auto_axioms=False)
     assert_true(r2.is_proved())
-    var rec2 = reconstruct_recipe(a2, goals2, r2.proof, r2.proof_root)
+    var rec2 = reconstruct_recipe(a2, goals2, prove_result_proof(r2).value(), prove_result_proof_root(r2))
     assert_true(rec2.verified)
 
     # 3. Reflexivity resolution: `~(X = 1) | 2 <= X` -> unifies `X = 1` -> `2 <= 1` -> []!
@@ -212,7 +213,7 @@ def test_phase_a_calculus_parity() raises:
     var pr3 = Prover(ProverConfig(max_given=50, use_preflight_refute=False))
     var r3 = pr3.prove(a3, goals3, use_auto_axioms=False)
     assert_true(r3.is_proved())
-    var rec3 = reconstruct_recipe(a3, goals3, r3.proof, r3.proof_root)
+    var rec3 = reconstruct_recipe(a3, goals3, prove_result_proof(r3).value(), prove_result_proof_root(r3))
     assert_true(rec3.verified)
 
     # 4. Non-ground UnitStore deletion: unit `p(X)` deletes `~p(a)`!

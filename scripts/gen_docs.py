@@ -1155,12 +1155,26 @@ def generate_judgment_bridge() -> str:
 
     # 1. Engine
     lines.extend([f"## `MetiTarskiEngine` facade {{ #{anchors.claim('metitarskiengine-facade')} }}", ""])
+    lines.extend([
+        f"### `EngineOutcome` {{ #{anchors.claim('engineoutcome')} .api-name }}",
+        "",
+        "Closed `Choice[EngineOutcomeKind]`: checked proof, domain refusal, counterexample, incomplete search, or verification failure. Each alternative stores only its required payloads.",
+        "Use `engine_outcome_status`, `engine_outcome_is_checked`, `engine_outcome_message`, `engine_outcome_domain_check`, `engine_outcome_recipe`, and `engine_outcome_prove_result` for compatibility projections.",
+        "",
+    ])
     for st in eng_m.structs:
         featured = {"prove_checked"} if st.name == "MetiTarskiEngine" else None
         lines.extend(_render_struct_compact(st, anchors, snippet=SNIPPETS.get(st.name), featured_methods=featured))
 
     # 2. Domain Check
     lines.extend([f"## Finite-real domain checking {{ #{anchors.claim('scalar-domain-checking')} }}", ""])
+    lines.extend([
+        f"### `DomainCheckResult` {{ #{anchors.claim('domaincheckresult')} .api-name }}",
+        "",
+        "`Result[ValidatedDomain, Choice[DomainError]]`. Domain errors are closed alternatives for missing finite-real guards, an empty goal, or an out-of-domain term.",
+        "Use `domain_check_status`, `domain_check_reason`, and `domain_missing_real_symbols` for computed compatibility projections.",
+        "",
+    ])
     for st in dom_m.structs:
         lines.extend(_render_struct_compact(st, anchors))
     for name, items in _group_functions(dom_m.functions).items():
@@ -1175,7 +1189,7 @@ def generate_judgment_bridge() -> str:
 
     # 4. Constants
     eng_notes = {
-        "ENGINE_PROVED_CHECKED": "Proved and independently verified (`outcome.recipe` is populated)",
+        "ENGINE_PROVED_CHECKED": "Computed status for the checked-proof alternative, which always contains a verified recipe",
         "ENGINE_REFUSED_DOMAIN": "Refused before search because one or more variables lacked a finite-real guard",
         "ENGINE_COUNTEREXAMPLE": "Refuted by pre-flight counterexample sampling",
         "ENGINE_INCOMPLETE": "Prover did not close a proof within the configured budget",

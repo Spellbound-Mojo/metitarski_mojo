@@ -4,7 +4,7 @@ from std.testing import assert_equal, assert_true
 from metitarski import (
     Context, Real, Min, Max, sin, Eq,
     RCFEngine, RCF_SAT, RCF_UNSAT,
-    ProverConfig, STATUS_COUNTEREXAMPLE,
+    ProverConfig, STATUS_COUNTEREXAMPLE, prove_result_status,
     check_sat, refute, prove,
 )
 
@@ -59,7 +59,7 @@ def demo_split_stack_and_counterexamples() raises:
 
     # False conjecture: caught pre-flight with 0 Z3 calls, and `refute` returns the witness.
     var r2 = prove(sin(x) >= x, assume=[x > 0], config=ProverConfig(max_given=50))
-    assert_equal(r2.status, STATUS_COUNTEREXAMPLE)
+    assert_equal(prove_result_status(r2), STATUS_COUNTEREXAMPLE)
     assert_equal(r2.rcf_stats.smt_calls, 0)
     var wit = refute(sin(x) >= x, assume=[x > 0])
     assert_true(Bool(wit))

@@ -17,6 +17,7 @@ from apn_mojo import Integer, Rational
 from polynomials import QQ, Budget, NoContext, DensePoly, isolate_real_roots
 from metitarski import (
     TermArena, Literal, Clause, ProofId, MTProof, NO_PROOF,
+    prove_result_status, prove_result_proof, prove_result_proof_root,
     INF_ASSUME, INF_EQUALITY, INF_SUBST, INF_DECISION, INF_CASE_SPLIT, INF_RESOLVE, INF_SPLIT,
     SYM_ADD, SYM_SUB, SYM_MUL, SYM_DIV, SYM_POW, SYM_LE, SYM_EQ, SYM_SIN, SYM_EXP, SYM_ABS, SYM_PI,
     RCFEngine, RCF_SAT, RCF_UNSAT, RCF_UNKNOWN,
@@ -73,7 +74,7 @@ def test_config_defaults_and_soft_sos() raises:
     var pr_soft = Prover(ProverConfig(max_given=50, use_sos=False, use_preflight_refute=False))
     var r_soft = pr_soft.prove(a1, [[q_a]], use_auto_axioms=False, extra_axioms=extra)
     assert_true(r_soft.is_proved())
-    var rec = reconstruct_recipe(a1, [[q_a]], r_soft.proof, r_soft.proof_root, extra_axioms=extra)
+    var rec = reconstruct_recipe(a1, [[q_a]], prove_result_proof(r_soft).value(), prove_result_proof_root(r_soft), extra_axioms=extra)
     assert_true(rec.verified)
 
     # With hard SOS (`use_sos=True`) and 4 non-unit non-SOS axioms (unsatisfiable 2-SAT, no units):
@@ -143,7 +144,7 @@ def test_paramod_single_path_and_post_subst_ordering() raises:
     var pr = Prover(ProverConfig(max_given=50, use_preflight_refute=False))
     var res = pr.prove(a2, goals, use_auto_axioms=False)
     assert_true(res.is_proved())
-    var rec = reconstruct_recipe(a2, goals, res.proof, res.proof_root)
+    var rec = reconstruct_recipe(a2, goals, prove_result_proof(res).value(), prove_result_proof_root(res))
     assert_true(rec.verified)
     print("  [PASS] Single-path paramodulation & post-subst ordering verified")
 
@@ -166,7 +167,7 @@ def test_eager_recursive_factoring() raises:
     var pr = Prover(ProverConfig(max_given=30, use_preflight_refute=False))
     var res = pr.prove(a, goals, use_auto_axioms=False)
     assert_true(res.is_proved())
-    var rec = reconstruct_recipe(a, goals, res.proof, res.proof_root)
+    var rec = reconstruct_recipe(a, goals, prove_result_proof(res).value(), prove_result_proof_root(res))
     assert_true(rec.verified)
     print("  [PASS] Eager recursive factoring + INF_SUBST reconstruction verified")
 
@@ -326,7 +327,7 @@ def test_rewrite_inter_reduce_unordered_neq_convs_and_unit_sym() raises:
     var pr3 = Prover(ProverConfig(max_given=30, use_preflight_refute=False))
     var r3 = pr3.prove(a3, goals3, use_auto_axioms=False)
     assert_true(r3.is_proved())
-    var rec3 = reconstruct_recipe(a3, goals3, r3.proof, r3.proof_root)
+    var rec3 = reconstruct_recipe(a3, goals3, prove_result_proof(r3).value(), prove_result_proof_root(r3))
     assert_true(rec3.verified)
 
     # 4. `UnitStore` equality symmetry (`a = b` subsumes `b = a` and falsifies `~(b = a)`).
@@ -348,7 +349,7 @@ def test_rewrite_inter_reduce_unordered_neq_convs_and_unit_sym() raises:
     var pr4 = Prover(ProverConfig(max_given=30, use_preflight_refute=False))
     var r4 = pr4.prove(a4, goals4, use_auto_axioms=False)
     assert_true(r4.is_proved())
-    var rec4 = reconstruct_recipe(a4, goals4, r4.proof, r4.proof_root)
+    var rec4 = reconstruct_recipe(a4, goals4, prove_result_proof(r4).value(), prove_result_proof_root(r4))
     assert_true(rec4.verified)
     print("  [PASS] RewriteSet inter-reduction, unordered rules, mkNeqConvs & UnitStore symmetry verified")
 
@@ -368,13 +369,13 @@ def test_posthoc_minimization_and_faithful_pi_bounds() raises:
     var r_noopt = pr_noopt.prove(a1, goals, use_auto_axioms=False)
     assert_true(r_noopt.is_proved())
     assert_equal(r_noopt.rcf_stats.min_ns, 0)
-    assert_equal(len(r_noopt.proof.steps[Int(r_noopt.proof_root)].parents), 4)
+    assert_equal(len(prove_result_proof(r_noopt).value().steps[Int(prove_result_proof_root(r_noopt))].parents), 4)
 
     var pr_opt = Prover(ProverConfig(max_given=30, optimize_proof=True, use_preflight_refute=False))
     var r_opt = pr_opt.prove(a1, goals, use_auto_axioms=False)
     assert_true(r_opt.is_proved())
-    assert_true(len(r_opt.proof.steps[Int(r_opt.proof_root)].parents) == 2)
-    var rec = reconstruct_recipe(a1, goals, r_opt.proof, r_opt.proof_root)
+    assert_true(len(prove_result_proof(r_opt).value().steps[Int(prove_result_proof_root(r_opt))].parents) == 2)
+    var rec = reconstruct_recipe(a1, goals, prove_result_proof(r_opt).value(), prove_result_proof_root(r_opt))
     assert_true(rec.verified)
 
     # 2. Sound `pi` bounds: built-in `(3.1415926, 3.1415927)` is ALWAYS intersected with user `pi` bounds!
@@ -420,7 +421,7 @@ def test_inplace_maxalg_1001_retry() raises:
     )
     var res = pr.prove(a, goals, use_auto_axioms=False)
     assert_true(res.is_proved())
-    var rec = reconstruct_recipe(a, goals, res.proof, res.proof_root)
+    var rec = reconstruct_recipe(a, goals, prove_result_proof(res).value(), prove_result_proof_root(res))
     assert_true(rec.verified)
     print("  [PASS] In-place maxalg=1001 retry + proof reconstruction verified")
 
@@ -465,7 +466,7 @@ def test_round2_right_collapse_proof_and_reconstruct() raises:
     var pr = Prover(ProverConfig(max_given=200, use_preflight_refute=False))
     var res = pr.prove(a2, parsed[1])
     assert_true(res.is_proved())
-    var rec = reconstruct_recipe(a2, parsed[1], res.proof, res.proof_root)
+    var rec = reconstruct_recipe(a2, parsed[1], prove_result_proof(res).value(), prove_result_proof_root(res))
     assert_true(rec.verified)
     print("  [PASS] Round-2 #6: Explicit right_collapse proof node & reconstruct_recipe verified")
 
@@ -494,7 +495,7 @@ def test_round2_prover_faithful_preset_weight_and_refl() raises:
     var pr_f = Prover(cfg_f)
     var res_f = pr_f.prove(a, p[1])
     assert_true(res_f.is_proved())
-    var rec_f = reconstruct_recipe(a, p[1], res_f.proof, res_f.proof_root)
+    var rec_f = reconstruct_recipe(a, p[1], prove_result_proof(res_f).value(), prove_result_proof_root(res_f))
     assert_true(rec_f.verified)
 
     # 2. Post-substitution maximality in `collect_reflexivity_resolve`:
@@ -652,7 +653,7 @@ def test_round4_expand_abbrev_eq_symmetry_and_popped_active_simplify() raises:
     var pr1 = Prover(ProverConfig(max_given=50, use_preflight_refute=False))
     var r1 = pr1.prove(a1, [c_abbrev.copy()], use_auto_axioms=False)
     assert_true(r1.is_proved())
-    var rec1 = reconstruct_recipe(a1, [c_abbrev.copy()], r1.proof, r1.proof_root)
+    var rec1 = reconstruct_recipe(a1, [c_abbrev.copy()], prove_result_proof(r1).value(), prove_result_proof_root(r1))
     assert_true(rec1.verified, rec1.failure_reason)
 
     # 2. Item #2a (`Subsume.sml:28-35`): `clause_subsumes` handles equality symmetry!
@@ -695,7 +696,7 @@ def test_round4_expand_abbrev_eq_symmetry_and_popped_active_simplify() raises:
     var pr3 = Prover(ProverConfig.faithful(max_given=30))
     var r3 = pr3.prove(a3, goals3, use_auto_axioms=False)
     assert_true(r3.is_proved())
-    var rec3 = reconstruct_recipe(a3, goals3, r3.proof, r3.proof_root)
+    var rec3 = reconstruct_recipe(a3, goals3, prove_result_proof(r3).value(), prove_result_proof_root(r3))
     assert_true(rec3.verified, rec3.failure_reason)
 
     # 4. Item #3a (`Active.sml:790-817`): `_process_popped_algebraic` drops a popped clause
@@ -1061,7 +1062,7 @@ def test_round8_term_rewrite_clause_prover_rcf_and_refute() raises:
     var pr5 = Prover(ProverConfig(max_given=30, use_preflight_refute=False))
     var r5 = pr5.prove(a5, g5, use_auto_axioms=False)
     assert_true(r5.is_proved())
-    assert_true(reconstruct_recipe(a5, g5, r5.proof, r5.proof_root).verified)
+    assert_true(reconstruct_recipe(a5, g5, prove_result_proof(r5).value(), prove_result_proof_root(r5)).verified)
 
     # 11. `preflight_refute` MUST be skipped whenever `extra_axioms` is non-empty!
     var a11 = TermArena()
@@ -1259,16 +1260,16 @@ def test_round9_pow_flags_dag_labels_rw_reduce_and_rcf() raises:
     var pr6 = Prover(ProverConfig(max_given=30, use_preflight_refute=False))
     var r6 = pr6.prove(a6, g6, use_auto_axioms=False)
     assert_true(r6.is_proved())
-    var cone6 = r6.proof.extract_cone(r6.proof_root)
+    var cone6 = prove_result_proof(r6).value().extract_cone(prove_result_proof_root(r6))
     var saw_ud = False
     for ci in range(len(cone6)):
         if cone6[ci].note == "unit_del":
             saw_ud = True
             # First parent (`p0`) is the target clause; second parent (`p1`) is the unit!
-            var p1_lits = r6.proof.steps[Int(cone6[ci].parents[1])].conclusion.copy()
+            var p1_lits = prove_result_proof(r6).value().steps[Int(cone6[ci].parents[1])].conclusion.copy()
             assert_equal(len(p1_lits), 1)
     assert_true(saw_ud)
-    assert_true(reconstruct_recipe(a6, g6, r6.proof, r6.proof_root).verified)
+    assert_true(reconstruct_recipe(a6, g6, prove_result_proof(r6).value(), prove_result_proof_root(r6)).verified)
 
     # 7. `rewrite.mojo`: `UnitStore._insert_one` deduplicates alpha-variant units `[p(X)]` vs `[p(Y)]`!
     var a7 = TermArena()
@@ -1430,7 +1431,8 @@ def test_round10_rcf_provenance_cad_nan_waiting_and_prover() raises:
     ]
     var pr4 = Prover(ProverConfig(max_given=20, use_preflight_refute=False))
     var r4 = pr4.prove(a4, g4, use_auto_axioms=False)
-    assert_equal(r4.status, STATUS_EXHAUSTED)
+    assert_equal(prove_result_status(r4), STATUS_EXHAUSTED)
+    assert_false(Bool(prove_result_proof(r4)))
     assert_equal(pr4.splits.depth(), 0)
     assert_equal(pr4.splits.total_unforced_backtracks, 0)
 
@@ -1448,7 +1450,7 @@ def test_round10_rcf_provenance_cad_nan_waiting_and_prover() raises:
     var pr5 = Prover(ProverConfig(max_given=30, use_preflight_refute=False))
     var r5 = pr5.prove(a5, g5, use_auto_axioms=False)
     assert_true(r5.is_proved())
-    assert_true(reconstruct_recipe(a5, g5, r5.proof, r5.proof_root).verified)
+    assert_true(reconstruct_recipe(a5, g5, prove_result_proof(r5).value(), prove_result_proof_root(r5)).verified)
 
     print("  [PASS] Round-10 #1-#6: RCF Z3 provenance, CAD NaN/inf guards, waiting DAG memo, orphan split pop, eager factor verified")
 

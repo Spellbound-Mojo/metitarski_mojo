@@ -37,7 +37,7 @@ from .rcf import RCFEngine
 from .refute import preflight_refute
 from .prover import Prover
 from .prover_config import ProverConfig
-from .prove_result import ProveResult
+from .prove_result import ProveResult, prove_result_status, prove_result_proof_root, prove_result_proof
 
 
 def _intern_user_fn_sym(mut arena: TermArena, name: String) -> SymId:
@@ -1377,8 +1377,9 @@ def refute(
 def format_proof(ctx: Context, res: ProveResult) -> String:
     """Format the extracted refutation proof cone of `res` as a human-readable multi-line string."""
     if not res.is_proved():
-        return String("<not proved: status=", Int(res.status), ">")
-    var cone = res.proof.extract_cone(res.proof_root)
+        return String("<not proved: status=", Int(prove_result_status(res)), ">")
+    var proof = prove_result_proof(res)
+    var cone = proof.value().extract_cone(prove_result_proof_root(res))
     if len(cone) == 0:
         return "<empty proof>"
     ref arena = ctx._owner[].arena

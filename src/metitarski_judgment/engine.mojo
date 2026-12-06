@@ -9,17 +9,20 @@ Enforces the complete proof-producing pipeline:
 Imports ZERO private `_` APIs from `judgment_core`, `termbank`, or `judgment_shell`.
 """
 
+import fp
+from fp.adt import Cases, Choice, Data, Value
 from metitarski.term import TermArena
 from metitarski.clause import Literal
 from metitarski.axioms import AxiomDef
 from metitarski.prover_config import ProverConfig
 from metitarski.prove_result import (
     ProveResult,
+    prove_result_status, prove_result_proof_root, prove_result_proof,
     STATUS_PROVED, STATUS_EXHAUSTED, STATUS_LIMIT, STATUS_COUNTEREXAMPLE,
 )
 from metitarski.prover import Prover, prove_staged
 from metitarski.api import Expr, Formula, Solver, build_goal_clauses
-from .domain_check import DomainContext, DomainCheckResult, classify_scalar_domain, DOMAIN_EMPTY_GOAL
+from .domain_check import DomainContext, DomainCheckResult, classify_scalar_domain, domain_check_reason
 from .reconstruct import JudgmentRecipe, reconstruct_recipe, EVIDENCE_UNCHECKED
 
 
@@ -46,36 +49,207 @@ struct EngineDescriptorInfo(Copyable, Movable):
         self.capabilities = copy.capabilities.copy()
 
 
-struct EngineOutcome(Copyable, Movable):
-    var status: UInt8
+@fieldwise_init
+struct EngineCheckedProof(Copyable, Movable):
     var domain_check: DomainCheckResult
-    var prove_result: Optional[ProveResult]
-    var recipe: Optional[JudgmentRecipe]
-    var message: String
+    var prove_result: ProveResult
+    var recipe: JudgmentRecipe
 
-    def __init__(
-        out self,
-        status: UInt8,
-        var domain_check: DomainCheckResult,
-        var prove_result: Optional[ProveResult],
-        var recipe: Optional[JudgmentRecipe],
-        message: String,
-    ):
-        self.status = status
-        self.domain_check = domain_check^
-        self.prove_result = prove_result^
-        self.recipe = recipe^
-        self.message = message
 
-    def __init__(out self, *, copy: Self):
-        self.status = copy.status
-        self.domain_check = copy.domain_check.copy()
-        self.prove_result = copy.prove_result.copy()
-        self.recipe = copy.recipe.copy()
-        self.message = copy.message
+@fieldwise_init
+struct EngineDomainRefusal(Copyable, Movable):
+    var domain_check: DomainCheckResult
 
-    def is_checked(self) -> Bool:
-        return self.status == ENGINE_PROVED_CHECKED
+
+@fieldwise_init
+struct EngineCounterexample(Copyable, Movable):
+    var domain_check: DomainCheckResult
+    var prove_result: ProveResult
+
+
+@fieldwise_init
+struct EngineIncomplete(Copyable, Movable):
+    var domain_check: DomainCheckResult
+    var prove_result: ProveResult
+
+
+@fieldwise_init
+struct EngineVerificationFailure(Copyable, Movable):
+    var domain_check: DomainCheckResult
+    var prove_result: ProveResult
+    var recipe: JudgmentRecipe
+
+
+struct EngineOutcomeKind(Data):
+    comptime Layer[R: Value] = Cases[
+        EngineCheckedProof,
+        EngineDomainRefusal,
+        EngineCounterexample,
+        EngineIncomplete,
+        EngineVerificationFailure,
+    ]
+
+
+comptime EngineOutcome = Choice[EngineOutcomeKind]
+
+
+def _checked_status(value: EngineCheckedProof) -> UInt8:
+    return ENGINE_PROVED_CHECKED
+
+
+def _refusal_status(value: EngineDomainRefusal) -> UInt8:
+    return ENGINE_REFUSED_DOMAIN
+
+
+def _counterexample_status(value: EngineCounterexample) -> UInt8:
+    return ENGINE_COUNTEREXAMPLE
+
+
+def _incomplete_status(value: EngineIncomplete) -> UInt8:
+    return ENGINE_INCOMPLETE
+
+
+def _verify_failed_status(value: EngineVerificationFailure) -> UInt8:
+    return ENGINE_VERIFY_FAILED
+
+
+def engine_outcome_status(outcome: EngineOutcome) -> UInt8:
+    return fp.match(
+        outcome,
+        _checked_status,
+        _refusal_status,
+        _counterexample_status,
+        _incomplete_status,
+        _verify_failed_status,
+    )
+
+
+def engine_outcome_is_checked(outcome: EngineOutcome) -> Bool:
+    return engine_outcome_status(outcome) == ENGINE_PROVED_CHECKED
+
+
+def _checked_message(value: EngineCheckedProof) -> String:
+    return "Independently verified refutation recipe"
+
+
+def _refusal_message(value: EngineDomainRefusal) -> String:
+    return domain_check_reason(value.domain_check)
+
+
+def _counterexample_message(value: EngineCounterexample) -> String:
+    return "Pre-flight counterexample refuted universal conjecture"
+
+
+def _incomplete_message(value: EngineIncomplete) -> String:
+    return "Prover did not close refutation within budget"
+
+
+def _verify_failed_message(value: EngineVerificationFailure) -> String:
+    return value.recipe.failure_reason
+
+
+def engine_outcome_message(outcome: EngineOutcome) -> String:
+    return fp.match(
+        outcome,
+        _checked_message,
+        _refusal_message,
+        _counterexample_message,
+        _incomplete_message,
+        _verify_failed_message,
+    )
+
+
+def _checked_domain(value: EngineCheckedProof) -> DomainCheckResult:
+    return value.domain_check.copy()
+
+
+def _refusal_domain(value: EngineDomainRefusal) -> DomainCheckResult:
+    return value.domain_check.copy()
+
+
+def _counterexample_domain(value: EngineCounterexample) -> DomainCheckResult:
+    return value.domain_check.copy()
+
+
+def _incomplete_domain(value: EngineIncomplete) -> DomainCheckResult:
+    return value.domain_check.copy()
+
+
+def _verify_failed_domain(value: EngineVerificationFailure) -> DomainCheckResult:
+    return value.domain_check.copy()
+
+
+def engine_outcome_domain_check(outcome: EngineOutcome) -> DomainCheckResult:
+    return fp.match(
+        outcome,
+        _checked_domain,
+        _refusal_domain,
+        _counterexample_domain,
+        _incomplete_domain,
+        _verify_failed_domain,
+    )
+
+
+def _checked_recipe(value: EngineCheckedProof) -> Optional[JudgmentRecipe]:
+    return value.recipe.copy()
+
+
+def _refusal_recipe(value: EngineDomainRefusal) -> Optional[JudgmentRecipe]:
+    return None
+
+
+def _counterexample_recipe(value: EngineCounterexample) -> Optional[JudgmentRecipe]:
+    return None
+
+
+def _incomplete_recipe(value: EngineIncomplete) -> Optional[JudgmentRecipe]:
+    return None
+
+
+def _verify_failed_recipe(value: EngineVerificationFailure) -> Optional[JudgmentRecipe]:
+    return value.recipe.copy()
+
+
+def engine_outcome_recipe(outcome: EngineOutcome) -> Optional[JudgmentRecipe]:
+    return fp.match(
+        outcome,
+        _checked_recipe,
+        _refusal_recipe,
+        _counterexample_recipe,
+        _incomplete_recipe,
+        _verify_failed_recipe,
+    )
+
+
+def _checked_proof(value: EngineCheckedProof) -> Optional[ProveResult]:
+    return value.prove_result.copy()
+
+
+def _refusal_proof(value: EngineDomainRefusal) -> Optional[ProveResult]:
+    return None
+
+
+def _counterexample_proof(value: EngineCounterexample) -> Optional[ProveResult]:
+    return value.prove_result.copy()
+
+
+def _incomplete_proof(value: EngineIncomplete) -> Optional[ProveResult]:
+    return value.prove_result.copy()
+
+
+def _verify_failed_proof(value: EngineVerificationFailure) -> Optional[ProveResult]:
+    return value.prove_result.copy()
+
+
+def engine_outcome_prove_result(outcome: EngineOutcome) -> Optional[ProveResult]:
+    return fp.match(
+        outcome,
+        _checked_proof,
+        _refusal_proof,
+        _counterexample_proof,
+        _incomplete_proof,
+        _verify_failed_proof,
+    )
 
 
 struct MetiTarskiEngine(Copyable, Movable):
@@ -107,8 +281,9 @@ struct MetiTarskiEngine(Copyable, Movable):
     ) raises -> EngineOutcome:
         """Run full domain-guarded, independently verified MetiTarski proof pipeline."""
         if len(negated_goal_clauses) == 0:
-            var dchk_empty = DomainCheckResult(DOMAIN_EMPTY_GOAL, List[String](), "Empty negated goal")
-            return EngineOutcome(ENGINE_REFUSED_DOMAIN, dchk_empty^, None, None, "Empty negated goal")
+            var dchk_empty = classify_scalar_domain(arena, negated_goal_clauses, domain_ctx)
+            var outcome: EngineOutcome = EngineDomainRefusal(dchk_empty^)
+            return outcome^
 
         # 1. Scalar domain safety check (Gate MT-G5), covering both goal clauses and any user `extra_axioms`.
         var domain_clauses = negated_goal_clauses.copy()
@@ -116,8 +291,8 @@ struct MetiTarskiEngine(Copyable, Movable):
             domain_clauses.append(extra_axioms[ai].lits.copy())
         var dchk = classify_scalar_domain(arena, domain_clauses, domain_ctx)
         if not dchk.is_ok():
-            var msg = dchk.reason
-            return EngineOutcome(ENGINE_REFUSED_DOMAIN, dchk^, None, None, msg)
+            var outcome: EngineOutcome = EngineDomainRefusal(dchk^)
+            return outcome^
 
         # 2. Pre-flight counterexample check + staged saturation proof search.
         var res: ProveResult
@@ -159,42 +334,28 @@ struct MetiTarskiEngine(Copyable, Movable):
                     )
                 )
                 res = p1.prove(arena, negated_goal_clauses, extra_axioms=extra_axioms)
-        if res.status == STATUS_COUNTEREXAMPLE:
-            return EngineOutcome(
-                ENGINE_COUNTEREXAMPLE,
-                dchk^,
-                res^,
-                None,
-                "Pre-flight counterexample refuted universal conjecture",
-            )
-        if res.status != STATUS_PROVED:
-            return EngineOutcome(
-                ENGINE_INCOMPLETE,
-                dchk^,
-                res^,
-                None,
-                "Prover did not close refutation within budget",
-            )
+        if prove_result_status(res) == STATUS_COUNTEREXAMPLE:
+            var outcome: EngineOutcome = EngineCounterexample(dchk^, res^)
+            return outcome^
+        if prove_result_status(res) != STATUS_PROVED:
+            var outcome: EngineOutcome = EngineIncomplete(dchk^, res^)
+            return outcome^
 
         # 3. Independent cone verification & recipe reconstruction (Gates MT-G6 & MT-G8).
+        var proved = prove_result_proof(res)
         var rec = reconstruct_recipe(
             arena,
             negated_goal_clauses,
-            res.proof,
-            res.proof_root,
+            proved.value(),
+            prove_result_proof_root(res),
             extra_axioms=extra_axioms,
         )
         if not rec.verified:
-            var fail_msg = rec.failure_reason
-            return EngineOutcome(ENGINE_VERIFY_FAILED, dchk^, res^, rec^, fail_msg)
+            var outcome: EngineOutcome = EngineVerificationFailure(dchk^, res^, rec^)
+            return outcome^
 
-        return EngineOutcome(
-            ENGINE_PROVED_CHECKED,
-            dchk^,
-            res^,
-            rec^,
-            "Independently verified refutation recipe",
-        )
+        var outcome: EngineOutcome = EngineCheckedProof(dchk^, res^, rec^)
+        return outcome^
 
     def prove_checked(
         self,

@@ -49,19 +49,32 @@ Tuning options for `Prover` (clause limits, RCF timeouts, axiom tier, splitting,
 | `__init__` | `__init__(max_given: Int = 500, max_clauses: Int = 4000, max_alg_clause_syms: Int = 120, rcf_rlimit: Int = 100_000, rcf_tlimit_ms: Int = 250, time_limit_ms: Int = 0, axiom_tier: Int = 0, max_split_depth: Int = 100, use_splitting: Bool = True, use_algebraic_subsumption: Bool = True, use_preflight_refute: Bool = True, optimize_proof: Bool = True, trace: Bool = False, use_sos: Bool = False, max_run_outside_sos: Int = 150, rerun_high_max_alg: Bool = True, quick_alg_simp: Bool = True, use_quotient_zero_split: Bool = True, use_sturm_deduce: Bool = True, max_weight: Float64 = DEFAULT_MAX_WEIGHT, faithful_nonground_arith: Bool = False, skip_piecewise_eq_split: Bool = True)` | Construct a prover configuration with explicit or default limits. |
 | `faithful` | `faithful(max_given: Int = 500, max_clauses: Int = 4000, time_limit_ms: Int = 0, rcf_tlimit_ms: Int = 250) -> ProverConfig` | Preset matching Original MetiTarski 2.4 semantics (disables Mojo-only extensions `quick_alg_simp`, `use_quotient_zero_split`, `use_sturm_deduce`, `use_preflight_refute`, enables `faithful_nonground_arith`, and uses `DEFAULT_MAX_WEIGHT = 2000.0`). |
 
+### `ProofSucceeded` { #proofsucceeded .api-name }
+
+| Field | Type | Meaning |
+|---|---|---|
+| `proof_root` | `ProofId` | — |
+| `proof` | `MTProof` | — |
+
+### `ProofCounterexample` { #proofcounterexample .api-name }
+
+### `ProofExhausted` { #proofexhausted .api-name }
+
+### `ProofLimit` { #prooflimit .api-name }
+
+### `ProveOutcome` { #proveoutcome .api-name }
+
 ### `ProveResult` { #proveresult .api-name }
 
 Outcome and statistics returned by `prove(...)`, `Solver.prove(...)`, `Prover.prove(...)`, and `prove_staged(...)`.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `status` | `UInt8` | `STATUS_PROVED`, `STATUS_EXHAUSTED`, `STATUS_LIMIT`, or `STATUS_COUNTEREXAMPLE` |
+| `outcome` | `Choice[ProveOutcome]` | — |
 | `given_steps` | `Int` | Number of given-clause iterations executed |
 | `clauses_generated` | `Int` | Total clauses generated during search |
 | `total_splits` | `Int` | Number of `SplitStack` case splits pushed |
 | `total_backtracks` | `Int` | Number of `SplitStack` backtracks / backjumps |
-| `proof_root` | `ProofId` | Root `ProofId` of the empty clause (`NO_PROOF` if not proved) |
-| `proof` | `MTProof` | Recorded `MTProof` DAG (use `proof.extract_cone(proof_root)` or `ctx.format_proof(res)`) |
 | `rcf_stats` | `RCFStats` | Per-tier polynomial solver statistics (`RCFStats`) |
 
 | Method | Signature | Description |
