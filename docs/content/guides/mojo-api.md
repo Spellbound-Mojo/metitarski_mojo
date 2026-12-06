@@ -112,6 +112,13 @@ s.assume(x.between(".1", ".5"))
 assert_true(s.prove_staged(exp(x) < pi(ctx)).is_proved())
 ```
 
+For configuration assembled from external input, call `validate_prover_config` before
+constructing a `Prover` or `Solver`. It returns
+`Result[ValidatedProverConfig, Choice[ConfigError]]`; match the result with
+`to_optional()` or `fold()` rather than relying on an exception. The constructors
+that accept raw `ProverConfig` remain validating compatibility adapters until the
+next major API revision.
+
 ## 5. User-defined functions and quantified axioms
 
 Declare custom functions with `Function("f", ctx)` and universally quantified

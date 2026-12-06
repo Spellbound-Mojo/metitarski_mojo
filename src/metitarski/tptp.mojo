@@ -14,6 +14,9 @@ Supports the full MetiTarski 2.4 TPTP dialect across all 885 problems and all 51
 """
 
 from std.collections import Dict
+import fp
+from fp.adt import Cases, Choice, Data, Value
+from fp.data import Result, Ok, Err
 from apn_mojo import Integer
 from .term import (
     TermArena, TermId, SymId, VarId,
@@ -78,9 +81,118 @@ comptime TOK_NOR: UInt8 = 31      # ~|
 
 
 @fieldwise_init
+struct TPTPSourceLocation(Copyable, Movable):
+    var offset: Int
+    var line: Int
+    var column: Int
+
+
+@fieldwise_init
+struct TPTPUnexpectedCharacter(Copyable, Movable):
+    var location: TPTPSourceLocation
+    var character: String
+
+
+@fieldwise_init
+struct TPTPUnterminatedComment(Copyable, Movable):
+    var location: TPTPSourceLocation
+
+
+@fieldwise_init
+struct TPTPUnterminatedString(Copyable, Movable):
+    var location: TPTPSourceLocation
+
+
+@fieldwise_init
+struct TPTPParserFailure(Copyable, Movable):
+    var reason: String
+
+
+struct TPTPError(Data):
+    comptime Layer[R: Value] = Cases[
+        TPTPUnexpectedCharacter, TPTPUnterminatedComment, TPTPUnterminatedString, TPTPParserFailure
+    ]
+
+
+comptime TPTPConjecture = Tuple[String, List[List[Literal]]]
+comptime TPTPParseResult = Result[TPTPConjecture, Choice[TPTPError]]
+
+
+def _unexpected_char_message(error: TPTPUnexpectedCharacter) -> String:
+    return String(
+        t"TPTP lexer: unexpected character '{error.character}' at line {error.location.line}, "
+        t"column {error.location.column}"
+    )
+
+
+def _unterminated_comment_message(error: TPTPUnterminatedComment) -> String:
+    return String(
+        t"TPTP lexer: unterminated block comment at line {error.location.line}, "
+        t"column {error.location.column}"
+    )
+
+
+def _unterminated_string_message(error: TPTPUnterminatedString) -> String:
+    return String(
+        t"TPTP lexer: unterminated quoted string at line {error.location.line}, "
+        t"column {error.location.column}"
+    )
+
+
+def _parser_failure_message(error: TPTPParserFailure) -> String:
+    return error.reason
+
+
+def tptp_error_message(error: Choice[TPTPError]) -> String:
+    return fp.match(
+        error, _unexpected_char_message, _unterminated_comment_message,
+        _unterminated_string_message, _parser_failure_message,
+    )
+
+
+def _unexpected_char_location(error: TPTPUnexpectedCharacter) -> Optional[TPTPSourceLocation]:
+    return error.location.copy()
+
+
+def _unterminated_comment_location(error: TPTPUnterminatedComment) -> Optional[TPTPSourceLocation]:
+    return error.location.copy()
+
+
+def _unterminated_string_location(error: TPTPUnterminatedString) -> Optional[TPTPSourceLocation]:
+    return error.location.copy()
+
+
+def _parser_failure_location(error: TPTPParserFailure) -> Optional[TPTPSourceLocation]:
+    return None
+
+
+def tptp_error_location(error: Choice[TPTPError]) -> Optional[TPTPSourceLocation]:
+    return fp.match(
+        error, _unexpected_char_location, _unterminated_comment_location,
+        _unterminated_string_location, _parser_failure_location,
+    )
+
+
+def _source_location(src: String, offset: Int) -> TPTPSourceLocation:
+    var line = 1
+    var column = 1
+    var bytes = src.as_bytes()
+    for i in range(offset):
+        if bytes[i] == UInt8(ord("\n")):
+            line += 1
+            column = 1
+        else:
+            column += 1
+    return TPTPSourceLocation(offset, line, column)
+
+
+@fieldwise_init
 struct _Token(Copyable, Movable):
     var kind: UInt8
     var text: String
+
+
+comptime _TPTPTokenizeResult = Result[List[_Token], Choice[TPTPError]]
 
 
 def _is_alpha(c: UInt8) -> Bool:
@@ -110,7 +222,7 @@ def _slice_str(bytes: Span[UInt8, _], start: Int, end: Int) -> String:
     return out^
 
 
-def _tokenize(src: String) raises -> List[_Token]:
+def _tokenize_checked(src: String) -> _TPTPTokenizeResult:
     var toks = List[_Token]()
     var b = src.as_bytes()
     var n = len(b)
@@ -125,12 +237,21 @@ def _tokenize(src: String) raises -> List[_Token]:
                 i += 1
             continue
         if c == UInt8(ord("/")) and i + 1 < n and b[i + 1] == UInt8(ord("*")):
+            var start = i
             i += 2
-            while i + 1 < n and not (b[i] == UInt8(ord("*")) and b[i + 1] == UInt8(ord("/"))):
+            var closed = False
+            while i + 1 < n:
+                if b[i] == UInt8(ord("*")) and b[i + 1] == UInt8(ord("/")):
+                    closed = True
+                    i += 2
+                    break
                 i += 1
-            i += 2
+            if not closed:
+                var error: Choice[TPTPError] = TPTPUnterminatedComment(_source_location(src, start))
+                return Err(error^)
             continue
         if c == UInt8(ord("'")):
+            var start = i
             i += 1
             var qs = String()
             while i < n and b[i] != UInt8(ord("'")):
@@ -141,8 +262,10 @@ def _tokenize(src: String) raises -> List[_Token]:
                     qs += chr(Int(b[i]))
                     i += 1
             toks.append(_Token(TOK_STRING, qs^))
-            if i < n:
-                i += 1
+            if i >= n:
+                var error: Choice[TPTPError] = TPTPUnterminatedString(_source_location(src, start))
+                return Err(error^)
+            i += 1
             continue
         # Number: digits OR leading `.digits`, optional `.digits`, optional `e/E [+-]? digits`
         if _is_digit(c) or (c == UInt8(ord(".")) and i + 1 < n and _is_digit(b[i + 1])):
@@ -253,10 +376,21 @@ def _tokenize(src: String) raises -> List[_Token]:
         elif c == UInt8(ord("^")):
             toks.append(_Token(TOK_CARET, "^"))
         else:
-            raise Error(String("TPTP lexer: unexpected character '", chr(Int(c)), "'"))
+            var error: Choice[TPTPError] = TPTPUnexpectedCharacter(
+                _source_location(src, i), String(chr(Int(c)))
+            )
+            return Err(error^)
         i += 1
     toks.append(_Token(TOK_EOF, ""))
-    return toks^
+    return Ok(toks^)
+
+
+def _raise_token_error(var error: Choice[TPTPError]) raises -> List[_Token]:
+    raise Error(tptp_error_message(error))
+
+
+def _tokenize(src: String) raises -> List[_Token]:
+    return _tokenize_checked(src).value_or(_raise_token_error)
 
 
 # Operator markers for iterative shunting-yard term parser.
@@ -1112,7 +1246,7 @@ def _check_missing_includes(
 
 def _parse_tptp_stream(
     mut arena: TermArena,
-    src: String,
+    var toks: List[_Token],
     tptp_root: String,
     mut loaded_files: Dict[String, Bool],
     mut included_paths: List[String],
@@ -1128,7 +1262,6 @@ def _parse_tptp_stream(
     expand_lgen: Bool = True,
     is_included_file: Bool = False,
 ) raises:
-    var toks = _tokenize(src)
     var pos = 0
 
     while pos < len(toks) and toks[pos].kind != TOK_EOF:
@@ -1155,8 +1288,9 @@ def _parse_tptp_stream(
                     var ax_src: String
                     with open(full, "r") as f:
                         ax_src = f.read()
+                    var ax_toks = _tokenize(ax_src)
                     _parse_tptp_stream(
-                        arena, ax_src, tptp_root, loaded_files, included_paths,
+                        arena, ax_toks^, tptp_root, loaded_files, included_paths,
                         goal_clauses, subgoal_clauses, ground_hyps, axioms, prob_name,
                         found_conj, has_explicit_axioms,
                         load_includes, reject_free_fof_vars, expand_lgen, True,
@@ -1248,13 +1382,12 @@ def _parse_tptp_stream(
         raise Error(String("TPTP parser: unexpected top-level token '", toks[pos].text, "'"))
 
 
-def parse_tptp_conjecture(
+def _parse_tptp_conjecture_tokens(
     mut arena: TermArena,
-    src: String,
-    reject_free_fof_vars: Bool = True,
-    expand_lgen: Bool = True,
-) raises -> Tuple[String, List[List[Literal]]]:
-    """Parse an in-memory MetiTarski TPTP conjecture string (rejects free FOF variables by default)."""
+    var toks: List[_Token],
+    reject_free_fof_vars: Bool,
+    expand_lgen: Bool,
+) raises -> TPTPConjecture:
     var loaded = Dict[String, Bool]()
     var included_paths = List[String]()
     var goal_clauses = List[List[Literal]]()
@@ -1265,12 +1398,47 @@ def parse_tptp_conjecture(
     var found_conj = False
     var has_ax = False
     _parse_tptp_stream(
-        arena, src, "", loaded, included_paths, goal_clauses, subgoal_clauses, ground_hyps, axioms,
+        arena, toks^, "", loaded, included_paths, goal_clauses, subgoal_clauses, ground_hyps, axioms,
         prob_name, found_conj, has_ax, False, reject_free_fof_vars, expand_lgen,
     )
     if not found_conj:
         raise Error("TPTP parser: no conjecture found in source")
     return (prob_name, goal_clauses^)
+
+
+def parse_tptp_conjecture(
+    mut arena: TermArena,
+    src: String,
+    reject_free_fof_vars: Bool = True,
+    expand_lgen: Bool = True,
+) raises -> TPTPConjecture:
+    """Parse an in-memory TPTP conjecture, raising on invalid input during the compatibility period."""
+    var toks = _tokenize(src)
+    return _parse_tptp_conjecture_tokens(arena, toks^, reject_free_fof_vars, expand_lgen)
+
+
+def parse_tptp_conjecture_checked(
+    mut arena: TermArena,
+    src: String,
+    reject_free_fof_vars: Bool = True,
+    expand_lgen: Bool = True,
+) -> TPTPParseResult:
+    """Parse a TPTP conjecture with typed errors and source locations for lexer failures."""
+    var token_result = _tokenize_checked(src)
+
+    def parse_tokens(var tokens: List[_Token]) {
+        mut arena, imm reject_free_fof_vars, imm expand_lgen
+    } -> TPTPParseResult:
+        try:
+            return Ok(_parse_tptp_conjecture_tokens(arena, tokens^, reject_free_fof_vars, expand_lgen))
+        except error:
+            var failure: Choice[TPTPError] = TPTPParserFailure(String(error))
+            return Err(failure^)
+
+    def return_error(var error: Choice[TPTPError]) -> TPTPParseResult:
+        return Err(error^)
+
+    return token_result^.fold_owned(parse_tokens, return_error)
 
 
 def parse_tptp_file(
@@ -1298,8 +1466,9 @@ def parse_tptp_file(
     var prob_name = String("unnamed")
     var found_conj = False
     var has_ax = False
+    var toks = _tokenize(src)
     _parse_tptp_stream(
-        arena, src, root, loaded, included_paths, goal_clauses, subgoal_clauses, ground_hyps, axioms,
+        arena, toks^, root, loaded, included_paths, goal_clauses, subgoal_clauses, ground_hyps, axioms,
         prob_name, found_conj, has_ax, True, reject_free_fof_vars, expand_lgen,
     )
     if not found_conj:
@@ -1354,8 +1523,9 @@ def parse_smt2_file(
             var ax_src: String
             with open(full, "r") as af:
                 ax_src = af.read()
+            var ax_toks = _tokenize(ax_src)
             _parse_tptp_stream(
-                arena, ax_src, root, loaded, included_paths,
+                arena, ax_toks^, root, loaded, included_paths,
                 dummy_goals, dummy_subgoals, dummy_ghyps, axioms,
                 dummy_name, dummy_conj, has_ax,
                 True, True, expand_lgen, True,

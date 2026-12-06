@@ -8,8 +8,8 @@ Low-level prover configuration, TPTP parsers, hash-consed `TermArena`, clauses, 
 
 | Area | Key types & functions |
 |---|---|
-| **Prover & config** | [`ProverConfig`](#proverconfig), [`ProveResult`](#proveresult), [`Prover`](#prover), [`prove_staged`](#prove_staged) |
-| **TPTP parsing** | [`parse_tptp_conjecture`](#parse_tptp_conjecture), [`parse_tptp_file`](#parse_tptp_file), [`ParsedProblem`](#parsedproblem) |
+| **Prover & config** | [`ProverConfig`](#proverconfig), [`ValidatedProverConfig`](#validatedproverconfig), [`validate_prover_config`](#validate_prover_config), [`ProveResult`](#proveresult), [`Prover`](#prover), [`prove_staged`](#prove_staged) |
+| **TPTP parsing** | [`parse_tptp_conjecture`](#parse_tptp_conjecture), [`parse_tptp_conjecture_checked`](#parse_tptp_conjecture_checked), [`parse_tptp_file`](#parse_tptp_file), [`TPTPError`](#tptperror), [`ParsedProblem`](#parsedproblem) |
 | **Terms & clauses** | [`TermArena`](#termarena), [`Literal`](#literal), [`Clause`](#clause), [`MTProof`](#mtproof), [`ProofStep`](#proofstep) |
 | **Constants** | [`STATUS_*`](#status-and-inference-constants), [`INF_*`](#status-and-inference-constants), [`SYM_*`](#built-in-symbol-ids) |
 
@@ -28,7 +28,7 @@ Tuning options for `Prover` (clause limits, RCF timeouts, axiom tier, splitting,
 | `rcf_tlimit_ms` | `Int` | Per-query Z3 time cap in milliseconds (default `250`) |
 | `time_limit_ms` | `Int` | Overall prover wall-clock budget in ms (`0` = no wall limit) |
 | `axiom_tier` | `Int` | Auto-included bound tier (`0` = fast compact bounds, `1` = extended higher-order bounds) |
-| `max_split_depth` | `Int` | Maximum `SplitStack` case-split nesting depth (default `10`) |
+| `max_split_depth` | `Int` | Maximum `SplitStack` case-split nesting depth (default `100`) |
 | `use_splitting` | `Bool` | Enable case splitting on ground clauses with 2+ non-algebraic literals |
 | `use_algebraic_subsumption` | `Bool` | Drop clauses algebraically implied by active polynomial facts |
 | `use_preflight_refute` | `Bool` | Run fast numerical counterexample sampling before saturation |
@@ -40,14 +40,53 @@ Tuning options for `Prover` (clause limits, RCF timeouts, axiom tier, splitting,
 | `quick_alg_simp` | `Bool` | Use fast bounded RCF queries during algebraic literal deletion and subsumption |
 | `use_quotient_zero_split` | `Bool` | Enable direct ground quotient sign-splitting rule |
 | `use_sturm_deduce` | `Bool` | Enable Sturm-based special-function bound deduction on nonlinear literals |
-| `max_weight` | `Float64` | — |
-| `faithful_nonground_arith` | `Bool` | — |
-| `skip_piecewise_eq_split` | `Bool` | — |
+| `max_weight` | `Float64` | Maximum waiting-clause priority weight (`0` disables the limit) |
+| `faithful_nonground_arith` | `Bool` | Preserve Original MetiTarski's non-ground arithmetic treatment |
+| `skip_piecewise_eq_split` | `Bool` | Skip piecewise equality splitting in faithful mode |
 
 | Method | Signature | Description |
 |---|---|---|
 | `__init__` | `__init__(max_given: Int = 500, max_clauses: Int = 4000, max_alg_clause_syms: Int = 120, rcf_rlimit: Int = 100_000, rcf_tlimit_ms: Int = 250, time_limit_ms: Int = 0, axiom_tier: Int = 0, max_split_depth: Int = 100, use_splitting: Bool = True, use_algebraic_subsumption: Bool = True, use_preflight_refute: Bool = True, optimize_proof: Bool = True, trace: Bool = False, use_sos: Bool = False, max_run_outside_sos: Int = 150, rerun_high_max_alg: Bool = True, quick_alg_simp: Bool = True, use_quotient_zero_split: Bool = True, use_sturm_deduce: Bool = True, max_weight: Float64 = DEFAULT_MAX_WEIGHT, faithful_nonground_arith: Bool = False, skip_piecewise_eq_split: Bool = True)` | Construct a prover configuration with explicit or default limits. |
 | `faithful` | `faithful(max_given: Int = 500, max_clauses: Int = 4000, time_limit_ms: Int = 0, rcf_tlimit_ms: Int = 250) -> ProverConfig` | Preset matching Original MetiTarski 2.4 semantics (disables Mojo-only extensions `quick_alg_simp`, `use_quotient_zero_split`, `use_sturm_deduce`, `use_preflight_refute`, enables `faithful_nonground_arith`, and uses `DEFAULT_MAX_WEIGHT = 2000.0`). |
+
+### `ValidatedProverConfig` { #validatedproverconfig .api-name }
+
+A `ProverConfig` whose operational limits passed `validate_prover_config`; use it for checked `Prover` and `Solver` construction.
+
+| Method | Signature | Description |
+|---|---|---|
+| `__init__` | `__init__(var config: ProverConfig)` | — |
+| `config` | `config() -> ProverConfig` | Return a copy of the checked configuration. |
+
+### `ConfigInvalidLimit` { #configinvalidlimit .api-name }
+
+An integer configuration limit below its permitted minimum.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `field` | `String` | — |
+| `value` | `Int` | — |
+| `minimum` | `Int` | — |
+
+### `ConfigInvalidAxiomTier` { #configinvalidaxiomtier .api-name }
+
+An axiom tier other than the supported values `0` and `1`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `value` | `Int` | — |
+
+### `ConfigInvalidMaxWeight` { #configinvalidmaxweight .api-name }
+
+A negative or NaN waiting-clause weight.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `value` | `Float64` | — |
+
+### `ConfigError` { #configerror .api-name }
+
+Closed set of configuration validation failures returned by `validate_prover_config`.
 
 ### `ProofSucceeded` { #proofsucceeded .api-name }
 
@@ -92,9 +131,11 @@ var parsed = parse_tptp_conjecture(
     arena,
     "fof(exp_lb, conjecture, ! [X] : (exp(X) >= 1 + X)).",
 )
-var prover = Prover(ProverConfig(max_given=100))
-var res = prover.prove(arena, parsed[1])
-assert_true(res.is_proved())
+var checked = validate_prover_config(ProverConfig(max_given=100))
+if case .Some(config) = checked^.to_optional():
+    var prover = Prover(config)
+    var res = prover.prove(arena, parsed[1])
+    assert_true(res.is_proved())
 ```
 
 #### `Prover.prove` { #prover-prove .api-name }
@@ -117,7 +158,59 @@ Refute `negated_goal_clauses` together with auto-included special-function bound
 
 | Method | Signature | Description |
 |---|---|---|
-| `__init__` | `__init__(config: ProverConfig = ProverConfig())` | Create a prover configured with `config`. |
+| `__init__` | `__init__(validated: ValidatedProverConfig)` | Create from validated limits; the raw-config overload validates and raises until the next major API revision. *(+1 overload)* |
+
+<details class="api-overloads" markdown="1">
+<summary>All overloaded signatures on `Prover` (2 signatures)</summary>
+
+```mojo
+def __init__(out self, validated: ValidatedProverConfig)
+def __init__(out self, config: ProverConfig = ProverConfig()) raises
+```
+
+</details>
+
+### `validate_prover_config` { #validate_prover_config .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def validate_prover_config(config: ProverConfig) -> ConfigValidationResult
+```
+
+</div>
+
+Validate limits before constructing prover or solver state.
+
+### `config_error_field` { #config_error_field .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def config_error_field(error: Choice[ConfigError]) -> String
+```
+
+</div>
+
+### `config_error_message` { #config_error_message .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def config_error_message(error: Choice[ConfigError]) -> String
+```
+
+</div>
+
+### `config_validation_message` { #config_validation_message .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def config_validation_message(result: ConfigValidationResult) -> String
+```
+
+</div>
 
 ### `prove_staged` { #prove_staged .api-name }
 
@@ -153,6 +246,73 @@ Complete parsed MetiTarski TPTP/SMT-LIB2 problem including included `.ax` axioms
 | `warnings` | `List[String]` | Non-fatal parser warnings (e.g. missing axiom `include(...)` files) |
 | `subgoal_clauses` | `List[List[List[Literal]]]` | Independent subgoal CNF clause lists produced by `split_goal_formula` (`Tptp.sml:1601`). Empty when the conjecture did not split into multiple independent subgoals. |
 
+### `TPTPSourceLocation` { #tptpsourcelocation .api-name }
+
+Byte offset and one-based line/column position in TPTP source text.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `offset` | `Int` | — |
+| `line` | `Int` | — |
+| `column` | `Int` | — |
+
+### `TPTPUnexpectedCharacter` { #tptpunexpectedcharacter .api-name }
+
+A character outside the TPTP lexer alphabet, with its source location.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `location` | `TPTPSourceLocation` | — |
+| `character` | `String` | — |
+
+### `TPTPUnterminatedComment` { #tptpunterminatedcomment .api-name }
+
+An unterminated block comment, with its opening source location.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `location` | `TPTPSourceLocation` | — |
+
+### `TPTPUnterminatedString` { #tptpunterminatedstring .api-name }
+
+An unterminated quoted string, with its opening source location.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `location` | `TPTPSourceLocation` | — |
+
+### `TPTPParserFailure` { #tptpparserfailure .api-name }
+
+A grammar or formula-lowering failure; source-location migration for this variant is pending.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `reason` | `String` | — |
+
+### `TPTPError` { #tptperror .api-name }
+
+Closed set of checked TPTP lexer and parser failures.
+
+### `tptp_error_message` { #tptp_error_message .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def tptp_error_message(error: Choice[TPTPError]) -> String
+```
+
+</div>
+
+### `tptp_error_location` { #tptp_error_location .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def tptp_error_location(error: Choice[TPTPError]) -> Optional[TPTPSourceLocation]
+```
+
+</div>
+
 ### `parse_tptp_conjecture` { #parse_tptp_conjecture .api-name }
 
 <div class="api-signature" markdown="1">
@@ -163,12 +323,29 @@ def parse_tptp_conjecture(
     src: String,
     reject_free_fof_vars: Bool = True,
     expand_lgen: Bool = True,
-) raises -> Tuple[String, List[List[Literal]]]
+) raises -> TPTPConjecture
 ```
 
 </div>
 
-Parse an in-memory MetiTarski TPTP conjecture string (rejects free FOF variables by default).
+Parse an in-memory TPTP conjecture, raising on invalid input during the compatibility period.
+
+### `parse_tptp_conjecture_checked` { #parse_tptp_conjecture_checked .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def parse_tptp_conjecture_checked(
+    mut arena: TermArena,
+    src: String,
+    reject_free_fof_vars: Bool = True,
+    expand_lgen: Bool = True,
+) -> TPTPParseResult
+```
+
+</div>
+
+Parse a TPTP conjecture with typed errors and source locations for lexer failures.
 
 ### `parse_tptp_file` { #parse_tptp_file .api-name }
 

@@ -1,5 +1,8 @@
-"""Configuration for the iterative MetiTarski prover."""
+"""Configuration and validated construction for the iterative MetiTarski prover."""
 
+import fp
+from fp.adt import Cases, Choice, Data, Value
+from fp.data import Result, Ok, Err
 from .waiting import DEFAULT_MAX_WEIGHT
 
 
@@ -107,3 +110,112 @@ struct ProverConfig(Copyable, Movable):
             faithful_nonground_arith=True,
             skip_piecewise_eq_split=False,
         )
+
+
+struct ValidatedProverConfig(Copyable, Movable):
+    """A `ProverConfig` whose operational limits passed `validate_prover_config`."""
+
+    var _config: ProverConfig
+
+    @doc_hidden
+    def __init__(out self, var config: ProverConfig):
+        self._config = config^
+
+    def config(self) -> ProverConfig:
+        return self._config.copy()
+
+
+@fieldwise_init
+struct ConfigInvalidLimit(Copyable, Movable):
+    var field: String
+    var value: Int
+    var minimum: Int
+
+
+@fieldwise_init
+struct ConfigInvalidAxiomTier(Copyable, Movable):
+    var value: Int
+
+
+@fieldwise_init
+struct ConfigInvalidMaxWeight(Copyable, Movable):
+    var value: Float64
+
+
+struct ConfigError(Data):
+    comptime Layer[R: Value] = Cases[ConfigInvalidLimit, ConfigInvalidAxiomTier, ConfigInvalidMaxWeight]
+
+
+comptime ConfigValidationResult = Result[ValidatedProverConfig, Choice[ConfigError]]
+
+
+def _invalid_limit(field: String, value: Int, minimum: Int) -> ConfigValidationResult:
+    var error: Choice[ConfigError] = ConfigInvalidLimit(field, value, minimum)
+    return Err(error^)
+
+
+def validate_prover_config(config: ProverConfig) -> ConfigValidationResult:
+    """Validate limits before constructing prover or solver state."""
+    if config.max_given <= 0:
+        return _invalid_limit("max_given", config.max_given, 1)
+    if config.max_clauses <= 0:
+        return _invalid_limit("max_clauses", config.max_clauses, 1)
+    if config.max_alg_clause_syms < 0:
+        return _invalid_limit("max_alg_clause_syms", config.max_alg_clause_syms, 0)
+    if config.rcf_rlimit < 0:
+        return _invalid_limit("rcf_rlimit", config.rcf_rlimit, 0)
+    if config.rcf_tlimit_ms < 0:
+        return _invalid_limit("rcf_tlimit_ms", config.rcf_tlimit_ms, 0)
+    if config.time_limit_ms < 0:
+        return _invalid_limit("time_limit_ms", config.time_limit_ms, 0)
+    if config.axiom_tier != 0 and config.axiom_tier != 1:
+        var error: Choice[ConfigError] = ConfigInvalidAxiomTier(config.axiom_tier)
+        return Err(error^)
+    if config.max_split_depth < 0:
+        return _invalid_limit("max_split_depth", config.max_split_depth, 0)
+    if config.max_run_outside_sos < 0:
+        return _invalid_limit("max_run_outside_sos", config.max_run_outside_sos, 0)
+    if not config.max_weight >= 0.0:
+        var error: Choice[ConfigError] = ConfigInvalidMaxWeight(config.max_weight)
+        return Err(error^)
+    return Ok(ValidatedProverConfig(config.copy()))
+
+
+def _invalid_limit_field(error: ConfigInvalidLimit) -> String:
+    return error.field
+
+
+def _invalid_tier_field(error: ConfigInvalidAxiomTier) -> String:
+    return "axiom_tier"
+
+
+def _invalid_weight_field(error: ConfigInvalidMaxWeight) -> String:
+    return "max_weight"
+
+
+def config_error_field(error: Choice[ConfigError]) -> String:
+    return fp.match(error, _invalid_limit_field, _invalid_tier_field, _invalid_weight_field)
+
+
+def _invalid_limit_message(error: ConfigInvalidLimit) -> String:
+    return String(t"Invalid ProverConfig.{error.field}: {error.value}; expected >= {error.minimum}")
+
+
+def _invalid_tier_message(error: ConfigInvalidAxiomTier) -> String:
+    return String(t"Invalid ProverConfig.axiom_tier: {error.value}; expected 0 or 1")
+
+
+def _invalid_weight_message(error: ConfigInvalidMaxWeight) -> String:
+    return String(t"Invalid ProverConfig.max_weight: {error.value}; expected a nonnegative number")
+
+
+def config_error_message(error: Choice[ConfigError]) -> String:
+    return fp.match(error, _invalid_limit_message, _invalid_tier_message, _invalid_weight_message)
+
+
+def _valid_config_message(value: ValidatedProverConfig) -> String:
+    return "ProverConfig is valid"
+
+
+def config_validation_message(result: ConfigValidationResult) -> String:
+    return result.fold(_valid_config_message, config_error_message)

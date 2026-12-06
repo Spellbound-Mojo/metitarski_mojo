@@ -46,6 +46,14 @@ When `tptp_root` is omitted, `parse_tptp_file` uses the parent of the problem
 directory (`<tptp_root>/Problems/<file>.tptp -> <tptp_root>`), matching the
 standard MetiTarski layout.
 
+For untrusted in-memory input, `parse_tptp_conjecture_checked` returns
+`TPTPParseResult` instead of raising. `TPTPUnexpectedCharacter`,
+`TPTPUnterminatedComment`, and `TPTPUnterminatedString` carry a
+`TPTPSourceLocation` with a byte offset and one-based line/column. Use
+`tptp_error_location` and `tptp_error_message` to inspect an error. Other grammar
+failures currently use `TPTPParserFailure`; their location migration is a later
+step. The original `parse_tptp_conjecture` remains the raising compatibility API.
+
 ## Running `build/metit_bench`
 
 Build the `-O3` CLI binary once:

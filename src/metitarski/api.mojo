@@ -36,7 +36,10 @@ from .formula import (
 from .rcf import RCFEngine
 from .refute import preflight_refute
 from .prover import Prover
-from .prover_config import ProverConfig
+from .prover_config import (
+    ProverConfig, ValidatedProverConfig,
+    validate_prover_config, config_validation_message,
+)
 from .prove_result import ProveResult, prove_result_status, prove_result_proof_root, prove_result_proof
 
 
@@ -1419,14 +1422,21 @@ struct Solver(Copyable, Movable):
     var _scopes: List[Int]
     var _axiom_scopes: List[Int]
 
-    def __init__(out self, ctx: Context, config: ProverConfig = ProverConfig()):
-        """Create a stateful `Solver` tied to `ctx` with optional `ProverConfig`."""
+    def __init__(out self, ctx: Context, validated: ValidatedProverConfig):
+        """Create a stateful `Solver` from limits checked by `validate_prover_config`."""
         self._ctx = ctx
-        self._config = config.copy()
+        self._config = validated.config()
         self._assumptions = List[Formula]()
         self._axioms = List[AxiomDef]()
         self._scopes = List[Int]()
         self._axiom_scopes = List[Int]()
+
+    def __init__(out self, ctx: Context, config: ProverConfig = ProverConfig()) raises:
+        """Validate raw limits during the compatibility period before the next major API revision."""
+        var validation = validate_prover_config(config)
+        if not validation.is_ok():
+            raise Error(config_validation_message(validation))
+        self = Solver(ctx, ValidatedProverConfig(config.copy()))
 
     def __init__(out self, *, copy: Self):
         """Copy-construct a `Solver` including its current assumption and axiom stacks."""

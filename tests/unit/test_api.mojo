@@ -125,6 +125,9 @@ def test_solver_push_pop_and_decimal_intervals() raises:
     s.assume(x.between(".1", ".5"))
     assert_true(s.prove_staged(exp(x) < pi(ctx)).is_proved())
 
+    with assert_raises():
+        _ = Solver(ctx, ProverConfig(max_given=0))
+
 
 def test_judgment_high_level_prove_checked() raises:
     var ctx = Context()

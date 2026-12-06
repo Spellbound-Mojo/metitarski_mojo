@@ -29,14 +29,23 @@ from .rewrite import RewriteSet, UnitStore
 from .split_stack import SplitStack, SplitFrame, BacktrackResult, labels_subset
 from .refute import preflight_refute
 from .axioms import AxiomDef, BoundRecord, auto_include_axioms, collect_all_audit_bounds
-from .prover_config import ProverConfig
+from .prover_config import (
+    ProverConfig, ValidatedProverConfig, ConfigValidationResult,
+    ConfigError, ConfigInvalidLimit, ConfigInvalidAxiomTier, ConfigInvalidMaxWeight,
+    validate_prover_config, config_error_field, config_error_message, config_validation_message,
+)
 from .prove_result import (
     ProveResult, ProveOutcome, ProofSucceeded, ProofCounterexample, ProofExhausted, ProofLimit,
     make_prove_result, prove_result_status, prove_result_proof_root, prove_result_proof,
     STATUS_PROVED, STATUS_EXHAUSTED, STATUS_LIMIT, STATUS_COUNTEREXAMPLE,
 )
 from .prover import Prover, prove_staged
-from .tptp import ParsedProblem, parse_tptp_conjecture, parse_tptp_file
+from .tptp import (
+    ParsedProblem, parse_tptp_conjecture, parse_tptp_conjecture_checked, parse_tptp_file,
+    TPTPConjecture, TPTPParseResult, TPTPSourceLocation, TPTPError,
+    TPTPUnexpectedCharacter, TPTPUnterminatedComment, TPTPUnterminatedString, TPTPParserFailure,
+    tptp_error_message, tptp_error_location,
+)
 from .api import (
     Context, Func, Expr, Formula, Solver,
     Real, Reals, ExistsReal, AxiomVar, AxiomVars, Function, Axiom, LowerBoundAxiom, UpperBoundAxiom,

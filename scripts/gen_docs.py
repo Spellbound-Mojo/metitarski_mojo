@@ -320,7 +320,7 @@ FIELD_DOCS: dict[tuple[str, str], str] = {
     ("ProverConfig", "rcf_tlimit_ms"): "Per-query Z3 time cap in milliseconds (default `250`)",
     ("ProverConfig", "time_limit_ms"): "Overall prover wall-clock budget in ms (`0` = no wall limit)",
     ("ProverConfig", "axiom_tier"): "Auto-included bound tier (`0` = fast compact bounds, `1` = extended higher-order bounds)",
-    ("ProverConfig", "max_split_depth"): "Maximum `SplitStack` case-split nesting depth (default `10`)",
+    ("ProverConfig", "max_split_depth"): "Maximum `SplitStack` case-split nesting depth (default `100`)",
     ("ProverConfig", "use_splitting"): "Enable case splitting on ground clauses with 2+ non-algebraic literals",
     ("ProverConfig", "use_algebraic_subsumption"): "Drop clauses algebraically implied by active polynomial facts",
     ("ProverConfig", "use_preflight_refute"): "Run fast numerical counterexample sampling before saturation",
@@ -332,6 +332,9 @@ FIELD_DOCS: dict[tuple[str, str], str] = {
     ("ProverConfig", "quick_alg_simp"): "Use fast bounded RCF queries during algebraic literal deletion and subsumption",
     ("ProverConfig", "use_quotient_zero_split"): "Enable direct ground quotient sign-splitting rule",
     ("ProverConfig", "use_sturm_deduce"): "Enable Sturm-based special-function bound deduction on nonlinear literals",
+    ("ProverConfig", "max_weight"): "Maximum waiting-clause priority weight (`0` disables the limit)",
+    ("ProverConfig", "faithful_nonground_arith"): "Preserve Original MetiTarski's non-ground arithmetic treatment",
+    ("ProverConfig", "skip_piecewise_eq_split"): "Skip piecewise equality splitting in faithful mode",
     # ProveResult
     ("ProveResult", "status"): "`STATUS_PROVED`, `STATUS_EXHAUSTED`, `STATUS_LIMIT`, or `STATUS_COUNTEREXAMPLE`",
     ("ProveResult", "given_steps"): "Number of given-clause iterations executed",
@@ -460,6 +463,17 @@ FIELD_DOCS: dict[tuple[str, str], str] = {
 
 STRUCT_DOCS: dict[str, str] = {
     "ProverConfig": "Tuning options for `Prover` (clause limits, RCF timeouts, axiom tier, splitting, and counterexample search).",
+    "ValidatedProverConfig": "A `ProverConfig` whose operational limits passed `validate_prover_config`; use it for checked `Prover` and `Solver` construction.",
+    "ConfigInvalidLimit": "An integer configuration limit below its permitted minimum.",
+    "ConfigInvalidAxiomTier": "An axiom tier other than the supported values `0` and `1`.",
+    "ConfigInvalidMaxWeight": "A negative or NaN waiting-clause weight.",
+    "ConfigError": "Closed set of configuration validation failures returned by `validate_prover_config`.",
+    "TPTPSourceLocation": "Byte offset and one-based line/column position in TPTP source text.",
+    "TPTPUnexpectedCharacter": "A character outside the TPTP lexer alphabet, with its source location.",
+    "TPTPUnterminatedComment": "An unterminated block comment, with its opening source location.",
+    "TPTPUnterminatedString": "An unterminated quoted string, with its opening source location.",
+    "TPTPParserFailure": "A grammar or formula-lowering failure; source-location migration for this variant is pending.",
+    "TPTPError": "Closed set of checked TPTP lexer and parser failures.",
     "ProveResult": "Outcome and statistics returned by `prove(...)`, `Solver.prove(...)`, `Prover.prove(...)`, and `prove_staged(...)`.",
     "Prover": "Low-level iterative resolution, paramodulation, splitting, and RCF saturation prover.",
     "RCFStats": "Per-tier query and timing counters collected by `RCFEngine`.",
@@ -481,9 +495,10 @@ STRUCT_DOCS: dict[str, str] = {
 METHOD_DOCS: dict[tuple[str, str], str] = {
     # Prover / TPTP / TermArena / Clause / MTProof
     ("ProverConfig", "__init__"): "Construct a prover configuration with explicit or default limits.",
+    ("ValidatedProverConfig", "config"): "Return a copy of the checked configuration.",
     ("ProveResult", "is_proved"): "Return `True` iff `status == STATUS_PROVED`.",
     ("ProveResult", "is_counterexample"): "Return `True` iff `status == STATUS_COUNTEREXAMPLE`.",
-    ("Prover", "__init__"): "Create a prover configured with `config`.",
+    ("Prover", "__init__"): "Create from validated limits; the raw-config overload validates and raises until the next major API revision.",
     ("Subst", "__init__"): "Create an empty variable substitution.",
     ("Subst", "is_empty"): "Return `True` if no variables are bound.",
     ("Subst", "get"): "Look up the `TermId` bound to variable `v`, or `None`.",
@@ -592,9 +607,11 @@ var parsed = parse_tptp_conjecture(
     arena,
     "fof(exp_lb, conjecture, ! [X] : (exp(X) >= 1 + X)).",
 )
-var prover = Prover(ProverConfig(max_given=100))
-var res = prover.prove(arena, parsed[1])
-assert_true(res.is_proved())""",
+var checked = validate_prover_config(ProverConfig(max_given=100))
+if case .Some(config) = checked^.to_optional():
+    var prover = Prover(config)
+    var res = prover.prove(arena, parsed[1])
+    assert_true(res.is_proved())""",
     "RCFEngine": """\
 var ctx = Context()
 var x = Real("x", ctx)
@@ -946,8 +963,8 @@ def generate_prover_api() -> str:
         "",
         "| Area | Key types & functions |",
         "|---|---|",
-        "| **Prover & config** | [`ProverConfig`](#proverconfig), [`ProveResult`](#proveresult), [`Prover`](#prover), [`prove_staged`](#prove_staged) |",
-        "| **TPTP parsing** | [`parse_tptp_conjecture`](#parse_tptp_conjecture), [`parse_tptp_file`](#parse_tptp_file), [`ParsedProblem`](#parsedproblem) |",
+        "| **Prover & config** | [`ProverConfig`](#proverconfig), [`ValidatedProverConfig`](#validatedproverconfig), [`validate_prover_config`](#validate_prover_config), [`ProveResult`](#proveresult), [`Prover`](#prover), [`prove_staged`](#prove_staged) |",
+        "| **TPTP parsing** | [`parse_tptp_conjecture`](#parse_tptp_conjecture), [`parse_tptp_conjecture_checked`](#parse_tptp_conjecture_checked), [`parse_tptp_file`](#parse_tptp_file), [`TPTPError`](#tptperror), [`ParsedProblem`](#parsedproblem) |",
         "| **Terms & clauses** | [`TermArena`](#termarena), [`Literal`](#literal), [`Clause`](#clause), [`MTProof`](#mtproof), [`ProofStep`](#proofstep) |",
         "| **Constants** | [`STATUS_*`](#status-and-inference-constants), [`INF_*`](#status-and-inference-constants), [`SYM_*`](#built-in-symbol-ids) |",
         "",
@@ -957,10 +974,11 @@ def generate_prover_api() -> str:
     lines.extend([f"## Prover & configuration {{ #{anchors.claim('prover-and-configuration')} }}", ""])
     for st in config_m.structs + result_m.structs + prover_m.structs:
         featured = {"prove"} if st.name == "Prover" else None
-        show_f = st.name != "Prover"
+        show_f = st.name not in {"Prover", "ValidatedProverConfig"}
         lines.extend(_render_struct_compact(st, anchors, snippet=SNIPPETS.get(st.name), show_fields=show_f, featured_methods=featured))
-    for name, items in _group_functions(prover_m.functions).items():
-        lines.extend(_render_grouped_fn_card(name, items, anchors, heading_level=3))
+    for name, items in _group_functions(config_m.functions + prover_m.functions).items():
+        if not name.startswith("_"):
+            lines.extend(_render_grouped_fn_card(name, items, anchors, heading_level=3))
 
     # Section 2: TPTP & SMT-LIB2 Parsing
     lines.extend([f"## TPTP parsing {{ #{anchors.claim('tptp-parsing')} }}", ""])

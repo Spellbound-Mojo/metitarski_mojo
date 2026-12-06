@@ -2,9 +2,11 @@
 from Table 1 of Akbarpour & Paulson (`MetiTarski-jar.pdf`).
 """
 
-from std.testing import assert_true, TestSuite
+from std.testing import assert_equal, assert_false, assert_raises, assert_true, TestSuite
 from metitarski import (
     TermArena, Literal, Prover, ProverConfig, parse_tptp_conjecture,
+    parse_tptp_conjecture_checked, tptp_error_message, tptp_error_location,
+    validate_prover_config, config_error_field, config_validation_message,
     prove_result_proof, prove_result_proof_root,
     SYM_ADD, SYM_SUB, SYM_MUL, SYM_DIV, SYM_NEG, SYM_POW, SYM_LE,
     SYM_EXP, SYM_LN, SYM_SIN, SYM_COS, SYM_ARCTAN, SYM_SQRT, SYM_ABS,
@@ -152,6 +154,98 @@ fof(sqrt_problem_1, conjecture, ! [X] : ((0 <= X & X <= 2) => sqrt(X) + sqrt(3) 
     var r3 = p3.prove(a3, parsed3[1])
     assert_true(r3.is_proved())
     print("  [PASS] TPTP exp(-X^2) <= 1 | given:", r3.given_steps, "smt:", r3.rcf_stats.smt_calls)
+
+
+def _assert_config_error(config: ProverConfig, field: String) raises:
+    var result = validate_prover_config(config)
+    assert_false(result.is_ok())
+    assert_true(String(t"ProverConfig.{field}") in config_validation_message(result))
+    var error = result^.swap().to_optional()
+    if case .Some(value) = error:
+        assert_equal(config_error_field(value), field)
+    else:
+        assert_true(False)
+
+
+def test_prover_config_validation() raises:
+    _assert_config_error(ProverConfig(max_given=0), "max_given")
+    _assert_config_error(ProverConfig(max_clauses=0), "max_clauses")
+    _assert_config_error(ProverConfig(max_alg_clause_syms=-1), "max_alg_clause_syms")
+    _assert_config_error(ProverConfig(rcf_rlimit=-1), "rcf_rlimit")
+    _assert_config_error(ProverConfig(rcf_tlimit_ms=-1), "rcf_tlimit_ms")
+    _assert_config_error(ProverConfig(time_limit_ms=-1), "time_limit_ms")
+    _assert_config_error(ProverConfig(axiom_tier=2), "axiom_tier")
+    _assert_config_error(ProverConfig(max_split_depth=-1), "max_split_depth")
+    _assert_config_error(ProverConfig(max_run_outside_sos=-1), "max_run_outside_sos")
+    _assert_config_error(ProverConfig(max_weight=-1.0), "max_weight")
+
+    var optional_limits = validate_prover_config(
+        ProverConfig(
+            max_alg_clause_syms=0,
+            rcf_rlimit=0,
+            rcf_tlimit_ms=0,
+            time_limit_ms=0,
+            max_split_depth=0,
+            max_run_outside_sos=0,
+            max_weight=0.0,
+        )
+    )
+    assert_true(optional_limits.is_ok())
+
+    var faithful = validate_prover_config(ProverConfig.faithful())
+    assert_true(faithful.is_ok())
+    var validated = faithful^.to_optional()
+    if case .Some(config) = validated:
+        var prover = Prover(config)
+        assert_true(prover.config.faithful_nonground_arith)
+        assert_false(prover.config.quick_alg_simp)
+    else:
+        assert_true(False)
+
+    with assert_raises():
+        _ = Prover(ProverConfig(max_given=0))
+
+
+def _assert_tptp_error_location(src: String, line: Int, column: Int) raises:
+    var arena = TermArena()
+    var result = parse_tptp_conjecture_checked(arena, src)
+    assert_false(result.is_ok())
+    var error = result^.swap().to_optional()
+    if case .Some(value) = error:
+        var location = tptp_error_location(value)
+        if case .Some(found) = location:
+            assert_equal(found.line, line)
+            assert_equal(found.column, column)
+            assert_true(String(t"line {line}, column {column}") in tptp_error_message(value))
+        else:
+            assert_true(False)
+    else:
+        assert_true(False)
+
+
+def test_tptp_checked_errors() raises:
+    var arena = TermArena()
+    var valid = parse_tptp_conjecture_checked(
+        arena, "fof(c, conjecture, ! [X] : (exp(X) >= 1 + X))."
+    )
+    assert_true(valid.is_ok())
+
+    _assert_tptp_error_location(
+        "fof(c, conjecture, ! [X] : (exp(X) >= 1 + X)).\n@", 2, 1
+    )
+    _assert_tptp_error_location("\n/* never ends", 2, 1)
+    _assert_tptp_error_location("\ninclude('Axioms/exp.ax)", 2, 9)
+
+    var grammar = parse_tptp_conjecture_checked(
+        arena, "fof(c, conjecture, ! [X] : (exp(X) >= 1 + X))"
+    )
+    assert_false(grammar.is_ok())
+    var error = grammar^.swap().to_optional()
+    if case .Some(value) = error:
+        assert_false(Bool(tptp_error_location(value)))
+        assert_true("expected '.'" in tptp_error_message(value))
+    else:
+        assert_true(False)
 
 
 def main() raises:

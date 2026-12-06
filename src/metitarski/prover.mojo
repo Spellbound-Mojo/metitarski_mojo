@@ -23,7 +23,10 @@ from .rewrite import RewriteSet, UnitStore
 from .split_stack import SplitStack, RestoredClause, labels_subset, labels_contains, empty_labels_better
 from .refute import preflight_refute
 from .axioms import AxiomDef, auto_include_axioms
-from .prover_config import ProverConfig
+from .prover_config import (
+    ProverConfig, ValidatedProverConfig,
+    validate_prover_config, config_validation_message,
+)
 from .prove_result import (
     ProveResult, make_prove_result,
     STATUS_PROVED, STATUS_EXHAUSTED, STATUS_LIMIT, STATUS_COUNTEREXAMPLE,
@@ -97,7 +100,8 @@ struct Prover(Movable):
     var start_ns: Int
     var limit_ns: Int
 
-    def __init__(out self, config: ProverConfig = ProverConfig()):
+    def __init__(out self, validated: ValidatedProverConfig):
+        var config = validated.config()
         self.config = config.copy()
         self.rcf = RCFEngine(rlimit=config.rcf_rlimit, tlimit_ms=config.rcf_tlimit_ms)
         self.proof = MTProof()
@@ -127,6 +131,13 @@ struct Prover(Movable):
         self._back_demod_depth = 0
         self.start_ns = 0
         self.limit_ns = config.time_limit_ms * 1_000_000 if config.time_limit_ms > 0 else 0
+
+    def __init__(out self, config: ProverConfig = ProverConfig()) raises:
+        """Validate raw limits during the compatibility period before the next major API revision."""
+        var validation = validate_prover_config(config)
+        if not validation.is_ok():
+            raise Error(config_validation_message(validation))
+        self = Prover(ValidatedProverConfig(config.copy()))
 
     def _timed_out(self) -> Bool:
         if self.limit_ns <= 0:
