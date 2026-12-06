@@ -89,7 +89,7 @@ git clone https://github.com/Spellbound-Mojo/z3_mojo.git
 git clone https://github.com/Spellbound-Mojo/metitarski_mojo.git
 cd metitarski_mojo
 pixi install
-pixi run test          # run all 7 test suites
+pixi run test          # run all 9 test suites
 pixi run docs-test     # compile and run every example in docs/examples/
 pixi run build-bench   # build the -O3 TPTP CLI runner (build/metit_bench)
 ```
@@ -119,7 +119,7 @@ or preview them locally with `pixi run -e docs docs-serve`.
 ## Development tasks
 
 ```sh
-pixi run test               # run all 7 test suites and the bound soundness audit
+pixi run test               # run all 9 test suites and the bound soundness audit
 pixi run build-bench        # build the -O3 TPTP CLI runner
 pixi run docs-gen           # regenerate API reference pages from Mojo sources
 pixi run docs-test          # compile and run every example in docs/examples/

@@ -30,8 +30,10 @@ test-prover = { cmd = "mojo run -I src -I ../z3_mojo/src tests/unit/test_prover.
 test-api = { cmd = "mojo run -I src -I ../z3_mojo/src tests/unit/test_api.mojo", description = "Run high-level Mojo expression, formula, and proving API tests" }
 test-m2 = { cmd = "mojo run -I src -I ../z3_mojo/src tests/unit/test_m2_features.mojo", description = "Run case-splitting, counterexample refutation, and extended special-function tests" }
 test-m3 = { cmd = "mojo run -I src -I ../z3_mojo/src tests/unit/test_m3_judgment.mojo", description = "Run domain-safety, independent proof reconstruction, and fault-injection tests" }
+test-faithfulness-a = { cmd = "mojo run -I src -I ../z3_mojo/src tests/unit/test_faithfulness_a.mojo", description = "Run Track A MetiTarski 2.4 faithfulness tests" }
+test-faithfulness-b = { cmd = "mojo run -I src -I ../z3_mojo/src tests/unit/test_faithfulness_b.mojo", description = "Run Track B MetiTarski 2.4 faithfulness tests" }
 test-audit = { cmd = "mojo run -I src -I ../z3_mojo/src tests/audit/test_axiom_audit.mojo", description = "Run automated bound soundness audit across all special-function families" }
-test = { depends-on = ["test-unit", "test-rcf", "test-prover", "test-api", "test-m2", "test-m3", "test-audit"], description = "Run all MetiTarski Mojo tests and bound audits" }
+test = { depends-on = ["test-unit", "test-rcf", "test-prover", "test-api", "test-m2", "test-m3", "test-faithfulness-a", "test-faithfulness-b", "test-audit"], description = "Run all MetiTarski Mojo tests and bound audits" }
 build-bench = { cmd = "mkdir -p build && mojo build -O3 -I src -I ../z3_mojo/src src/cli/metit_bench.mojo -o build/metit_bench", description = "Build optimized TPTP benchmark runner" }
 bench-tptp = { depends-on = ["build-bench"], cmd = "./build/metit_bench", description = "Run TPTP benchmark runner" }
 docs-gen = { cmd = "python scripts/gen_docs.py", description = "Regenerate API reference Markdown from Mojo sources" }

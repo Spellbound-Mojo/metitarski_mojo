@@ -32,9 +32,9 @@ pixi install
 
 ## Checking your setup
 
-Run all 7 test suites (terms/arithmetic, polynomial RCF solver, prover,
-high-level Mojo API, splitting and counterexamples, proof verification, and the
-bound soundness audit):
+Run all 9 test suites (terms/arithmetic, polynomial RCF solver, prover,
+high-level Mojo API, splitting and counterexamples, proof verification, Track A
+and Track B MetiTarski 2.4 faithfulness, and the bound soundness audit):
 
 ```sh
 pixi run test
