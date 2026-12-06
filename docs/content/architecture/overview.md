@@ -90,6 +90,7 @@ entirely iterative loop:
 | `pixi run test-m3` | `tests/unit/test_m3_judgment.mojo` | Finite-real domain & pole safety, independent proof reconstruction, and adversarial corruption rejection |
 | `pixi run test-faithfulness-a` | `tests/unit/test_faithfulness_a.mojo` | Track A MetiTarski 2.4 faithfulness checks |
 | `pixi run test-faithfulness-b` | `tests/unit/test_faithfulness_b.mojo` | Track B MetiTarski 2.4 faithfulness checks |
+| `pixi run test-compile` | `tests/compile/*.mojo` | Compile-fail checks for closed outcomes and checked construction |
 | `pixi run test-audit` | `tests/audit/test_axiom_audit.mojo` | Automated bound soundness audit (111 bounds, 11,655 samples, 0 failures) |
 | `pixi run docs-test` | `docs/examples/*.mojo` | All runnable quickstart and tutorial Mojo programs |
 | `pixi run -e docs docs-check` | `scripts/check_docs.py` | Strict MkDocs build, HTML link/anchor/duplicate-ID, CSS asset, and search-index audit |
