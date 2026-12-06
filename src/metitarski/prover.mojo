@@ -3,7 +3,7 @@
 from std.collections import Dict
 from std.time import perf_counter_ns
 from .term import (
-    TermArena, TermId, Subst,
+    TermArena, TermId,
     KIND_APP, SYM_EQ, SYM_LE, SYM_ABS,
     is_special_sym,
 )
@@ -29,6 +29,11 @@ from .prove_result import (
     STATUS_PROVED, STATUS_EXHAUSTED, STATUS_LIMIT, STATUS_COUNTEREXAMPLE,
 )
 from .clause_simplification import demodulate_clause, apply_neq_convs, expand_abbrevs
+from .factoring import FactorCursor
+from .clause_admission import (
+    reduce_clause_with_units, is_forward_subsumed,
+    UNIT_REDUCE_DROP, UNIT_REDUCE_EMPTY,
+)
 from .inference import (
     _idx_in_list, _DerivedClause,
     collect_case_split_inferences, collect_sturm_inferences,
@@ -576,46 +581,14 @@ struct Prover(Movable):
         # Ground & non-ground unit subsumption and unit literal deletion (`Units.sml`).
         # Phase 1: subset-label units (zero tainting!).
         if rule != INF_AXIOM and len(self.units.entries) > 0:
-            var ui = 0
-            while ui < len(lits):
-                var chk = self.units.check_literal(arena, lits[ui], labels)
-                if chk[0] == 1:
-                    return (None, None)
-                if chk[0] == 2:
-                    _ = lits.pop(ui)
-                    var rp: List[ProofId] = [pid, chk[1]]
-                    pid = self.proof.record(INF_RESOLVE, lits, rp^, "unit_del")
-                    if len(lits) == 0:
-                        return ((pid, labels^), None)
-                else:
-                    ui += 1
-
-            # Phase 2: cross-level unit subsumption & deletion (`SplitStack.sml:647-698`)
-            # with restoration of the un-tainted lower-level clause on backtracking!
-            if self.splits.depth() > 0:
-                var cui = 0
-                while cui < len(lits):
-                    var cchk = self.units.check_literal_cross_level(arena, lits[cui], labels, self.splits)
-                    if cchk[0] == 1:
-                        self.splits.save_deleted_clause(
-                            cchk[2],
-                            RestoredClause(lits.copy(), labels.copy(), pid, distance, is_sos, note),
-                        )
-                        return (None, None)
-                    if cchk[0] == 2:
-                        var new_lbls = merge_labels(labels, cchk[2])
-                        self.splits.save_deleted_clause(
-                            new_lbls,
-                            RestoredClause(lits.copy(), labels.copy(), pid, distance, is_sos, note),
-                        )
-                        _ = lits.pop(cui)
-                        labels = new_lbls^
-                        var rp: List[ProofId] = [pid, cchk[1]]
-                        pid = self.proof.record(INF_RESOLVE, lits, rp^, "unit_del")
-                        if len(lits) == 0:
-                            return ((pid, labels^), None)
-                    else:
-                        cui += 1
+            var unit_result = reduce_clause_with_units(
+                arena, self.units, self.splits, self.proof,
+                lits, labels, pid, distance, is_sos, note,
+            )
+            if unit_result == UNIT_REDUCE_DROP:
+                return (None, None)
+            if unit_result == UNIT_REDUCE_EMPTY:
+                return ((pid, labels^), None)
 
         # Preserve guarded zero-factor branches so later splitting can use their denominator guards.
         # Algebraic literal deletion: Phase A uses ONLY subset-label `alg_clauses` (zero tainting!).
@@ -682,27 +655,7 @@ struct Prover(Movable):
 
         # Complete forward syntactic subsumption against ALL active clauses (`Active.sml`),
         # with cross-level subsumption restoration (`SplitStack.sml:647-698`)!
-        var cl_len = len(cl.lits)
-        var cross_sub_lbls = List[Int32]()
-        var found_cross_sub = False
-        for i in range(len(self.active)):
-            ref act = self.active[i]
-            if len(act.lits) > cl_len:
-                continue
-            if self.splits.is_deleted(act.labels):
-                continue
-            if labels_subset(act.labels, cl.labels):
-                if clause_subsumes(arena, act, cl):
-                    return (None, None)
-            elif self.splits.depth() > 0 and not found_cross_sub:
-                if clause_subsumes(arena, act, cl):
-                    found_cross_sub = True
-                    cross_sub_lbls = act.labels.copy()
-        if found_cross_sub:
-            self.splits.save_deleted_clause(
-                cross_sub_lbls,
-                RestoredClause(cl.lits.copy(), cl.labels.copy(), pid, distance, is_sos, cl.origin_name),
-            )
+        if is_forward_subsumed(arena, self.active, cl, self.splits):
             return (None, None)
 
         # Respect `Waiting.maxweight` BEFORE marking seen or polluting `alg_clauses`!
@@ -828,65 +781,23 @@ struct Prover(Movable):
             var cl_pid = cur[2]
             if len(cl_lits) < 2 or self.splits.is_deleted(cl_lbls):
                 continue
-            var sel = select_maximal_literals(arena, cl_lits, self.ground_only)
-            for si in range(len(sel)):
-                if generated >= max_factors:
+            var cursor = FactorCursor(arena, cl_lits, self.ground_only)
+            while generated < max_factors:
+                var candidate = cursor.next(
+                    arena, cl_lits, self.ground_only, self._arith_ground_only(), local_seen, generated,
+                )
+                if not candidate:
                     break
-                var i = sel[si]
-                ref li = cl_lits[i]
-                if not arena.is_app(li.atom):
-                    continue
-                var sym_i = arena.nodes[Int(li.atom)].sym
-                var is_eq = (sym_i == SYM_EQ and Int(arena.nodes[Int(li.atom)].arity) == 2)
-                for sj in range(si + 1, len(sel)):
-                    if generated >= max_factors:
-                        break
-                    var j = sel[sj]
-                    ref lj = cl_lits[j]
-                    if li.negated != lj.negated or not arena.is_app(lj.atom):
-                        continue
-                    if sym_i != arena.nodes[Int(lj.atom)].sym:
-                        continue
-                    # MetiTarski `Rule.sml:695-705`: factor symmetric equalities `(l1 = r1) | (l2 = r2)`
-                    # by trying both direct and swapped orientations.
-                    var n_orient = 2 if (is_eq and Int(arena.nodes[Int(lj.atom)].arity) == 2) else 1
-                    for ori in range(n_orient):
-                        if generated >= max_factors:
-                            break
-                        var subst = Subst()
-                        var ok: Bool
-                        if ori == 0:
-                            ok = arena.unify(li.atom, lj.atom, subst)
-                        else:
-                            var l1 = arena.arg(li.atom, 0)
-                            var r1 = arena.arg(li.atom, 1)
-                            var l2 = arena.arg(lj.atom, 0)
-                            var r2 = arena.arg(lj.atom, 1)
-                            ok = (l2 != r2) and arena.unify(l1, r2, subst) and arena.unify(r1, l2, subst)
-                        if not ok:
-                            continue
-                        var out = List[Literal](capacity=len(cl_lits) - 1)
-                        for k in range(len(cl_lits)):
-                            if k != j:
-                                out.append(Literal(cl_lits[k].negated, arena.apply_subst(cl_lits[k].atom, subst)))
-                        var simp = simplify_clause_arith(arena, out, ground_only=self._arith_ground_only())
-                        if not simp:
-                            continue
-                        var flits = simp.take()
-                        var fkey = Clause(0, flits.copy()).canonical_key()
-                        if fkey in local_seen:
-                            continue
-                        local_seen[fkey] = True
-                        generated += 1
-                        var fparents: List[ProofId] = [cl_pid]
-                        var fres = self._admit_single_clause(
-                            arena, out^, cl_lbls.copy(), is_sos, distance, INF_SUBST, fparents^, "factor"
-                        )
-                        if fres[0]:
-                            return fres[0].copy()
-                        if case .Some(admitted) = fres[1]:
-                            if len(admitted[0]) >= 2:
-                                work.append((admitted[0].copy(), admitted[1].copy(), admitted[2]))
+                var out = candidate.take()
+                var fparents: List[ProofId] = [cl_pid]
+                var fres = self._admit_single_clause(
+                    arena, out^, cl_lbls.copy(), is_sos, distance, INF_SUBST, fparents^, "factor"
+                )
+                if fres[0]:
+                    return fres[0].copy()
+                if case .Some(admitted) = fres[1]:
+                    if len(admitted[0]) >= 2:
+                        work.append((admitted[0].copy(), admitted[1].copy(), admitted[2]))
         return None
 
     def _admit_clause(
