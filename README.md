@@ -75,8 +75,8 @@ hidden global state. Constants use exact arbitrary-precision rationals
 
 ## Getting started
 
-`metitarski_mojo` targets **Mojo 1.2.0**, **APN Mojo 1.0.2**, **FP Mojo 1.0.2**,
-**Poly Mojo 1.0.2**, and **Z3 5.3.3** (`z3_mojo`) on Linux (`linux-64`,
+`metitarski_mojo` targets **Mojo 1.2.0**, **APN Mojo 1.0.2**,
+**FP Mojo nightly `7d9465a`**, **Poly Mojo 1.0.2**, and **Z3 5.3.3** (`z3_mojo`) on Linux (`linux-64`,
 `linux-aarch64`) and macOS Apple Silicon (`osx-arm64`).
 
 Clone [`z3_mojo`](https://github.com/Spellbound-Mojo/z3_mojo) next to this repo
@@ -86,13 +86,16 @@ and fetch `libz3`, then install and run the tests with [Pixi](https://pixi.sh/):
 git clone https://github.com/Spellbound-Mojo/z3_mojo.git
 (cd z3_mojo && pixi install && pixi run fetch)
 
-git clone https://github.com/Spellbound-Mojo/metitarski_mojo.git
+git clone --recurse-submodules https://github.com/Spellbound-Mojo/metitarski_mojo.git
 cd metitarski_mojo
 pixi install
 pixi run test          # run all 10 test suites
 pixi run docs-test     # compile and run every example in docs/examples/
 pixi run build-bench   # build the -O3 TPTP CLI runner (build/metit_bench)
 ```
+
+The `third_party/fp_mojo` submodule pins the tested FP Mojo nightly source revision.
+For an existing checkout, run `git submodule update --init --recursive` after pulling.
 
 ## Documentation
 

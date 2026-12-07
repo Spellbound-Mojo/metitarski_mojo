@@ -22,5 +22,5 @@ pixi run docs-test
 Or run a single file directly:
 
 ```sh
-pixi run mojo run -I src -I ../z3_mojo/src docs/examples/quickstart.mojo
+pixi run mojo run -I src -I third_party/fp_mojo/src -I ../z3_mojo/src docs/examples/quickstart.mojo
 ```

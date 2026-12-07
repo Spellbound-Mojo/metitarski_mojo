@@ -20,5 +20,5 @@ Complete [Installation](../start/installation.md) first (including fetching
 `libz3` in `../z3_mojo`). Run any tutorial directly from the repository root:
 
 ```sh
-pixi run mojo run -I src -I ../z3_mojo/src docs/examples/tutorial_01_first_proofs.mojo
+pixi run mojo run -I src -I third_party/fp_mojo/src -I ../z3_mojo/src docs/examples/tutorial_01_first_proofs.mojo
 ```

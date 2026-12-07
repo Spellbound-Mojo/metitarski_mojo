@@ -29,3 +29,10 @@ the MIT License:
 > LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 > THE SOFTWARE.
+
+## FP Mojo (Apache-2.0 License)
+
+`third_party/fp_mojo` is a source submodule of
+[Spellbound-Mojo/fp_mojo](https://github.com/Spellbound-Mojo/fp_mojo), pinned to
+commit `7d9465af1b4df96a4a3244c955605d01a63a7de5`. FP Mojo is distributed under
+the Apache License 2.0; its license and notices are included in the submodule.

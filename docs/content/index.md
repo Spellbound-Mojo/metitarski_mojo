@@ -10,7 +10,7 @@ memory using exact rational arithmetic, 1D root isolation (`poly_mojo`), and Z3
 (`libz3`).
 
 ```sh
-pixi run mojo run -I src -I ../z3_mojo/src docs/examples/quickstart.mojo
+pixi run mojo run -I src -I third_party/fp_mojo/src -I ../z3_mojo/src docs/examples/quickstart.mojo
 ```
 
 <div class="hero-actions" markdown="1">

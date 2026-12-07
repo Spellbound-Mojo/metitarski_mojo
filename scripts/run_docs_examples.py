@@ -16,7 +16,7 @@ def main():
         rel = path.relative_to(ROOT)
         print(f"==> Running {rel}", flush=True)
         subprocess.run(
-            ["mojo", "run", "-I", "src", "-I", "../z3_mojo/src", str(rel)],
+            ["mojo", "run", "-I", "src", "-I", "third_party/fp_mojo/src", "-I", "../z3_mojo/src", str(rel)],
             cwd=ROOT,
             check=True,
         )

@@ -42,6 +42,8 @@ def main() -> int:
                 "-I",
                 str(project_root / "src"),
                 "-I",
+                str(project_root / "third_party" / "fp_mojo" / "src"),
+                "-I",
                 str(args.z3_src),
                 str(fixture),
                 "-o",

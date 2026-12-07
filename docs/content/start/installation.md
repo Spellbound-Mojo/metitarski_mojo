@@ -1,7 +1,7 @@
 # Installation
 
-`metitarski_mojo` targets **Mojo 1.2.0**, **APN Mojo 1.0.2**, **FP Mojo 1.0.2**,
-**Poly Mojo 1.0.2**, and **Z3 5.3.3** (`z3_mojo`) on:
+`metitarski_mojo` targets **Mojo 1.2.0**, **APN Mojo 1.0.2**,
+**FP Mojo nightly `7d9465a`**, **Poly Mojo 1.0.2**, and **Z3 5.3.3** (`z3_mojo`) on:
 
 - Linux x86-64 (`linux-64`)
 - Linux ARM64 (`linux-aarch64`)
@@ -21,14 +21,17 @@ pixi run fetch
 cd ..
 
 # 2. Clone and set up metitarski_mojo
-git clone https://github.com/Spellbound-Mojo/metitarski_mojo.git
+git clone --recurse-submodules https://github.com/Spellbound-Mojo/metitarski_mojo.git
 cd metitarski_mojo
 pixi install
 ```
 
 `pixi.toml` points `Z3_MOJO_LIBRARY` at
 `$PIXI_PROJECT_ROOT/../z3_mojo/third_party/z3/bin/libz3.{so,dylib}` and installs
-`mojo==1.2.0`, `apn_mojo==1.0.2`, `fp_mojo==1.0.2`, and `poly_mojo==1.0.2`.
+`mojo==1.2.0`, `apn_mojo==1.0.2`, and `poly_mojo==1.0.2`. FP Mojo nightly is
+imported from `third_party/fp_mojo/src` at pinned commit
+`7d9465af1b4df96a4a3244c955605d01a63a7de5`. Existing checkouts should run
+`git submodule update --init --recursive` after pulling.
 
 ## Checking your setup
 
