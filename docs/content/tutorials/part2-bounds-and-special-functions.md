@@ -33,28 +33,28 @@ var x = Real("x", ctx)
 var y = Real("y", ctx)
 
 # abs + exp (uses paramodulation on abs)
-assert_true(prove(Abs(exp(x) - 1) <= exp(Abs(x)) - 1, staged=True).is_proved())
+assert_true(prove(Abs(exp(x) - 1) <= exp(Abs(x)) - 1, staged=True).get[0]().value.copy().is_proved())
 
 # min/max identity (triggers SplitStack case splitting)
 assert_true(prove(
     (Min(x, y) + Max(x, y) <= x + y) & (x + y <= Min(x, y) + Max(x, y)),
     staged=True,
-).is_proved())
+).get[0]().value.copy().is_proved())
 
 # sqrt with exact decimal rational `RealVal("3.15", ctx)` == 63/20
 assert_true(prove(
     sqrt(x) + sqrt(RealVal(3, ctx)) < RealVal("3.15", ctx),
     assume=[x.between(0, 2)],
     staged=True,
-).is_proved())
+).get[0]().value.copy().is_proved())
 
 # cbrt AM-GM upper bound, arctan product bound, hyperbolic tanh upper bound
-assert_true(prove(cbrt(x) <= (x + 2) / 3, assume=[x >= 0], staged=True).is_proved())
-assert_true(prove((x + 1 / x) * arctan(x) > 1, assume=[x > 0], staged=True).is_proved())
-assert_true(prove(tanh(x) < x, assume=[x > 0], staged=True).is_proved())
+assert_true(prove(cbrt(x) <= (x + 2) / 3, assume=[x >= 0], staged=True).get[0]().value.copy().is_proved())
+assert_true(prove((x + 1 / x) * arctan(x) > 1, assume=[x > 0], staged=True).get[0]().value.copy().is_proved())
+assert_true(prove(tanh(x) < x, assume=[x > 0], staged=True).get[0]().value.copy().is_proved())
 
 # Closed interval with exact decimal string endpoints and symbolic `pi(ctx)`
-assert_true(prove(exp(x) < pi(ctx), assume=[x.between(".1", ".5")], staged=True).is_proved())
+assert_true(prove(exp(x) < pi(ctx), assume=[x.between(".1", ".5")], staged=True).get[0]().value.copy().is_proved())
 ```
 
 ### Supported built-in symbols

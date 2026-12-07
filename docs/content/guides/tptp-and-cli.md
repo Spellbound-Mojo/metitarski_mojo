@@ -39,7 +39,7 @@ var res = prover.prove(
     parsed.goal_clauses,
     use_auto_axioms=not parsed.has_explicit_axioms,
     extra_axioms=parsed.axioms,
-)
+).get[0]().value.copy()
 ```
 
 When `tptp_root` is omitted, `parse_tptp_file` uses the parent of the problem

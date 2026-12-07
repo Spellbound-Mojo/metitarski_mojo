@@ -71,6 +71,10 @@ Comparisons on `Expr` produce `Formula` handles:
 
 ## 4. Proving with `prove(...)` and stateful `Solver`
 
+All proving APIs return `Result[ProveResult, KBOFailure]`. The examples below project
+known-successful proofs with `get[0]()`; production callers should use `is_ok`,
+`fold`, or `fold_owned` to handle typed evaluation failures explicitly.
+
 For one-off conjectures, call `prove(claim, assume=[...], axioms=[...], config=..., staged=...)`:
 
 ```mojo
@@ -80,12 +84,12 @@ from metitarski import Context, Real, exp, sin, arctan, prove
 var ctx = Context()
 var x = Real("x", ctx)
 
-var res = prove(exp(x) >= 1 + x)
+var res = prove(exp(x) >= 1 + x).get[0]().value.copy()
 assert_true(res.is_proved())
 print(ctx.format_proof(res))  # human-readable refutation cone
 
-assert_true(prove(sin(x) <= x, assume=[x >= 0]).is_proved())
-assert_true(prove(arctan(x) <= x, assume=[x >= 0], staged=True).is_proved())
+assert_true(prove(sin(x) <= x, assume=[x >= 0]).get[0]().value.copy().is_proved())
+assert_true(prove(arctan(x) <= x, assume=[x >= 0], staged=True).get[0]().value.copy().is_proved())
 ```
 
 When proving multiple claims under shared assumptions, use the stateful
@@ -100,16 +104,16 @@ var x = Real("x", ctx)
 var s = Solver(ctx, ProverConfig(max_given=200))
 
 s.assume(x >= 0)
-assert_true(s.prove(sin(x) <= x).is_proved())
+assert_true(s.prove(sin(x) <= x).get[0]().value.copy().is_proved())
 
 s.push()
 s.add(x <= 1)
-assert_true(s.prove(exp(x - x**2) <= 1 + x).is_proved())
+assert_true(s.prove(exp(x - x**2) <= 1 + x).get[0]().value.copy().is_proved())
 s.pop()  # back to just `x >= 0`
 
 s.reset()
 s.assume(x.between(".1", ".5"))
-assert_true(s.prove_staged(exp(x) < pi(ctx)).is_proved())
+assert_true(s.prove_staged(exp(x) < pi(ctx)).get[0]().value.copy().is_proved())
 ```
 
 For configuration assembled from external input, call `validate_prover_config` before
@@ -139,10 +143,10 @@ var x = Real("x", ctx)
 
 var s = Solver(ctx, ProverConfig(max_given=100))
 s.add_lower_bound("f_lb", f(u), u**2 + 1)     # emits <= and < Horn bound clauses
-assert_true(s.prove(f(x) > 0).is_proved())
+assert_true(s.prove(f(x) > 0).get[0]().value.copy().is_proved())
 
 s.add_axiom("g_def", Eq(g(u), u**2 + 1))      # equational definition
-assert_true(s.prove(g(x) > 0).is_proved())
+assert_true(s.prove(g(x) > 0).get[0]().value.copy().is_proved())
 ```
 
 ## 6. Direct RCF satisfiability (`check_sat`) and counterexamples (`refute`)
@@ -188,25 +192,25 @@ var engine = MetiTarskiEngine()
 
 # Refused without declaring x as finite real:
 assert_equal(
-    engine.prove_checked(exp(x) > 0, real_vars=List[Expr]()).status,
+    engine.prove_checked(exp(x) > 0, real_vars=List[Expr]()).get[0]().value.copy().status,
     ENGINE_REFUSED_DOMAIN,
 )
 
 # Certified native proof (0 external Z3 claims):
-var out = engine.prove_checked(cos(x) - 1 + x**2 / 2 >= 0, real_vars=[x])
+var out = engine.prove_checked(cos(x) - 1 + x**2 / 2 >= 0, real_vars=[x]).get[0]().value.copy()
 assert_true(out.is_checked())
 
 # Certified proof from a stateful Solver:
 var s = Solver(ctx)
 s.assume(x >= 0)
-assert_true(engine.prove_checked(s, sin(x) <= x, real_vars=[x]).is_checked())
+assert_true(engine.prove_checked(s, sin(x) <= x, real_vars=[x]).get[0]().value.copy().is_checked())
 
 # Certified multivariate proof with assumptions (explicit DEP_EXTERNAL tagging):
 var out2 = engine.prove_checked(
     RatVal(1, 2, ctx) * ln(x / y) > (x - y) / (x + y),
     real_vars=[x, y],
     assume=[y > 0, y < x],
-)
+).get[0]().value.copy()
 assert_true(out2.is_checked())
 ```
 

@@ -135,7 +135,8 @@ var checked = validate_prover_config(ProverConfig(max_given=100))
 if case .Some(config) = checked^.to_optional():
     var prover = Prover(config)
     var res = prover.prove(arena, parsed[1])
-    assert_true(res.is_proved())
+    assert_true(res.is_ok())
+    assert_true(res.get[0]().value.is_proved())
 ```
 
 #### `Prover.prove` { #prover-prove .api-name }

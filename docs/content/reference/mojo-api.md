@@ -30,7 +30,7 @@ from metitarski import Context, Real, exp, sin, prove
 
 var ctx = Context()
 var x = Real("x", ctx)
-assert_true(prove(exp(x) >= 1 + x).is_proved())
+assert_true(prove(exp(x) >= 1 + x).get[0]().value.is_proved())
 assert_true(prove(sin(x) <= x, assume=[x >= 0]).is_proved())
 ```
 
@@ -47,7 +47,7 @@ the same `Context` and variables cleanly.
 ```mojo
 var ctx = Context()
 var x = Real("x", ctx)
-assert_true(prove(exp(x) >= 1 + x).is_proved())
+assert_true(prove(exp(x) >= 1 + x).get[0]().value.is_proved())
 ```
 
 | Method | Signature | Description |
@@ -91,10 +91,10 @@ var ctx = Context()
 var x = Real("x", ctx)
 var s = Solver(ctx)
 s.assume(x >= 0)
-assert_true(s.prove(sin(x) <= x).is_proved())
+assert_true(s.prove(sin(x) <= x).get[0]().value.is_proved())
 s.push()
 s.add(x <= 1)
-assert_true(s.prove(exp(x - x**2) <= 1 + x).is_proved())
+assert_true(s.prove(exp(x - x**2) <= 1 + x).get[0]().value.is_proved())
 s.pop()
 ```
 
@@ -215,7 +215,7 @@ var u = AxiomVar("u", ctx)
 var x = Real("x", ctx)
 var s = Solver(ctx)
 s.add_lower_bound("f_lb", f(u), u**2 + 1)
-assert_true(s.prove(f(x) > 0).is_proved())
+assert_true(s.prove(f(x) > 0).get[0]().value.is_proved())
 ```
 
 | Method | Signature | Description |

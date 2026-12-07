@@ -25,8 +25,8 @@ def prove_high_level_examples() raises:
     var x = Real("x", ctx)
     var cfg = ProverConfig(max_given=200)
 
-    # 1. One-shot `prove(claim, assume=[...])` for classic transcendental inequalities.
-    var r_cos = prove(cos(x) - 1 + x**2 / 2 >= 0, config=cfg)
+    # 1. One-shot `prove(claim, assume=[...]).get[0]().value.copy()` for classic transcendental inequalities.
+    var r_cos = prove(cos(x) - 1 + x**2 / 2 >= 0, config=cfg).get[0]().value.copy()
     assert_true(r_cos.is_proved())
     var cone = prove_result_proof(r_cos).value().extract_cone(prove_result_proof_root(r_cos))
     print(
@@ -39,15 +39,15 @@ def prove_high_level_examples() raises:
     var s = Solver(ctx, cfg)
     s.assume(x >= 0)
 
-    var r_sin = s.prove(sin(x) <= x)
+    var r_sin = s.prove(sin(x) <= x).get[0]().value.copy()
     assert_true(r_sin.is_proved())
 
-    var r_ln = s.prove(2 * x / (2 + x) <= ln(1 + x))
+    var r_ln = s.prove(2 * x / (2 + x) <= ln(1 + x)).get[0]().value.copy()
     assert_true(r_ln.is_proved())
 
     s.push()
     s.add(x <= 1)
-    var r_exp = s.prove(exp(x - x**2) <= 1 + x)
+    var r_exp = s.prove(exp(x - x**2) <= 1 + x).get[0]().value.copy()
     assert_true(r_exp.is_proved())
     s.pop()
 ```
@@ -97,7 +97,7 @@ def prove_with_term_arena() raises:
     # Negate the universal goal `0 <= lhs` -> `~(0 <= lhs)` for refutation.
     var neg_goal = Literal(True, a.mk_binary(SYM_LE, a.mk_int(0), lhs))
     var prover = Prover(ProverConfig(max_given=100))
-    var res = prover.prove(a, [[neg_goal]])
+    var res = prover.prove(a, [[neg_goal]]).get[0]().value.copy()
     assert_true(res.is_proved())
     var cone = prove_result_proof(res).value().extract_cone(prove_result_proof_root(res))
     print("[TermArena] cos(x) - 1 + x^2/2 >= 0 | proof_steps:", len(cone))

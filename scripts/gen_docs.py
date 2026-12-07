@@ -576,16 +576,16 @@ SNIPPETS: dict[str, str] = {
     "Context": """\
 var ctx = Context()
 var x = Real("x", ctx)
-assert_true(prove(exp(x) >= 1 + x).is_proved())""",
+assert_true(prove(exp(x) >= 1 + x).get[0]().value.is_proved())""",
     "Solver": """\
 var ctx = Context()
 var x = Real("x", ctx)
 var s = Solver(ctx)
 s.assume(x >= 0)
-assert_true(s.prove(sin(x) <= x).is_proved())
+assert_true(s.prove(sin(x) <= x).get[0]().value.is_proved())
 s.push()
 s.add(x <= 1)
-assert_true(s.prove(exp(x - x**2) <= 1 + x).is_proved())
+assert_true(s.prove(exp(x - x**2) <= 1 + x).get[0]().value.is_proved())
 s.pop()""",
     "Func": """\
 var ctx = Context()
@@ -594,7 +594,7 @@ var u = AxiomVar("u", ctx)
 var x = Real("x", ctx)
 var s = Solver(ctx)
 s.add_lower_bound("f_lb", f(u), u**2 + 1)
-assert_true(s.prove(f(x) > 0).is_proved())""",
+assert_true(s.prove(f(x) > 0).get[0]().value.is_proved())""",
     "Prover": """\
 var arena = TermArena()
 var parsed = parse_tptp_conjecture(
@@ -605,7 +605,8 @@ var checked = validate_prover_config(ProverConfig(max_given=100))
 if case .Some(config) = checked^.to_optional():
     var prover = Prover(config)
     var res = prover.prove(arena, parsed[1])
-    assert_true(res.is_proved())""",
+    assert_true(res.is_ok())
+    assert_true(res.get[0]().value.is_proved())""",
     "RCFEngine": """\
 var ctx = Context()
 var x = Real("x", ctx)
@@ -615,8 +616,9 @@ assert_equal(rcf.stats.smt_calls, 0)""",
     "MetiTarskiEngine": """\
 var ctx = Context()
 var x = Real("x", ctx)
-var outcome = MetiTarskiEngine().prove_checked(cos(x) - 1 + x**2 / 2 >= 0, real_vars=[x])
-assert_true(outcome.is_checked())""",
+var result = MetiTarskiEngine().prove_checked(cos(x) - 1 + x**2 / 2 >= 0, real_vars=[x])
+assert_true(result.is_ok())
+assert_true(engine_outcome_is_checked(result.get[0]().value))""",
 }
 
 
@@ -850,7 +852,7 @@ def generate_mojo_api() -> str:
         "",
         "var ctx = Context()",
         "var x = Real(\"x\", ctx)",
-        "assert_true(prove(exp(x) >= 1 + x).is_proved())",
+        "assert_true(prove(exp(x) >= 1 + x).get[0]().value.is_proved())",
         "assert_true(prove(sin(x) <= x, assume=[x >= 0]).is_proved())",
         "```",
         "",

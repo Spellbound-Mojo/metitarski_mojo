@@ -79,8 +79,9 @@ Proof-producing MetiTarski engine facade combining domain checks, staged proving
 ```mojo
 var ctx = Context()
 var x = Real("x", ctx)
-var outcome = MetiTarskiEngine().prove_checked(cos(x) - 1 + x**2 / 2 >= 0, real_vars=[x])
-assert_true(outcome.is_checked())
+var result = MetiTarskiEngine().prove_checked(cos(x) - 1 + x**2 / 2 >= 0, real_vars=[x])
+assert_true(result.is_ok())
+assert_true(engine_outcome_is_checked(result.get[0]().value))
 ```
 
 | Field | Type | Meaning |

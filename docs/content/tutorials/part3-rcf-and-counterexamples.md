@@ -72,7 +72,7 @@ var y = Real("y", ctx)
 var r1 = prove(
     (Min(x, y) + Max(x, y) <= x + y) & (x + y <= Min(x, y) + Max(x, y)),
     staged=True,
-)
+).get[0]().value.copy()
 assert_true(r1.is_proved())
 assert_true(r1.total_splits >= 1)
 assert_true(r1.total_backtracks >= 1)
@@ -89,7 +89,7 @@ the concrete witness keyed by variable name:
 ```mojo
 from metitarski import ProverConfig, STATUS_COUNTEREXAMPLE, sin, refute
 
-var r2 = prove(sin(x) >= x, assume=[x > 0], config=ProverConfig(max_given=50))
+var r2 = prove(sin(x) >= x, assume=[x > 0], config=ProverConfig(max_given=50)).get[0]().value.copy()
 assert_equal(r2.status, STATUS_COUNTEREXAMPLE)
 assert_equal(r2.rcf_stats.smt_calls, 0)
 

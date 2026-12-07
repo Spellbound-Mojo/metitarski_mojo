@@ -25,7 +25,7 @@ var x = Real("x", ctx)
 var engine = MetiTarskiEngine()
 
 var empty_vars = List[Expr]()
-var refused = engine.prove_checked(exp(x) > 0, real_vars=empty_vars)
+var refused = engine.prove_checked(exp(x) > 0, real_vars=empty_vars).get[0]().value.copy()
 assert_equal(refused.status, ENGINE_REFUSED_DOMAIN)
 ```
 
@@ -53,7 +53,7 @@ var y = Real("y", ctx)
 var engine = MetiTarskiEngine()
 
 # Univariate: 0 external claims (purely native arithmetic + ICP + 1D CAD)
-var out2 = engine.prove_checked(cos(x) - 1 + x**2 / 2 >= 0, real_vars=[x])
+var out2 = engine.prove_checked(cos(x) - 1 + x**2 / 2 >= 0, real_vars=[x]).get[0]().value.copy()
 assert_equal(out2.status, ENGINE_PROVED_CHECKED)
 var rec2 = out2.recipe.value().copy()
 assert_true(rec2.verified)
@@ -65,7 +65,7 @@ var out3 = engine.prove_checked(
     RatVal(1, 2, ctx) * ln(x / y) > (x - y) / (x + y),
     real_vars=[x, y],
     assume=[y > 0, y < x],
-)
+).get[0]().value.copy()
 assert_true(out3.is_checked())
 var rec3 = out3.recipe.value().copy()
 assert_true(rec3.has_external_claims())
@@ -80,8 +80,8 @@ are not proved, while properly guarded versions prove and verify cleanly:
 ```mojo
 from metitarski import Ne
 
-assert_false(engine.prove_checked(Ne(1 / x, 0), real_vars=[x]).is_checked())
-assert_true(engine.prove_checked(Ne(1 / x, 0), real_vars=[x], assume=[Ne(x, 0)]).is_checked())
+assert_false(engine.prove_checked(Ne(1 / x, 0), real_vars=[x]).get[0]().value.copy().is_checked())
+assert_true(engine.prove_checked(Ne(1 / x, 0), real_vars=[x], assume=[Ne(x, 0)]).get[0]().value.copy().is_checked())
 ```
 
 For full details on all `EngineOutcome` statuses, `RecipeOp` tags, and
