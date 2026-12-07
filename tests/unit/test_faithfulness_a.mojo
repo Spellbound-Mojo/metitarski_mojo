@@ -88,16 +88,16 @@ def test_item2_kbo_and_atom_to_terms() raises:
         t1 = a.mk_unary(SYM_EXP, t1)
         t2 = a.mk_unary(SYM_EXP, t2)
     # t1 has larger child (`x` vs `y`: "x" < "y" alphabetically so t2 > t1)
-    assert_equal(kbo_compare(a, t2, t1), KBO_GREATER)
+    assert_equal(kbo_compare(a, t2, t1).get[0]().value.copy(), KBO_GREATER)
     var t3 = a.mk_unary(SYM_EXP, t1)
-    assert_equal(kbo_compare(a, t3, t2), KBO_GREATER)
+    assert_equal(kbo_compare(a, t3, t2).get[0]().value.copy(), KBO_GREATER)
 
     # 5. `atomToTerms`: `l = r` unpacked into `[l, r]` (doesn't get artificial `+5` weight over `<=`)
     # Compare `sin(x) = x` (terms: `[sin(x), x]`, max weight = 3500 + 500 = 4000)
     # vs `sin(x) <= 0` (term: `[sin(x) <= 0]`, weight = 5 + 4000 + 1 = 4006)
     var lit_eq = Literal(False, a.mk_binary(SYM_EQ, a.mk_unary(SYM_SIN, x), x))
     var lit_le = Literal(False, a.mk_binary(SYM_LE, a.mk_unary(SYM_SIN, x), a.mk_int(0)))
-    var sel = select_maximal_literals(a, [lit_eq, lit_le])
+    var sel = select_maximal_literals(a, [lit_eq, lit_le]).get[0]().value.copy()
     # Under `atomToTerms`, both `sin(x)` and `x` are strictly less than `sin(x) <= 0`, so only `lit_le` is maximal!
     assert_equal(len(sel), 1)
     assert_equal(sel[0], 1)
@@ -122,7 +122,7 @@ def test_item3_and_item9_arith() raises:
     var inv_y = a.mk_binary(SYM_DIV, a.mk_int(1), y)
     var sum = a.mk_binary(SYM_ADD, inv_y, a.mk_unary(SYM_SIN, x))
     var lit_q = Literal(False, a.mk_binary(SYM_LE, sum, a.mk_int(0)))
-    var simp_q = simplify_literal_arith(a, lit_q)
+    var simp_q = simplify_literal_arith(a, lit_q).get[0]().value.copy()
     assert_equal(simp_q[0], LIT_KEEP)
     var q_str = a.format_term(simp_q[1].atom)
     assert_true("/" in q_str)
@@ -130,7 +130,7 @@ def test_item3_and_item9_arith() raises:
     # 3. `equals_split_clause` requires maximal literal & Skolem constant (`Active.sml:117,134`)
     var v_var = a.mk_var_named("V")
     var eq_no_sk = Literal(False, a.mk_binary(SYM_EQ, a.mk_unary(SYM_SIN, v_var), v_var))
-    assert_equal(len(equals_split_clause(a, [eq_no_sk])), 0)
+    assert_equal(len(equals_split_clause(a, [eq_no_sk]).get[0]().value.copy()), 0)
 
     # 4. Item 9 soundness: `sqrt(x) >= 0` WITHOUT `x >= 0` MUST NOT be falsely proved!
     var ctx = Context()
@@ -319,16 +319,16 @@ def test_round2_arith_ground_policy_and_type_preds() raises:
     var real_s = a.intern_sym("$real")
     var rat_s = a.intern_sym("$rat")
     var int_s = a.intern_sym("$int")
-    assert_equal(simplify_literal_arith(a, Literal(False, a.mk_unary(real_s, x)))[0], LIT_TRUE)
-    assert_equal(simplify_literal_arith(a, Literal(True, a.mk_unary(real_s, x)))[0], LIT_FALSE)
-    assert_equal(simplify_literal_arith(a, Literal(False, a.mk_unary(rat_s, a.mk_frac(3, 2))))[0], LIT_TRUE)
-    assert_equal(simplify_literal_arith(a, Literal(False, a.mk_unary(int_s, a.mk_int(4))))[0], LIT_TRUE)
-    assert_equal(simplify_literal_arith(a, Literal(False, a.mk_unary(int_s, a.mk_frac(3, 2))))[0], LIT_FALSE)
-    assert_equal(simplify_literal_arith(a, Literal(True, a.mk_unary(int_s, a.mk_frac(3, 2))))[0], LIT_TRUE)
+    assert_equal(simplify_literal_arith(a, Literal(False, a.mk_unary(real_s, x))).get[0]().value.copy()[0], LIT_TRUE)
+    assert_equal(simplify_literal_arith(a, Literal(True, a.mk_unary(real_s, x))).get[0]().value.copy()[0], LIT_FALSE)
+    assert_equal(simplify_literal_arith(a, Literal(False, a.mk_unary(rat_s, a.mk_frac(3, 2)))).get[0]().value.copy()[0], LIT_TRUE)
+    assert_equal(simplify_literal_arith(a, Literal(False, a.mk_unary(int_s, a.mk_int(4)))).get[0]().value.copy()[0], LIT_TRUE)
+    assert_equal(simplify_literal_arith(a, Literal(False, a.mk_unary(int_s, a.mk_frac(3, 2)))).get[0]().value.copy()[0], LIT_FALSE)
+    assert_equal(simplify_literal_arith(a, Literal(True, a.mk_unary(int_s, a.mk_frac(3, 2)))).get[0]().value.copy()[0], LIT_TRUE)
 
     # 2. `_simp_rel_zero` handles `t * r <= 0` and `t * r = 0` (`Poly.sml:463,487,512`)
     var prod_neg = a.mk_binary(SYM_MUL, a.mk_unary(SYM_SIN, x), a.mk_int(-2))
-    var s_neg = simplify_literal_arith(a, Literal(False, a.mk_binary(SYM_LE, prod_neg, a.mk_int(0))))
+    var s_neg = simplify_literal_arith(a, Literal(False, a.mk_binary(SYM_LE, prod_neg, a.mk_int(0)))).get[0]().value.copy()
     assert_equal(s_neg[0], LIT_KEEP)
     assert_equal(a.arg(s_neg[1].atom, 0), a.mk_int(0))
     assert_equal(a.arg(s_neg[1].atom, 1), a.mk_unary(SYM_SIN, x))
@@ -338,21 +338,21 @@ def test_round2_arith_ground_policy_and_type_preds() raises:
     var ng_lhs = a.mk_binary(SYM_ADD, vX, a.mk_binary(SYM_ADD, a.mk_int(1), a.mk_int(1)))
     var ng_rhs = a.mk_binary(SYM_ADD, vY, a.mk_int(0))
     var ng_lit = Literal(False, a.mk_binary(SYM_LE, ng_lhs, ng_rhs))
-    var ng_res = simplify_literal_arith(a, ng_lit, ground_only=True)
+    var ng_res = simplify_literal_arith(a, ng_lit, ground_only=True).get[0]().value.copy()
     assert_equal(ng_res[0], LIT_KEEP)
     assert_equal(a.arg(ng_res[1].atom, 1), vY)
 
     # 4. `equals_split_clause(..., skip_piecewise=False)` splits `abs(x) = 1`
     var abs_eq = Literal(False, a.mk_binary(SYM_EQ, a.mk_unary(SYM_ABS, x), a.mk_int(1)))
-    assert_equal(len(equals_split_clause(a, [abs_eq], skip_piecewise=True)), 0)
-    assert_equal(len(equals_split_clause(a, [abs_eq], skip_piecewise=False)), 2)
+    assert_equal(len(equals_split_clause(a, [abs_eq], skip_piecewise=True).get[0]().value.copy()), 0)
+    assert_equal(len(equals_split_clause(a, [abs_eq], skip_piecewise=False).get[0]().value.copy()), 2)
 
     # 5. `Literal.is_algebraic(a, ground_only=False)` & `select_maximal_literals(..., ground_only=False)`
     var ng_alg = Literal(False, a.mk_binary(SYM_LE, vX, a.mk_int(0)))
     assert_false(ng_alg.is_algebraic(a, ground_only=True))
     assert_true(ng_alg.is_algebraic(a, ground_only=False))
     var ng_sf = Literal(False, a.mk_binary(SYM_LE, a.mk_unary(SYM_SIN, x), a.mk_int(0)))
-    var sel_ng = select_maximal_literals(a, [ng_alg, ng_sf], ground_only=False)
+    var sel_ng = select_maximal_literals(a, [ng_alg, ng_sf], ground_only=False).get[0]().value.copy()
     assert_equal(len(sel_ng), 1)
     assert_equal(sel_ng[0], 1)
     print("  [PASS] Round-2 #2, #3, #8, #11: Type preds, non-ground arith policy, skip_piecewise, ground_only")
@@ -412,7 +412,7 @@ def test_round3_power_flags_split_goal_miniscoping_and_parsers() raises:
     var psym = a3.intern_sym("custom_p")
     var arg_expr = a3.mk_binary(SYM_ADD, sx, a3.mk_int(0))
     var plit = Literal(False, a3.mk_unary(psym, arg_expr))
-    var sres = simplify_literal_arith(a3, plit)
+    var sres = simplify_literal_arith(a3, plit).get[0]().value.copy()
     assert_equal(sres[0], LIT_KEEP)
     assert_equal(a3.arg(sres[1].atom, 0), sx)
 
@@ -521,7 +521,7 @@ def test_round4_rule_simplify_arith_and_include_warnings() raises:
     var l_exp_sq = Literal(False, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_MUL, a1.mk_binary(SYM_POW, a1.mk_unary(SYM_EXP, x), a1.mk_int(2)), y), a1.mk_int(0)))
     var l_sin_sq = Literal(False, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_MUL, a1.mk_binary(SYM_POW, sin_x, a1.mk_int(2)), y), a1.mk_int(0)))
     # Put smaller `exp` literal FIRST and larger `sin` literal SECOND (`only_maximal=False`)
-    var sq_out = square_split_clause(a1, [l_exp_sq, l_sin_sq], only_maximal=False)
+    var sq_out = square_split_clause(a1, [l_exp_sq, l_sin_sq], only_maximal=False).get[0]().value.copy()
     assert_equal(len(sq_out), 1)
     # The split must have targeted `sin(x)^2 * y <= 0`, leaving `l_exp_sq` untouched and emitting `sin(x) = 0`!
     var saw_sin_zero = False
@@ -535,7 +535,7 @@ def test_round4_rule_simplify_arith_and_include_warnings() raises:
     var neg_x = a1.mk_unary(SYM_NEG, vX)
     var neg_y = a1.mk_unary(SYM_NEG, vY)
     var neg_le = Literal(False, a1.mk_binary(SYM_LE, neg_x, neg_y))
-    var s_neg_le = simplify_literal_arith(a1, neg_le, ground_only=True)
+    var s_neg_le = simplify_literal_arith(a1, neg_le, ground_only=True).get[0]().value.copy()
     assert_equal(s_neg_le[0], LIT_KEEP)
     assert_equal(a1.arg(s_neg_le[1].atom, 0), vY)
     assert_equal(a1.arg(s_neg_le[1].atom, 1), vX)
@@ -695,8 +695,8 @@ def test_round8_track_local_soundness() raises:
     var vW = a4.mk_var_named("W")
     var t_hi = a4.mk_binary(fsym, c_hi, vV)
     var t_lo = a4.mk_binary(fsym, c_lo, vW)
-    assert_equal(kbo_compare(a4, t_hi, t_lo), KBO_INCOMPARABLE)
-    assert_equal(kbo_compare(a4, t_lo, t_hi), KBO_INCOMPARABLE)
+    assert_equal(kbo_compare(a4, t_hi, t_lo).get[0]().value.copy(), KBO_INCOMPARABLE)
+    assert_equal(kbo_compare(a4, t_lo, t_hi).get[0]().value.copy(), KBO_INCOMPARABLE)
 
     # 5. `poly.mojo`: zero denominator via `_reduce_root_powers` and `0^0` / `(x - x)^0`!
     var a5 = TermArena()
@@ -719,19 +719,19 @@ def test_round8_track_local_soundness() raises:
     var sz6 = a6.fresh_skolem("z")
     # `arcsin(2) <= 0` must emit `[-1, 1]` guards -> tautology (None), NOT false!
     var asin2_le0 = Literal(False, a6.mk_binary(SYM_LE, a6.mk_unary(SYM_ARCSIN, a6.mk_int(2)), a6.mk_int(0)))
-    assert_false(Bool(simplify_clause_arith(a6, [asin2_le0])))
+    assert_false(Bool(simplify_clause_arith(a6, [asin2_le0]).get[0]().value.copy()))
     # Positive `0 <= sqrt(-1)` MUST NOT simplify to `LIT_TRUE`!
     var sqrt_neg1_pos = Literal(False, a6.mk_binary(SYM_LE, a6.mk_int(0), a6.mk_unary(SYM_SQRT, a6.mk_int(-1))))
-    assert_false(simplify_literal_arith(a6, sqrt_neg1_pos)[0] == LIT_TRUE)
+    assert_false(simplify_literal_arith(a6, sqrt_neg1_pos).get[0]().value.copy()[0] == LIT_TRUE)
     # Single-quotient `(x * y) / (x * z) <= 0` cancels `x` -> MUST still emit `x = 0` guard!
     var xy_div_xz = a6.mk_binary(SYM_DIV, a6.mk_binary(SYM_MUL, sx6, sy6), a6.mk_binary(SYM_MUL, sx6, sz6))
-    var q_simp = simplify_clause_arith(a6, [Literal(False, a6.mk_binary(SYM_LE, xy_div_xz, a6.mk_int(0)))])
+    var q_simp = simplify_clause_arith(a6, [Literal(False, a6.mk_binary(SYM_LE, xy_div_xz, a6.mk_int(0)))]).get[0]().value.copy()
     assert_true(Bool(q_simp))
     assert_true(len(q_simp.value()) >= 2)
     # Secondary guard worklist: `1 / ln(-1) = 0` -> guard `ln(-1) = 0` -> secondary guard `-1 <= 0` (TRUE) -> None!
     var inv_ln_neg1 = a6.mk_binary(SYM_DIV, a6.mk_int(1), a6.mk_unary(SYM_LN, a6.mk_int(-1)))
     var inv_ln_eq0 = Literal(False, a6.mk_binary(SYM_EQ, inv_ln_neg1, a6.mk_int(0)))
-    assert_false(Bool(simplify_clause_arith(a6, [inv_ln_eq0])))
+    assert_false(Bool(simplify_clause_arith(a6, [inv_ln_eq0]).get[0]().value.copy()))
 
     # 7. `axioms.mojo`: `arccos` domain guard, negative-domain `cbrt`, and `nthrt`!
     var ctx7 = Context()
@@ -956,9 +956,9 @@ def test_round9_track_local_soundness() raises:
     var h_div = a5.mk_binary(SYM_DIV, x5, y5)
     var h_asin = a5.mk_unary(SYM_ARCSIN, a5.mk_binary(SYM_ADD, x5, y5))
     var h_nth = a5.mk_binary(SYM_NTHRT, a5.mk_int(2), a5.mk_binary(SYM_ADD, x5, y5))
-    assert_true(_horner_priority_gt(a5, h_div, h_asin))
-    assert_true(_horner_priority_gt(a5, h_div, h_nth))
-    assert_false(_horner_priority_gt(a5, h_nth, h_div))
+    assert_true(_horner_priority_gt(a5, h_div, h_asin).get[0]().value.copy())
+    assert_true(_horner_priority_gt(a5, h_div, h_nth).get[0]().value.copy())
+    assert_false(_horner_priority_gt(a5, h_nth, h_div).get[0]().value.copy())
 
     # 6. `kbo.mojo`: well-founded `KIND_RAT` order & O(N) DAG memoization!
     var a6 = TermArena()
@@ -968,16 +968,16 @@ def test_round9_track_local_soundness() raises:
     var r_half = a6.mk_frac(1, 2)
     var r_third = a6.mk_frac(1, 3)
     # Unique minimum `0` < `-1` < `-2`, and `1/2` < `1/3` (strictly ascending, no infinite descent!).
-    assert_equal(kbo_compare(a6, r0, rm1), KBO_LESS)
-    assert_equal(kbo_compare(a6, rm1, rm2), KBO_LESS)
-    assert_equal(kbo_compare(a6, r_half, r_third), KBO_LESS)
+    assert_equal(kbo_compare(a6, r0, rm1).get[0]().value.copy(), KBO_LESS)
+    assert_equal(kbo_compare(a6, rm1, rm2).get[0]().value.copy(), KBO_LESS)
+    assert_equal(kbo_compare(a6, r_half, r_third).get[0]().value.copy(), KBO_LESS)
     # Depth-40 shared DAG `t_{k+1} = t_k + t_k` compares instantaneously!
     var dag_a = a6.fresh_skolem("da")
     var dag_b = a6.fresh_skolem("db")
     for _ in range(40):
         dag_a = a6.mk_binary(SYM_ADD, dag_a, dag_a)
         dag_b = a6.mk_binary(SYM_ADD, dag_b, dag_b)
-    assert_equal(kbo_compare(a6, dag_b, dag_a), KBO_GREATER)
+    assert_equal(kbo_compare(a6, dag_b, dag_a).get[0]().value.copy(), KBO_GREATER)
 
     # 7. `arith.mojo`: `$int(2 + 2)` and `$rat(1 + 1/2)` simplify their argument!
     var a7 = TermArena()
@@ -985,8 +985,8 @@ def test_round9_track_local_soundness() raises:
     var rat_s = a7.intern_sym("$rat")
     var two_plus_two = a7.mk_binary(SYM_ADD, a7.mk_int(2), a7.mk_int(2))
     var one_plus_half = a7.mk_binary(SYM_ADD, a7.mk_int(1), a7.mk_frac(1, 2))
-    assert_equal(simplify_literal_arith(a7, Literal(False, a7.mk_unary(int_s, two_plus_two)))[0], LIT_TRUE)
-    assert_equal(simplify_literal_arith(a7, Literal(False, a7.mk_unary(rat_s, one_plus_half)))[0], LIT_TRUE)
+    assert_equal(simplify_literal_arith(a7, Literal(False, a7.mk_unary(int_s, two_plus_two))).get[0]().value.copy()[0], LIT_TRUE)
+    assert_equal(simplify_literal_arith(a7, Literal(False, a7.mk_unary(rat_s, one_plus_half))).get[0]().value.copy()[0], LIT_TRUE)
 
     # 8. `axioms.mojo`: `nthrt(4, x)` bounds are KBO-active and prove `x >= 0 => nthrt(4, x) <= (x + 3) / 4`!
     var ctx8 = Context()
@@ -1116,15 +1116,15 @@ def test_round10_track_local_soundness() raises:
         Literal(False, a1.mk_binary(SYM_LE, a1.mk_unary(SYM_COSH, inva), z0)),
     ]
     for bi in range(len(bad_zero_lits)):
-        var sc = simplify_clause_arith(a1, [bad_zero_lits[bi]])
+        var sc = simplify_clause_arith(a1, [bad_zero_lits[bi]]).get[0]().value.copy()
         if case .Some(slits) = sc:
             assert_true(len(slits) > 0)
     # Specifically, `exp(1/a) <= 0` and `cosh(1/a) <= 0` stay `LIT_KEEP` (not `LIT_FALSE`).
-    assert_equal(simplify_literal_arith(a1, bad_zero_lits[3])[0], LIT_KEEP)
-    assert_equal(simplify_literal_arith(a1, bad_zero_lits[4])[0], LIT_KEEP)
+    assert_equal(simplify_literal_arith(a1, bad_zero_lits[3]).get[0]().value.copy()[0], LIT_KEEP)
+    assert_equal(simplify_literal_arith(a1, bad_zero_lits[4]).get[0]().value.copy()[0], LIT_KEEP)
 
     # Negated `square_split_clause` must skip expressions containing division / `0^0`.
-    var sq_bad = square_split_clause(a1, [Literal(True, a1.mk_binary(SYM_EQ, a1.mk_binary(SYM_MUL, sk_a, inv0), z0))])
+    var sq_bad = square_split_clause(a1, [Literal(True, a1.mk_binary(SYM_EQ, a1.mk_binary(SYM_MUL, sk_a, inv0), z0))]).get[0]().value.copy()
     assert_equal(len(sq_bad), 0)
 
     # `_has_piecewise_sym` DAG memoization: depth-35 diamond returns immediately!
@@ -1303,20 +1303,20 @@ def test_round11_track_local_soundness() raises:
     var sin_inv0 = a1.mk_unary(SYM_SIN, inv0)
 
     # `~(0 * exp(1/0) = 0)` and `sin(1/0) + 1 <= sin(1/0)` MUST NOT simplify to `[]`!
-    var c_exp0 = simplify_clause_arith(a1, [Literal(True, a1.mk_binary(SYM_EQ, a1.mk_binary(SYM_MUL, z0, exp_inv0), z0))])
+    var c_exp0 = simplify_clause_arith(a1, [Literal(True, a1.mk_binary(SYM_EQ, a1.mk_binary(SYM_MUL, z0, exp_inv0), z0))]).get[0]().value.copy()
     if case .Some(sl) = c_exp0:
         assert_true(len(sl) > 0)
-    var c_sin0 = simplify_clause_arith(a1, [Literal(False, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_ADD, sin_inv0, o1), sin_inv0))])
+    var c_sin0 = simplify_clause_arith(a1, [Literal(False, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_ADD, sin_inv0, o1), sin_inv0))]).get[0]().value.copy()
     if case .Some(sl) = c_sin0:
         assert_true(len(sl) > 0)
 
     # `((1/a)^x) + 1 <= ((1/a)^x)` and `~(0 * (1/a)^(1/2) = 0)` MUST preserve guard `a = 0`!
     var pow_inva_x = a1.mk_binary(SYM_POW, inva, sk_x)
-    var c_px = simplify_clause_arith(a1, [Literal(False, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_ADD, pow_inva_x, o1), pow_inva_x))])
+    var c_px = simplify_clause_arith(a1, [Literal(False, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_ADD, pow_inva_x, o1), pow_inva_x))]).get[0]().value.copy()
     assert_true(Bool(c_px))
     assert_true(len(c_px.value()) > 0)
     var pow_inva_half = a1.mk_binary(SYM_POW, inva, a1.mk_frac(1, 2))
-    var c_ph = simplify_clause_arith(a1, [Literal(True, a1.mk_binary(SYM_EQ, a1.mk_binary(SYM_MUL, z0, pow_inva_half), z0))])
+    var c_ph = simplify_clause_arith(a1, [Literal(True, a1.mk_binary(SYM_EQ, a1.mk_binary(SYM_MUL, z0, pow_inva_half), z0))]).get[0]().value.copy()
     assert_true(Bool(c_ph))
     assert_true(len(c_ph.value()) > 0)
 
@@ -1325,9 +1325,9 @@ def test_round11_track_local_soundness() raises:
     var pow_0_2 = a1.mk_binary(pow_sym, z0, a1.mk_int(2))
     var pow_m2_3 = a1.mk_binary(pow_sym, a1.mk_int(-2), a1.mk_int(3))
     var pow_xy = a1.mk_binary(pow_sym, sk_x, sk_y)
-    var c_p0 = simplify_clause_arith(a1, [Literal(False, a1.mk_binary(SYM_LE, pow_0_2, z0))])
+    var c_p0 = simplify_clause_arith(a1, [Literal(False, a1.mk_binary(SYM_LE, pow_0_2, z0))]).get[0]().value.copy()
     assert_true(Bool(c_p0) and len(c_p0.value()) > 0)
-    var c_pm = simplify_clause_arith(a1, [Literal(False, a1.mk_binary(SYM_LE, pow_m2_3, z0))])
+    var c_pm = simplify_clause_arith(a1, [Literal(False, a1.mk_binary(SYM_LE, pow_m2_3, z0))]).get[0]().value.copy()
     assert_true(Bool(c_pm) and len(c_pm.value()) > 0)
     assert_false(is_arith_tautology(a1, [Literal(True, a1.mk_binary(SYM_LE, pow_m2_3, z0))]))
     assert_true(is_arith_tautology(a1, [Literal(True, a1.mk_binary(SYM_LE, pow_xy, z0))]))
@@ -1336,10 +1336,10 @@ def test_round11_track_local_soundness() raises:
     #    and `already_single_quo` handles `sf <= NUM / DEN` without guard loop or false tautology deletion!
     var invx = a1.mk_binary(SYM_DIV, o1, sk_x)
     var exp_invx = a1.mk_unary(SYM_EXP, invx)
-    var ps_bad = product_split_clause(a1, [Literal(True, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_MUL, exp_invx, sk_x), z0))])
+    var ps_bad = product_split_clause(a1, [Literal(True, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_MUL, exp_invx, sk_x), z0))]).get[0]().value.copy()
     # Branch 3 (`x = 0`) MUST emit the Scalar guard `x = 0`, so `[x = 0]` satisfies Branch 3 and cannot refute it!
     assert_equal(len(ps_bad), 3)
-    var sb3 = simplify_clause_arith(a1, ps_bad[2])
+    var sb3 = simplify_clause_arith(a1, ps_bad[2]).get[0]().value.copy()
     var has_x_eq_0 = False
     var lit_x_eq0 = Literal(False, a1.mk_binary(SYM_EQ, sk_x, z0))
     if case .Some(b3l) = sb3:
@@ -1354,10 +1354,10 @@ def test_round11_track_local_soundness() raises:
 
     var lit_sf_quo = Literal(False, a1.mk_binary(SYM_LE, a1.mk_unary(SYM_EXP, sk_x), invx))
     var lit_x_neq0 = Literal(True, a1.mk_binary(SYM_EQ, sk_x, z0))
-    var s_sq1 = simplify_clause_arith(a1, [lit_sf_quo])
+    var s_sq1 = simplify_clause_arith(a1, [lit_sf_quo]).get[0]().value.copy()
     assert_true(Bool(s_sq1))
     assert_equal(len(s_sq1.value()), 1)
-    var s_sq2 = simplify_clause_arith(a1, [lit_sf_quo, lit_x_neq0])
+    var s_sq2 = simplify_clause_arith(a1, [lit_sf_quo, lit_x_neq0]).get[0]().value.copy()
     assert_true(Bool(s_sq2))
     assert_equal(len(s_sq2.value()), 2)
 
@@ -1369,7 +1369,7 @@ def test_round11_track_local_soundness() raises:
     var complex_den = a1.mk_binary(SYM_MUL, tanh_x, sinh_cosh)
     var tanh_quo = a1.mk_binary(SYM_DIV, a1.mk_binary(SYM_ADD, o1, sinh_cosh), complex_den)
     var lit_tanh_quo = Literal(False, a1.mk_binary(SYM_LE, tanh_x, tanh_quo))
-    var s_tanh_quo = simplify_clause_arith(a1, [lit_tanh_quo])
+    var s_tanh_quo = simplify_clause_arith(a1, [lit_tanh_quo]).get[0]().value.copy()
     assert_true(Bool(s_tanh_quo))
     # Strictly positive cosh is cancelled from the denominator guard.
     var lit_den_eq0 = Literal(False, a1.mk_binary(SYM_EQ, a1.mk_binary(SYM_MUL, tanh_x, sinh_x), z0))
@@ -1448,7 +1448,7 @@ def test_round12_track_local_soundness() raises:
         Literal(True, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_MUL, z0, a1.mk_binary(SYM_POW, z0, sk_b)), z0)),
     ]
     for bi in range(len(bad_pows)):
-        var sc = simplify_clause_arith(a1, [bad_pows[bi]])
+        var sc = simplify_clause_arith(a1, [bad_pows[bi]]).get[0]().value.copy()
         assert_true(Bool(sc) and len(sc.value()) > 0)
 
     # 2. `arith.mojo`: positive `product_split_clause` skips `has_div(prod_f)`, and `$real(1/0)` / `$real(1/a)` keep `has_div`.
@@ -1457,12 +1457,12 @@ def test_round12_track_local_soundness() raises:
     var ps_pos = product_split_clause(
         a1,
         [Literal(False, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_MUL, a1.mk_unary(SYM_EXP, inv0), sk_a), a1.mk_int(-1)))],
-    )
+    ).get[0]().value.copy()
     assert_equal(len(ps_pos), 0)
     var real_sym = a1.intern_sym("$real")
-    var sc_r0 = simplify_clause_arith(a1, [Literal(True, a1.mk_unary(real_sym, inv0))])
+    var sc_r0 = simplify_clause_arith(a1, [Literal(True, a1.mk_unary(real_sym, inv0))]).get[0]().value.copy()
     assert_true(Bool(sc_r0) and len(sc_r0.value()) > 0)
-    var sc_ra = simplify_clause_arith(a1, [Literal(True, a1.mk_unary(real_sym, inva))])
+    var sc_ra = simplify_clause_arith(a1, [Literal(True, a1.mk_unary(real_sym, inva))]).get[0]().value.copy()
     assert_true(Bool(sc_ra) and len(sc_ra.value()) > 0)
 
     # 3. `smt2.mojo`: bijective `__smt_q_` escaping, user `neg`, bare built-ins/predicates rejected,

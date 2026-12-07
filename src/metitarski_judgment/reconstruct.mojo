@@ -20,6 +20,8 @@ from metitarski.arith import (
     square_split_clause, quotient_zero_split_clause,
 )
 from metitarski.rcf import RCFEngine, RCF_UNSAT, sturm_deduce_sf_bounds
+from fp.data import Result
+from metitarski.kbo import KBOFailure, kbo_error_message
 from metitarski.axioms import AxiomDef, auto_include_axioms
 
 
@@ -375,11 +377,17 @@ def _matches_expected_arith(
     if _lits_key(lits) == expected_key or _clauses_alpha_equiv(arena, lits, expected_lits):
         return True
     var simp = simplify_clause_arith(arena, lits)
-    if simp and (_lits_key(simp.value()) == expected_key or _clauses_alpha_equiv(arena, simp.value(), expected_lits)):
-        return True
+    if simp.is_err():
+        return False
+    if case .Some(simplified) = simp.get[0]().value:
+        if _lits_key(simplified) == expected_key or _clauses_alpha_equiv(arena, simplified, expected_lits):
+            return True
     var simp_g = simplify_clause_arith(arena, lits, ground_only=True)
-    if simp_g and (_lits_key(simp_g.value()) == expected_key or _clauses_alpha_equiv(arena, simp_g.value(), expected_lits)):
-        return True
+    if simp_g.is_err():
+        return False
+    if case .Some(simplified_g) = simp_g.get[0]().value:
+        if _lits_key(simplified_g) == expected_key or _clauses_alpha_equiv(arena, simplified_g, expected_lits):
+            return True
     return False
 
 
@@ -634,13 +642,17 @@ def reconstruct_recipe(
         if raw_k != "__TAUT__":
             goal_keys[raw_k] = True
         var simp = simplify_clause_arith(arena, negated_goal_clauses[i])
-        if simp:
-            var sk = _lits_key(simp.value())
+        if simp.is_err():
+            return _fail_recipe(kbo_error_message(simp.get[1]().value))
+        if case .Some(simplified) = simp.get[0]().value:
+            var sk = _lits_key(simplified)
             if sk != "__TAUT__":
                 goal_keys[sk] = True
         var simp_g = simplify_clause_arith(arena, negated_goal_clauses[i], ground_only=True)
-        if simp_g:
-            var sgk = _lits_key(simp_g.value())
+        if simp_g.is_err():
+            return _fail_recipe(kbo_error_message(simp_g.get[1]().value))
+        if case .Some(simplified_g) = simp_g.get[0]().value:
+            var sgk = _lits_key(simplified_g)
             if sgk != "__TAUT__":
                 goal_keys[sgk] = True
 
@@ -766,15 +778,18 @@ def reconstruct_recipe(
             var matched = False
             for li in range(len(p0)):
                 var single: List[Literal] = [p0[li]]
-                var branches: List[List[Literal]]
+                var branch_result: Result[List[List[Literal]], KBOFailure]
                 if st.note == "equals_split":
-                    branches = equals_split_clause(arena, single, skip_piecewise=False)
+                    branch_result = equals_split_clause(arena, single, skip_piecewise=False)
                 elif st.note == "square_split":
-                    branches = square_split_clause(arena, single)
+                    branch_result = square_split_clause(arena, single)
                 elif st.note == "quotient_split":
-                    branches = quotient_zero_split_clause(arena, single)
+                    branch_result = quotient_zero_split_clause(arena, single)
                 else:
-                    branches = product_split_clause(arena, single)
+                    branch_result = product_split_clause(arena, single)
+                if branch_result.is_err():
+                    return _fail_recipe(kbo_error_message(branch_result.get[1]().value))
+                ref branches = branch_result.get[0]().value
                 for bi in range(len(branches)):
                     var full_br = branches[bi].copy()
                     for k in range(len(p0)):

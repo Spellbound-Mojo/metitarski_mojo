@@ -3,15 +3,15 @@
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
 from apn_mojo import Integer, Rational
 from metitarski.kbo import KBOStats, _capture_exact_failure
-from metitarski.rewrite import rewrite_neq_convs_one_step_checked
+from metitarski.rewrite import rewrite_neq_convs_one_step
 from metitarski import (
     TermArena, Subst, Literal, Clause, LiteralNet,
-    TermId, kbo_compare_checked, select_maximal_literals_checked, kbo_error_message,
+    TermId, kbo_compare, select_maximal_literals, kbo_error_message,
     SYM_ADD, SYM_SUB, SYM_MUL, SYM_DIV, SYM_POW, SYM_LE, SYM_EQ,
     SYM_EXP, SYM_LN, SYM_SIN, SYM_COS, SYM_ARCTAN,
     kbo_compare, KBO_GREATER, KBO_LESS, KBO_EQUAL, select_maximal_literals,
-    simplify_clause_arith, simplify_clause_arith_checked,
-    product_split_clause, product_split_clause_checked, clause_subsumes,
+    simplify_clause_arith, simplify_clause_arith,
+    product_split_clause, product_split_clause, clause_subsumes,
 )
 
 
@@ -45,11 +45,11 @@ def test_kbo_subterm_coefficients() raises:
     var num = a.mk_binary(SYM_MUL, a.mk_binary(SYM_ADD, x, a.mk_int(5)), a.mk_binary(SYM_SUB, x, a.mk_int(1)))
     var den = a.mk_binary(SYM_ADD, a.mk_binary(SYM_MUL, a.mk_int(4), x), a.mk_int(2))
     var bound = a.mk_binary(SYM_DIV, num, den)
-    assert_equal(kbo_compare(a, ln_x, bound), KBO_GREATER)
+    assert_equal(kbo_compare(a, ln_x, bound).get[0]().value.copy(), KBO_GREATER)
 
     var lit_ln = Literal(False, a.mk_binary(SYM_LE, ln_x, y))
     var lit_bd = Literal(True, a.mk_binary(SYM_LE, bound, y))
-    var sel = select_maximal_literals(a, [lit_bd, lit_ln])
+    var sel = select_maximal_literals(a, [lit_bd, lit_ln]).get[0]().value.copy()
     assert_equal(len(sel), 1)
     assert_equal(sel[0], 1)
 
@@ -58,11 +58,11 @@ def test_checked_kbo_results() raises:
     var a = TermArena()
     var x = a.fresh_skolem("x")
     var y = a.fresh_skolem("y")
-    var comparison = kbo_compare_checked(a, x, y)
+    var comparison = kbo_compare(a, x, y)
     assert_true(comparison.is_ok())
     assert_equal(comparison.get[0]().value, KBO_LESS)
 
-    var selection = select_maximal_literals_checked(a, [Literal(False, x)])
+    var selection = select_maximal_literals(a, [Literal(False, x)])
     assert_true(selection.is_ok())
     assert_equal(len(selection.get[0]().value), 1)
 
@@ -84,7 +84,7 @@ def test_checked_rewrite_and_index_results() raises:
     var zero = a.mk_int(0)
     var neq = Literal(True, a.mk_binary(SYM_EQ, exp_x, x))
     var sibling = Literal(False, a.mk_binary(SYM_LE, exp_x, zero))
-    var rewritten = rewrite_neq_convs_one_step_checked(a, [neq, sibling])
+    var rewritten = rewrite_neq_convs_one_step(a, [neq, sibling])
     assert_true(rewritten.is_ok())
     if case .Some(lits) = rewritten.get[0]().value:
         assert_equal(len(lits), 2)
@@ -93,9 +93,9 @@ def test_checked_rewrite_and_index_results() raises:
         assert_true(False)
 
     var net = LiteralNet()
-    var inserted = net.insert_clause_checked(a, 0, Clause(0, [sibling]))
+    var inserted = net.insert_clause(a, 0, Clause(0, [sibling]))
     assert_true(inserted.is_ok())
-    var candidates = net.query_complementary_checked(a, Clause(1, [Literal(True, sibling.atom)]))
+    var candidates = net.query_complementary(a, Clause(1, [Literal(True, sibling.atom)]))
     assert_true(candidates.is_ok())
     assert_equal(candidates.get[0]().value, [0])
 
@@ -106,7 +106,7 @@ def test_checked_arithmetic_results() raises:
     var ln_x = a.mk_unary(SYM_LN, x)
     var lhs = a.mk_binary(SYM_MUL, a.mk_int(-2), ln_x)
     var lit = Literal(False, a.mk_binary(SYM_LE, lhs, a.mk_int(4)))
-    var simplified = simplify_clause_arith_checked(a, [lit])
+    var simplified = simplify_clause_arith(a, [lit])
     assert_true(simplified.is_ok())
     if case .Some(lits) = simplified.get[0]().value:
         assert_equal(len(lits), 1)
@@ -117,7 +117,7 @@ def test_checked_arithmetic_results() raises:
     var z = a.fresh_skolem("z")
     var product = a.mk_binary(SYM_MUL, a.mk_unary(SYM_EXP, x), y)
     var product_lit = Literal(False, a.mk_binary(SYM_LE, product, z))
-    var splits = product_split_clause_checked(a, [product_lit])
+    var splits = product_split_clause(a, [product_lit])
     assert_true(splits.is_ok())
     assert_equal(len(splits.get[0]().value), 3)
 
@@ -129,7 +129,7 @@ def test_arith_isolation_and_scalar_guards() raises:
     # `-2 * ln(x) <= 4` should isolate to `-2 <= ln(x)`!
     var lhs = a.mk_binary(SYM_MUL, a.mk_int(-2), ln_x)
     var lit = Literal(False, a.mk_binary(SYM_LE, lhs, a.mk_int(4)))
-    var res = simplify_clause_arith(a, [lit])
+    var res = simplify_clause_arith(a, [lit]).get[0]().value.copy()
     assert_true(Bool(res))
     var out = res.value().copy()
     assert_equal(len(out), 1)
@@ -140,7 +140,7 @@ def test_arith_isolation_and_scalar_guards() raises:
     var inv_x = a.mk_binary(SYM_DIV, a.mk_int(1), x)
     var prod = a.mk_binary(SYM_MUL, inv_x, inv_x)
     var lit_div = Literal(False, a.mk_binary(SYM_LE, prod, a.mk_int(1)))
-    var res_div = simplify_clause_arith(a, [lit_div])
+    var res_div = simplify_clause_arith(a, [lit_div]).get[0]().value.copy()
     assert_true(Bool(res_div))
     var out_div = res_div.value().copy()
     # Expect both the flattened inequality AND the `x = 0` guard literal!
@@ -158,7 +158,7 @@ def test_product_splitting() raises:
     var fac = a.mk_binary(SYM_ADD, a.mk_int(1), a.mk_binary(SYM_POW, x, a.mk_int(2)))
     var prod = a.mk_binary(SYM_MUL, atan_x, fac)
     var lit = Literal(False, a.mk_binary(SYM_LE, prod, x))
-    var branches = product_split_clause(a, [lit])
+    var branches = product_split_clause(a, [lit]).get[0]().value.copy()
     assert_equal(len(branches), 3)
 
 
@@ -175,11 +175,11 @@ def test_phase_b_poly_sml_parity() raises:
     var three_pi = a.mk_binary(SYM_MUL, a.mk_int(3), pi_t)
     var four_pi = a.mk_binary(SYM_MUL, a.mk_int(4), pi_t)
     var lit_sin = Literal(False, a.mk_binary(SYM_EQ, a.mk_unary(SYM_SIN, two_pi), a.mk_int(0)))
-    assert_false(Bool(simplify_clause_arith(a, [lit_sin])))  # tautology 0 = 0!
+    assert_false(Bool(simplify_clause_arith(a, [lit_sin]).get[0]().value.copy()))  # tautology 0 = 0!
     var lit_cos3 = Literal(False, a.mk_binary(SYM_EQ, a.mk_unary(SYM_COS, three_pi), a.mk_int(-1)))
-    assert_false(Bool(simplify_clause_arith(a, [lit_cos3])))  # tautology -1 = -1!
+    assert_false(Bool(simplify_clause_arith(a, [lit_cos3]).get[0]().value.copy()))  # tautology -1 = -1!
     var lit_cos4 = Literal(False, a.mk_binary(SYM_EQ, a.mk_unary(SYM_COS, four_pi), a.mk_int(1)))
-    assert_false(Bool(simplify_clause_arith(a, [lit_cos4])))  # tautology 1 = 1!
+    assert_false(Bool(simplify_clause_arith(a, [lit_cos4]).get[0]().value.copy()))  # tautology 1 = 1!
 
     # 2. High exponent expansion `(1 - t/60)^60` (`exp-362-60*`, cap raised from 36 to 128).
     var t = a.fresh_skolem("t")
@@ -208,7 +208,7 @@ def test_phase_b_poly_sml_parity() raises:
     var sx = a.mk_unary(SYM_SIN, x)
     var inv_sx = a.mk_binary(SYM_DIV, a.mk_int(1), sx)
     var lit_q = Literal(False, a.mk_binary(SYM_LE, a.mk_binary(SYM_SUB, inv_sx, a.mk_int(3)), a.mk_int(0)))
-    var res_q = simplify_clause_arith(a, [lit_q])
+    var res_q = simplify_clause_arith(a, [lit_q]).get[0]().value.copy()
     assert_true(Bool(res_q))
     var has_isolated_div = False
     for li in range(len(res_q.value())):

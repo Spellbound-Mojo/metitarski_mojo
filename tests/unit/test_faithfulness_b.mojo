@@ -279,12 +279,12 @@ def test_rewrite_inter_reduce_unordered_neq_convs_and_unit_sym() raises:
     var pid1 = proof.record(INF_ASSUME, [eq_ab], List[ProofId](), "g1")
     var pid2 = proof.record(INF_ASSUME, [eq_bc], List[ProofId](), "g2")
     var rw = RewriteSet()
-    assert_true(rw.add_unit_eq(a, eq_ab, pid1, List[Int32]()))
-    assert_true(rw.add_unit_eq(a, eq_bc, pid2, List[Int32]()))
-    var changed = rw.reduce_rules(a, proof)
+    assert_true(rw.add_unit_eq(a, eq_ab, pid1, List[Int32]()).get[0]().value.copy())
+    assert_true(rw.add_unit_eq(a, eq_bc, pid2, List[Int32]()).get[0]().value.copy())
+    var changed = rw.reduce_rules(a, proof).get[0]().value.copy()
     assert_true(len(changed) >= 1)
     # After inter-reduction, `z_a` should rewrite directly to `a_c` in ONE step!
-    var step = rw.rewrite_one_step(a, [Literal(False, a.mk_binary(SYM_LE, sk_a, a.mk_int(0)))], List[Int32](), NO_PROOF)
+    var step = rw.rewrite_one_step(a, [Literal(False, a.mk_binary(SYM_LE, sk_a, a.mk_int(0)))], List[Int32](), NO_PROOF).get[0]().value.copy()
     assert_true(Bool(step))
     assert_equal(step.value()[0][0].atom, a.mk_binary(SYM_LE, sk_c, a.mk_int(0)))
 
@@ -298,15 +298,15 @@ def test_rewrite_inter_reduce_unordered_neq_convs_and_unit_sym() raises:
     var h_ax = a2.mk_binary(fn_h, ca, vx)
     var eq_unord = Literal(False, a2.mk_binary(SYM_EQ, h_xa, h_ax))
     var rw2 = RewriteSet()
-    assert_true(rw2.add_unit_eq(a2, eq_unord, 1, List[Int32]()))
+    assert_true(rw2.add_unit_eq(a2, eq_unord, 1, List[Int32]()).get[0]().value.copy())
     # `h(z_hi, a_lo) > h(a_lo, z_hi)` in KBO -> rewrites!
     var h_ba = a2.mk_binary(fn_h, cb, ca)
     var h_ab = a2.mk_binary(fn_h, ca, cb)
-    var st_ba = rw2.rewrite_one_step(a2, [Literal(False, a2.mk_binary(SYM_LE, h_ba, a2.mk_int(0)))], List[Int32](), NO_PROOF)
+    var st_ba = rw2.rewrite_one_step(a2, [Literal(False, a2.mk_binary(SYM_LE, h_ba, a2.mk_int(0)))], List[Int32](), NO_PROOF).get[0]().value.copy()
     assert_true(Bool(st_ba))
     assert_equal(st_ba.value()[0][0].atom, a2.mk_binary(SYM_LE, h_ab, a2.mk_int(0)))
     # Reverse `h(a_lo, z_hi)` MUST NOT rewrite back to `h(z_hi, a_lo)` (KBO termination)!
-    var st_ab = rw2.rewrite_one_step(a2, [Literal(False, a2.mk_binary(SYM_LE, h_ab, a2.mk_int(0)))], List[Int32](), NO_PROOF)
+    var st_ab = rw2.rewrite_one_step(a2, [Literal(False, a2.mk_binary(SYM_LE, h_ab, a2.mk_int(0)))], List[Int32](), NO_PROOF).get[0]().value.copy()
     assert_false(Bool(st_ab))
 
     # 3. In-clause `mk_neq_convs`: `~(a = 1) | 2 <= a` -> `~(a = 1) | 2 <= 1`.
@@ -316,7 +316,7 @@ def test_rewrite_inter_reduce_unordered_neq_convs_and_unit_sym() raises:
     var gs3 = a3.mk_unary(f3, s3)
     var neq_l = Literal(True, a3.mk_binary(SYM_EQ, gs3, a3.mk_int(1)))
     var sib_l = Literal(False, a3.mk_binary(SYM_LE, a3.mk_int(2), gs3))
-    var nstep = rewrite_neq_convs_one_step(a3, [neq_l, sib_l])
+    var nstep = rewrite_neq_convs_one_step(a3, [neq_l, sib_l]).get[0]().value.copy()
     assert_true(Bool(nstep))
     assert_equal(nstep.value()[1].atom, a3.mk_binary(SYM_LE, a3.mk_int(2), a3.mk_int(1)))
     # End-to-end prover + `reconstruct_recipe` with `neq_conv`!
@@ -512,7 +512,7 @@ def test_round2_prover_faithful_preset_weight_and_refl() raises:
     var pr2 = Prover(ProverConfig(use_preflight_refute=False))
     var cl2 = Clause(0, [neq_lit, sin_lit], List[Int32](), True, 1.0, ProofId(0), "refl_test")
     var refl_out = List[_DerivedClause]()
-    collect_reflexivity_resolve(a2, cl2, pr2.ground_only, refl_out)
+    assert_true(collect_reflexivity_resolve(a2, cl2, pr2.ground_only, refl_out).is_ok())
     assert_equal(len(refl_out), 0)
 
     # 3. Verify `outside_limit_hit` skips `unforced_backtrack` and preserves `waiting.max_weight`:
@@ -561,7 +561,7 @@ def test_round3_nonground_rcf_eq_net_factor_only_shortest_label_and_abs() raises
     assert_false(rcf.algebraic_subsumption(a1, [true_ng, sin_x], empty_alg, ground_only=True))
     assert_true(rcf.algebraic_subsumption(a1, [true_ng, sin_x], empty_alg, ground_only=False))
     # Verify `reconstruct_recipe` accepts non-ground `alg_lit_del` step!
-    var ng_simp = simplify_clause_arith(a1, [false_ng]).value().copy()
+    var ng_simp = simplify_clause_arith(a1, [false_ng]).get[0]().value.copy().value().copy()
     var proof_ng = MTProof()
     var p_g0 = proof_ng.record(INF_ASSUME, ng_simp.copy(), List[ProofId](), "goal_0")
     var p_emp = proof_ng.record(INF_DECISION, List[Literal](), [p_g0], "alg_lit_del")
@@ -579,11 +579,11 @@ def test_round3_nonground_rcf_eq_net_factor_only_shortest_label_and_abs() raises
     var cl_net = Clause(0, [eq_lit, le_lit], List[Int32](), True, 1.0, ProofId(0), "net_cl")
     var cl_q_eq = Clause(1, [neq_lit], List[Int32](), True, 1.0, ProofId(1), "q_eq")
     var cl_q_le = Clause(2, [le_lit.negate()], List[Int32](), True, 1.0, ProofId(2), "q_le")
-    net.insert_clause(a2, 0, cl_net)
+    assert_true(net.insert_clause(a2, 0, cl_net).is_ok())
     var cl_net_same_bucket = Clause(3, [le_lit], List[Int32](), True, 1.0, ProofId(3), "net_cl_same")
-    net.insert_clause(a2, 1, cl_net_same_bucket)
-    var eq_hits = net.query_complementary(a2, cl_q_eq)
-    var le_hits = net.query_complementary(a2, cl_q_le)
+    assert_true(net.insert_clause(a2, 1, cl_net_same_bucket).is_ok())
+    var eq_hits = net.query_complementary(a2, cl_q_eq).get[0]().value.copy()
+    var le_hits = net.query_complementary(a2, cl_q_le).get[0]().value.copy()
     assert_equal(len(eq_hits), 0)
     assert_equal(len(le_hits), 2)
     assert_true(0 in le_hits)
@@ -814,7 +814,7 @@ def test_round6_horner_dominance_tptp_and_pow_pos() raises:
         ch,
     )
     var lit_orig = Literal(True, a1.mk_binary(SYM_LE, lhs_expr, one))
-    var simp_res = simplify_literal_arith(a1, lit_orig, ground_only=True)
+    var simp_res = simplify_literal_arith(a1, lit_orig, ground_only=True).get[0]().value.copy()
     var simp_lhs = a1.arg(simp_res[1].atom, 0)
     assert_true(a1.is_app(simp_lhs) and a1.nodes[Int(simp_lhs)].sym == SYM_MUL)
     assert_equal(Int(a1.arg(simp_lhs, 0)), Int(th))
@@ -869,8 +869,8 @@ def test_round6_horner_dominance_tptp_and_pow_pos() raises:
     var sin_x = a5.mk_unary(SYM_SIN, vX5)  # allocated FIRST (smaller TermId)
     var cos_y = a5.mk_unary(SYM_COS, vY5)  # allocated SECOND (larger TermId)
     assert_equal(term_compare(a5, sin_x, cos_y), 1)
-    assert_true(kbo_or_term_gt(a5, sin_x, cos_y))
-    assert_false(kbo_or_term_gt(a5, cos_y, sin_x))
+    assert_true(kbo_or_term_gt(a5, sin_x, cos_y).get[0]().value.copy())
+    assert_false(kbo_or_term_gt(a5, cos_y, sin_x).get[0]().value.copy())
     print("  [PASS] Round-6 #1-#5: Horner dominance, CNF vars, TPTP preds/quant/quotes, pow>0, Term.compare tie-break verified")
 
 
@@ -1009,9 +1009,9 @@ def test_round8_term_rewrite_clause_prover_rcf_and_refute() raises:
     var rw1 = RewriteSet()
     var lhs1 = a1.mk_binary(f_sym, vX, vY)
     # Rule: f_cap(X, Y) = X  applied to  f_cap(Y, 1)  MUST yield Y (NOT 1!).
-    assert_true(rw1.add_unit_eq(a1, Literal(False, a1.mk_binary(SYM_EQ, lhs1, vX)), ProofId(1), List[Int32]()))
+    assert_true(rw1.add_unit_eq(a1, Literal(False, a1.mk_binary(SYM_EQ, lhs1, vX)), ProofId(1), List[Int32]()).get[0]().value.copy())
     var tgt1 = a1.mk_binary(f_sym, vY, one)
-    var res1 = rw1.rewrite_one_step(a1, [Literal(False, a1.mk_binary(SYM_LE, tgt1, one))], List[Int32](), NO_PROOF)
+    var res1 = rw1.rewrite_one_step(a1, [Literal(False, a1.mk_binary(SYM_LE, tgt1, one))], List[Int32](), NO_PROOF).get[0]().value.copy()
     assert_true(Bool(res1))
     assert_equal(res1.value()[0][0].atom, a1.mk_binary(SYM_LE, vY, one))
 
@@ -1020,9 +1020,9 @@ def test_round8_term_rewrite_clause_prover_rcf_and_refute() raises:
     var rw2 = RewriteSet()
     var g_xy = a1.mk_binary(g_sym, vX, vY)
     var xmy = a1.mk_binary(SYM_SUB, vX, vY)
-    assert_true(rw2.add_unit_eq(a1, Literal(False, a1.mk_binary(SYM_EQ, g_xy, xmy)), ProofId(2), List[Int32]()))
+    assert_true(rw2.add_unit_eq(a1, Literal(False, a1.mk_binary(SYM_EQ, g_xy, xmy)), ProofId(2), List[Int32]()).get[0]().value.copy())
     var g_yx = a1.mk_binary(g_sym, vY, vX)
-    var res2 = rw2.rewrite_one_step(a1, [Literal(False, a1.mk_binary(SYM_LE, g_yx, one))], List[Int32](), NO_PROOF)
+    var res2 = rw2.rewrite_one_step(a1, [Literal(False, a1.mk_binary(SYM_LE, g_yx, one))], List[Int32](), NO_PROOF).get[0]().value.copy()
     assert_true(Bool(res2))
     assert_equal(res2.value()[0][0].atom, a1.mk_binary(SYM_LE, a1.mk_binary(SYM_SUB, vY, vX), one))
 
@@ -1242,9 +1242,9 @@ def test_round9_pow_flags_dag_labels_rw_reduce_and_rcf() raises:
     var pid_b1 = pr5.record(INF_ASSUME, l_b1, List[ProofId](), "g0")
     var pid_b0 = pr5.record(INF_ASSUME, l_b0, List[ProofId](), "g1")
     var rw5 = RewriteSet()
-    assert_true(rw5.add_unit_eq(a5, l_b1[0], pid_b1, List[Int32]()))
-    assert_true(rw5.add_unit_eq(a5, l_b0[0], pid_b0, List[Int32]()))
-    var red5 = rw5.reduce_rules_with_labels(a5, pr5, ground_only=True)
+    assert_true(rw5.add_unit_eq(a5, l_b1[0], pid_b1, List[Int32]()).get[0]().value.copy())
+    assert_true(rw5.add_unit_eq(a5, l_b0[0], pid_b0, List[Int32]()).get[0]().value.copy())
+    var red5 = rw5.reduce_rules_with_labels(a5, pr5, ground_only=True).get[0]().value.copy()
     assert_equal(len(red5), 1)
     assert_equal(len(pr5.steps[Int(red5[0][0])].conclusion), 0)
     var rec5 = reconstruct_recipe(a5, [l_b1^, l_b0^], pr5, red5[0][0])
@@ -1623,7 +1623,7 @@ def test_round12_dag_memo_origin_restore_and_existential_univ() raises:
 
     var pr2 = Prover(ProverConfig(use_preflight_refute=False))
     var pid_eq2 = pr2.proof.record(INF_ASSUME, [lit_eq2], List[ProofId](), "eq2")
-    _ = pr2.rewrites.add_unit_eq(a2, lit_eq2, pid_eq2, List[Int32]())
+    _ = pr2.rewrites.add_unit_eq(a2, lit_eq2, pid_eq2, List[Int32]()).get[0]().value.copy()
     var pid_es2 = pr2.proof.record(INF_SPLIT, [lit_le2, lit_other2], [pid_eq2], "equals_split")
     var s2 = pr2.splits.push_split(
         lit_le2, [lit_other2], [lit_le2, lit_other2], List[Int32](), pid_es2, 1.0, True, "equals_split"
@@ -1893,7 +1893,7 @@ def test_round14_alg_skip_flags_backdemod_noop_and_lvl0_unit_retry() raises:
     pr1a.eff_max_alg_syms = 2
     var p_cb = pr1a.proof.record(INF_ASSUME, [lit_c_b], List[ProofId](), "cb")
     var p_ba = pr1a.proof.record(INF_ASSUME, [lit_b_a], List[ProofId](), "ba")
-    _ = pr1a.rewrites.add_unit_eq(a1, lit_c_b, p_cb, List[Int32]())
+    _ = pr1a.rewrites.add_unit_eq(a1, lit_c_b, p_cb, List[Int32]()).get[0]().value.copy()
     assert_false(pr1a.skipped_by_alg_or_weight)
     _ = pr1a._register_unit_rewrite_and_back_demod(a1, lit_b_a, p_ba, List[Int32]())
     assert_true(pr1a.skipped_by_alg_or_weight)
@@ -1912,7 +1912,7 @@ def test_round14_alg_skip_flags_backdemod_noop_and_lvl0_unit_retry() raises:
     var pr1c = Prover(ProverConfig(use_preflight_refute=False))
     pr1c.eff_max_alg_syms = 2
     var p_ba3 = pr1c.proof.record(INF_ASSUME, [lit_b_a], List[ProofId](), "ba3")
-    _ = pr1c.rewrites.add_unit_eq(a1, lit_b_a, p_ba3, List[Int32]())
+    _ = pr1c.rewrites.add_unit_eq(a1, lit_b_a, p_ba3, List[Int32]()).get[0]().value.copy()
     var p_bl1c = pr1c.proof.record(INF_ASSUME, [lit_b_le1], List[ProofId](), "bl1c")
     var cl1c = Clause(1, [lit_b_le1], List[Int32](), True, 1.0, p_bl1c, "goal")
     assert_false(pr1c.skipped_by_alg_or_weight)
@@ -1928,7 +1928,7 @@ def test_round14_alg_skip_flags_backdemod_noop_and_lvl0_unit_retry() raises:
     var yx = a2.mk_binary(SYM_MUL, sy2, sx2)
     var lit_comm = Literal(False, a2.mk_binary(SYM_EQ, yx, xy))
     # Simplify `x*y <= 1` into its canonical arithmetic literal first so `y*x <-> x*y` is a strict no-op:
-    var simp_xy = simplify_clause_arith(a2, [Literal(False, a2.mk_binary(SYM_LE, xy, a2.mk_int(1)))])
+    var simp_xy = simplify_clause_arith(a2, [Literal(False, a2.mk_binary(SYM_LE, xy, a2.mk_int(1)))]).get[0]().value.copy()
     assert_true(Bool(simp_xy))
     var canon_lits = simp_xy.take()
     var pr2 = Prover(ProverConfig(use_preflight_refute=False))

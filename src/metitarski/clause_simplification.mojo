@@ -8,12 +8,12 @@ from .clause import (
     INF_EQUALITY, INF_REFL,
     sort_and_dedup_lits, expand_abbrevs_one_step,
 )
-from .arith import simplify_clause_arith_checked
-from .rewrite import RewriteSet, rewrite_neq_convs_one_step_checked
+from .arith import simplify_clause_arith
+from .rewrite import RewriteSet, rewrite_neq_convs_one_step
 from .kbo import KBOFailure, kbo_error_message
 
 
-def demodulate_clause_checked(
+def demodulate_clause(
     mut arena: TermArena,
     mut rewrites: RewriteSet,
     mut proof: MTProof,
@@ -35,7 +35,7 @@ def demodulate_clause_checked(
     seen_keys[init_k] = True
     var min_li = 0
     for _ in range(64):
-        var step = rewrites.rewrite_one_step_from_checked(
+        var step = rewrites.rewrite_one_step_from(
             arena, lits, labels, skip_pid, start_li=min_li, poly_def_only=poly_def_only
         )
         if step.is_err():
@@ -48,7 +48,7 @@ def demodulate_clause_checked(
                     return Ok(False)
                 next_lits = cleaned[0].copy()
             else:
-                var simp = simplify_clause_arith_checked(arena, st[0], ground_only=arith_ground_only)
+                var simp = simplify_clause_arith(arena, st[0], ground_only=arith_ground_only)
                 if simp.is_err():
                     return Err(simp.get[1]().value.copy())
                 if case .Some(cleaned_lits) = simp.get[0]().value:
@@ -75,27 +75,7 @@ def demodulate_clause_checked(
     return Ok(True)
 
 
-def demodulate_clause(
-    mut arena: TermArena,
-    mut rewrites: RewriteSet,
-    mut proof: MTProof,
-    mut lits: List[Literal],
-    labels: List[Int32],
-    mut pid: ProofId,
-    skip_pid: ProofId,
-    arith_ground_only: Bool,
-    poly_def_only: Bool = False,
-) raises -> Bool:
-    """Temporary raising adapter; use `demodulate_clause_checked`."""
-    var result = demodulate_clause_checked(
-        arena, rewrites, proof, lits, labels, pid, skip_pid, arith_ground_only, poly_def_only
-    )
-    if result.is_err():
-        raise Error(kbo_error_message(result.get[1]().value))
-    return result.get[0]().value
-
-
-def apply_neq_convs_checked(
+def apply_neq_convs(
     mut arena: TermArena,
     mut proof: MTProof,
     mut lits: List[Literal],
@@ -105,11 +85,11 @@ def apply_neq_convs_checked(
     if len(lits) < 2:
         return Ok(True)
     for _ in range(32):
-        var step = rewrite_neq_convs_one_step_checked(arena, lits)
+        var step = rewrite_neq_convs_one_step(arena, lits)
         if step.is_err():
             return Err(step.get[1]().value.copy())
         if case .Some(new_lits) = step.get[0]().value:
-            var simp = simplify_clause_arith_checked(arena, new_lits, ground_only=arith_ground_only)
+            var simp = simplify_clause_arith(arena, new_lits, ground_only=arith_ground_only)
             if simp.is_err():
                 return Err(simp.get[1]().value.copy())
             if case .Some(cleaned_lits) = simp.get[0]().value:
@@ -125,21 +105,7 @@ def apply_neq_convs_checked(
     return Ok(True)
 
 
-def apply_neq_convs(
-    mut arena: TermArena,
-    mut proof: MTProof,
-    mut lits: List[Literal],
-    mut pid: ProofId,
-    arith_ground_only: Bool,
-) raises -> Bool:
-    """Temporary raising adapter; use `apply_neq_convs_checked`."""
-    var result = apply_neq_convs_checked(arena, proof, lits, pid, arith_ground_only)
-    if result.is_err():
-        raise Error(kbo_error_message(result.get[1]().value))
-    return result.get[0]().value
-
-
-def expand_abbrevs_checked(
+def expand_abbrevs(
     mut arena: TermArena,
     mut proof: MTProof,
     mut lits: List[Literal],
@@ -152,7 +118,7 @@ def expand_abbrevs_checked(
         var step = expand_abbrevs_one_step(arena, lits)
         if not step:
             break
-        var simp = simplify_clause_arith_checked(arena, step.take(), ground_only=arith_ground_only)
+        var simp = simplify_clause_arith(arena, step.take(), ground_only=arith_ground_only)
         if simp.is_err():
             return Err(simp.get[1]().value.copy())
         if case .Some(cleaned_lits) = simp.get[0]().value:
@@ -164,17 +130,3 @@ def expand_abbrevs_checked(
         if len(lits) == 0:
             break
     return Ok(True)
-
-
-def expand_abbrevs(
-    mut arena: TermArena,
-    mut proof: MTProof,
-    mut lits: List[Literal],
-    mut pid: ProofId,
-    arith_ground_only: Bool,
-) raises -> Bool:
-    """Temporary raising adapter; use `expand_abbrevs_checked`."""
-    var result = expand_abbrevs_checked(arena, proof, lits, pid, arith_ground_only)
-    if result.is_err():
-        raise Error(kbo_error_message(result.get[1]().value))
-    return result.get[0]().value

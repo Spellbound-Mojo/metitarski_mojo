@@ -17,10 +17,10 @@ from .clause import (
     merge_labels, clause_subsumes,
 )
 from .kbo import (
-    kbo_compare_checked, select_maximal_literals_checked,
+    kbo_compare, select_maximal_literals,
     KBO_GREATER, KBO_LESS, KBOFailure,
 )
-from .arith import simplify_clause_arith_checked
+from .arith import simplify_clause_arith
 from .rcf import RCFEngine, RCF_UNSAT
 from .waiting import WaitingQueue, clause_priority_weight
 from .net import LiteralNet
@@ -37,7 +37,7 @@ from .prove_result import (
     ProofSucceeded, ProofCounterexample, ProofExhausted, ProofLimit,
 )
 from .clause_simplification import (
-    demodulate_clause_checked, apply_neq_convs_checked, expand_abbrevs_checked,
+    demodulate_clause, apply_neq_convs, expand_abbrevs,
 )
 from .factoring import FactorCursor
 from .clause_admission import (
@@ -46,8 +46,8 @@ from .clause_admission import (
 )
 from .inference import (
     _idx_in_list, _DerivedClause,
-    collect_case_split_inferences_checked, collect_sturm_inferences,
-    collect_resolve_pair_checked, collect_paramodulate_checked, collect_reflexivity_resolve_checked,
+    collect_case_split_inferences, collect_sturm_inferences,
+    collect_resolve_pair, collect_paramodulate, collect_reflexivity_resolve,
 )
 
 
@@ -104,7 +104,7 @@ def _clause_utility(arena: TermArena, lits: List[Literal]) -> Int:
 
 
 def _has_positive_max_eq(arena: TermArena, cl: Clause, ground_only: Bool = True) -> Result[Bool, KBOFailure]:
-    var selection = select_maximal_literals_checked(arena, cl.lits, ground_only)
+    var selection = select_maximal_literals(arena, cl.lits, ground_only)
     if selection.is_err():
         return Err(selection.get[1]().value.copy())
     ref sel = selection.get[0]().value
@@ -215,7 +215,7 @@ struct Prover(Movable):
         return self.config.faithful_nonground_arith and self.ground_only
 
     def _index_clause(mut self, arena: TermArena, idx: Int, cl: Clause) raises -> Result[Bool, KBOFailure]:
-        var inserted = self.lit_net.insert_clause_checked(arena, idx, cl, self.ground_only)
+        var inserted = self.lit_net.insert_clause(arena, idx, cl, self.ground_only)
         if inserted.is_err():
             return Err(inserted.get[1]().value.copy())
         return _has_positive_max_eq(arena, cl, self.ground_only)
@@ -454,7 +454,7 @@ struct Prover(Movable):
         """
         if len(labels) != 0:
             return Ok(Optional[Tuple[ProofId, List[Int32]]]())
-        var added = self.rewrites.add_unit_eq_checked(arena, lit, pid, labels)
+        var added = self.rewrites.add_unit_eq(arena, lit, pid, labels)
         if added.is_err():
             return Err(added.get[1]().value.copy())
         if not added.get[0]().value:
@@ -464,7 +464,7 @@ struct Prover(Movable):
 
         # Re-admit all inter-reduced equations from `reduce_rules_with_labels` (already
         # arithmetically simplified before recording `rw_reduce`, including `[]` from `1 = 0`).
-        var reduced_result = self.rewrites.reduce_rules_with_labels_checked(
+        var reduced_result = self.rewrites.reduce_rules_with_labels(
             arena, self.proof, ground_only=self._arith_ground_only()
         )
         if reduced_result.is_err():
@@ -522,7 +522,7 @@ struct Prover(Movable):
         var kept_active = List[Clause](capacity=len(self.active))
         for i in range(len(self.active)):
             ref act = self.active[i]
-            var rewritable = self.rewrites.is_clause_rewritable_checked(
+            var rewritable = self.rewrites.is_clause_rewritable(
                 arena, act.lits, act.labels, act.proof_id
             )
             if rewritable.is_err():
@@ -544,17 +544,17 @@ struct Prover(Movable):
                 if self.splits.is_deleted(ecl.labels):
                     continue
                 var old_pid = ecl.proof_id
-                var demod = demodulate_clause_checked(arena, self.rewrites, self.proof, ecl.lits, ecl.labels, ecl.proof_id, ecl.proof_id, self._arith_ground_only())
+                var demod = demodulate_clause(arena, self.rewrites, self.proof, ecl.lits, ecl.labels, ecl.proof_id, ecl.proof_id, self._arith_ground_only())
                 if demod.is_err():
                     return Err(demod.get[1]().value.copy())
                 if not demod.get[0]().value:
                     continue
-                var neq = apply_neq_convs_checked(arena, self.proof, ecl.lits, ecl.proof_id, self._arith_ground_only())
+                var neq = apply_neq_convs(arena, self.proof, ecl.lits, ecl.proof_id, self._arith_ground_only())
                 if neq.is_err():
                     return Err(neq.get[1]().value.copy())
                 if not neq.get[0]().value:
                     continue
-                var expanded = expand_abbrevs_checked(arena, self.proof, ecl.lits, ecl.proof_id, self._arith_ground_only())
+                var expanded = expand_abbrevs(arena, self.proof, ecl.lits, ecl.proof_id, self._arith_ground_only())
                 if expanded.is_err():
                     return Err(expanded.get[1]().value.copy())
                 if not expanded.get[0]().value:
@@ -586,7 +586,7 @@ struct Prover(Movable):
                 if len(ecl.lits) == 1:
                     self.units.add(arena, ecl.lits[0], ecl.proof_id, ecl.labels)
                     if len(ecl.labels) == 0:
-                        var added = self.rewrites.add_unit_eq_checked(arena, ecl.lits[0], ecl.proof_id, ecl.labels)
+                        var added = self.rewrites.add_unit_eq(arena, ecl.lits[0], ecl.proof_id, ecl.labels)
                         if added.is_err():
                             return Err(added.get[1]().value.copy())
                 if ecl.is_algebraic(arena):
@@ -645,7 +645,7 @@ struct Prover(Movable):
                 return Ok(_no_admission())
             lits = cleaned[0].copy()
         else:
-            var simp_opt = simplify_clause_arith_checked(arena, raw_lits, ground_only=self._arith_ground_only())
+            var simp_opt = simplify_clause_arith(arena, raw_lits, ground_only=self._arith_ground_only())
             if simp_opt.is_err():
                 return Err(simp_opt.get[1]().value.copy())
             if case .Some(simplified) = simp_opt.get[0]().value:
@@ -660,7 +660,7 @@ struct Prover(Movable):
         # Eager ordered/unordered unit rewriting (`Rewrite.sml`), subset-label hygienic!
         if len(self.rewrites.rules) > 0:
             var rw_skip = skip_rewrite_pid if skip_rewrite_pid != NO_PROOF else pid
-            var demod = demodulate_clause_checked(arena, self.rewrites, self.proof, lits, labels, pid, rw_skip, self._arith_ground_only(), poly_def_only=(rule == INF_AXIOM))
+            var demod = demodulate_clause(arena, self.rewrites, self.proof, lits, labels, pid, rw_skip, self._arith_ground_only(), poly_def_only=(rule == INF_AXIOM))
             if demod.is_err():
                 return Err(demod.get[1]().value.copy())
             if not demod.get[0]().value:
@@ -670,7 +670,7 @@ struct Prover(Movable):
 
         # In-clause `mkNeqConvs` (`Rewrite.sml:272-397`) and `expandAbbrevs` (`Rule.sml:531-554`).
         if rule != INF_AXIOM and len(lits) >= 2:
-            var neq = apply_neq_convs_checked(arena, self.proof, lits, pid, self._arith_ground_only())
+            var neq = apply_neq_convs(arena, self.proof, lits, pid, self._arith_ground_only())
             if neq.is_err():
                 return Err(neq.get[1]().value.copy())
             if not neq.get[0]().value:
@@ -678,7 +678,7 @@ struct Prover(Movable):
             if len(lits) == 0:
                 return Ok(_empty_admission(pid, labels^))
         if rule != INF_AXIOM and len(lits) >= 1:
-            var expanded = expand_abbrevs_checked(arena, self.proof, lits, pid, self._arith_ground_only())
+            var expanded = expand_abbrevs(arena, self.proof, lits, pid, self._arith_ground_only())
             if expanded.is_err():
                 return Err(expanded.get[1]().value.copy())
             if not expanded.get[0]().value:
@@ -896,7 +896,7 @@ struct Prover(Movable):
                 return Err(cursor_result.get[1]().value.copy())
             var cursor = cursor_result.get[0]().value.copy()
             while generated < max_factors:
-                var candidate = cursor.next_checked(
+                var candidate = cursor.next(
                     arena, cl_lits, self.ground_only, self._arith_ground_only(), local_seen, generated,
                 )
                 if candidate.is_err():
@@ -964,7 +964,7 @@ struct Prover(Movable):
         if self.splits.is_deleted(labels):
             return Ok(Optional[Tuple[ProofId, List[Int32]]]())
         var raw_lits: List[Literal] = [neg_left]
-        var simp_opt = simplify_clause_arith_checked(arena, raw_lits, ground_only=self._arith_ground_only())
+        var simp_opt = simplify_clause_arith(arena, raw_lits, ground_only=self._arith_ground_only())
         if simp_opt.is_err():
             return Err(simp_opt.get[1]().value.copy())
         var lits: List[Literal]
@@ -977,7 +977,7 @@ struct Prover(Movable):
             return Ok(Optional[Tuple[ProofId, List[Int32]]]((pid, labels^)))
 
         if len(self.rewrites.rules) > 0:
-            var demod = demodulate_clause_checked(arena, self.rewrites, self.proof, lits, labels, pid, pid, self._arith_ground_only())
+            var demod = demodulate_clause(arena, self.rewrites, self.proof, lits, labels, pid, pid, self._arith_ground_only())
             if demod.is_err():
                 return Err(demod.get[1]().value.copy())
             if not demod.get[0]().value:
@@ -1067,7 +1067,7 @@ struct Prover(Movable):
                 if len(rcl.lits) == 1:
                     self.units.add(arena, rcl.lits[0], rcl.proof_id, rcl.labels)
                     if len(rcl.labels) == 0:
-                        var added = self.rewrites.add_unit_eq_checked(arena, rcl.lits[0], rcl.proof_id, rcl.labels)
+                        var added = self.rewrites.add_unit_eq(arena, rcl.lits[0], rcl.proof_id, rcl.labels)
                         if added.is_err():
                             return Err(added.get[1]().value.copy())
                 if (rcl.is_algebraic(arena) and rcl.symbol_count(arena) <= self.eff_max_alg_syms
@@ -1203,7 +1203,7 @@ struct Prover(Movable):
             if best < 0:
                 best = i
             else:
-                var comparison = kbo_compare_checked(arena, lits[best].atom, lits[i].atom)
+                var comparison = kbo_compare(arena, lits[best].atom, lits[i].atom)
                 if comparison.is_err():
                     return Err(comparison.get[1]().value.copy())
                 var cmp = comparison.get[0]().value
@@ -1298,7 +1298,7 @@ struct Prover(Movable):
         """
         self.clauses_generated += 1
         var raw_lits: List[Literal] = [left_lit]
-        var simp_opt = simplify_clause_arith_checked(arena, raw_lits, ground_only=self._arith_ground_only())
+        var simp_opt = simplify_clause_arith(arena, raw_lits, ground_only=self._arith_ground_only())
         if simp_opt.is_err():
             return Err(simp_opt.get[1]().value.copy())
         var lits: List[Literal]
@@ -1312,7 +1312,7 @@ struct Prover(Movable):
             return Ok(_split_empty(pid, left_labels^))
 
         if len(self.rewrites.rules) > 0:
-            var demod = demodulate_clause_checked(arena, self.rewrites, self.proof, lits, left_labels, pid, pid, self._arith_ground_only())
+            var demod = demodulate_clause(arena, self.rewrites, self.proof, lits, left_labels, pid, pid, self._arith_ground_only())
             if demod.is_err():
                 return Err(demod.get[1]().value.copy())
             if not demod.get[0]().value:
@@ -1751,7 +1751,7 @@ struct Prover(Movable):
                 self.seen_labels[lkey] = List[Int32]()
                 if len(lcl.lits) == 1:
                     self.units.add(arena, lcl.lits[0], lcl.proof_id, lcl.labels)
-                    var added = self.rewrites.add_unit_eq_checked(arena, lcl.lits[0], lcl.proof_id, lcl.labels)
+                    var added = self.rewrites.add_unit_eq(arena, lcl.lits[0], lcl.proof_id, lcl.labels)
                     if added.is_err():
                         return Err(added.get[1]().value.copy())
                 if (lcl.is_algebraic(arena) and lcl.symbol_count(arena) <= self.eff_max_alg_syms
@@ -1770,7 +1770,7 @@ struct Prover(Movable):
                     self.univ_alg_labels.append(List[Int32]())
                     univ_added = True
                 self.waiting.push(arena, lcl^, bypass_max_weight=True)
-            var reduced = self.rewrites.reduce_rules_with_labels_checked(
+            var reduced = self.rewrites.reduce_rules_with_labels(
                 arena, self.proof, ground_only=self._arith_ground_only()
             )
             if reduced.is_err():
@@ -1930,7 +1930,7 @@ struct Prover(Movable):
         if ((not self.config.use_sos or given.is_sos)
                 and given.origin_name != "equals_split"
                 and len(self.rewrites.rules) > 0):
-            var demod = demodulate_clause_checked(arena, self.rewrites, self.proof, given.lits, given.labels, given.proof_id, given.proof_id, self._arith_ground_only())
+            var demod = demodulate_clause(arena, self.rewrites, self.proof, given.lits, given.labels, given.proof_id, given.proof_id, self._arith_ground_only())
             if demod.is_err():
                 return Err(demod.get[1]().value.copy())
             if not demod.get[0]().value:
@@ -1944,7 +1944,7 @@ struct Prover(Movable):
                 return Ok((False, Optional[ProveResult]()))
 
         if len(given.lits) >= 2:
-            var neq = apply_neq_convs_checked(arena, self.proof, given.lits, given.proof_id, self._arith_ground_only())
+            var neq = apply_neq_convs(arena, self.proof, given.lits, given.proof_id, self._arith_ground_only())
             if neq.is_err():
                 return Err(neq.get[1]().value.copy())
             if not neq.get[0]().value:
@@ -1958,7 +1958,7 @@ struct Prover(Movable):
                 return Ok((False, Optional[ProveResult]()))
 
         if len(given.lits) >= 1:
-            var expanded = expand_abbrevs_checked(arena, self.proof, given.lits, given.proof_id, self._arith_ground_only())
+            var expanded = expand_abbrevs(arena, self.proof, given.lits, given.proof_id, self._arith_ground_only())
             if expanded.is_err():
                 return Err(expanded.get[1]().value.copy())
             if not expanded.get[0]().value:
@@ -2201,12 +2201,12 @@ struct Prover(Movable):
         """Collect all deductions of `given` (`Active.deduce`): splits, reflexivity, Sturm bounds,
         indexed binary resolution, and paramodulation. Returns `False` if timed out.
         """
-        var case_splits = collect_case_split_inferences_checked(arena, given, self.config, self.ground_only, step_derived)
+        var case_splits = collect_case_split_inferences(arena, given, self.config, self.ground_only, step_derived)
         if case_splits.is_err():
             return Err(case_splits.get[1]().value.copy())
 
         # 5. Reflexivity resolution (`Clause.sml`).
-        var reflexive = collect_reflexivity_resolve_checked(arena, given, self.ground_only, step_derived)
+        var reflexive = collect_reflexivity_resolve(arena, given, self.ground_only, step_derived)
         if reflexive.is_err():
             return Err(reflexive.get[1]().value.copy())
 
@@ -2222,7 +2222,7 @@ struct Prover(Movable):
                 or given.origin_name.startswith("leq_")
             )
         )
-        var candidates = self.lit_net.query_complementary_checked(arena, given, self.ground_only)
+        var candidates = self.lit_net.query_complementary(arena, given, self.ground_only)
         if candidates.is_err():
             return Err(candidates.get[1]().value.copy())
         ref cand_indices = candidates.get[0]().value
@@ -2248,7 +2248,7 @@ struct Prover(Movable):
                 )
                 if p_is_lgen_or_gen:
                     continue
-            var resolved = collect_resolve_pair_checked(arena, given, partner, self.ground_only, self.splits, step_derived)
+            var resolved = collect_resolve_pair(arena, given, partner, self.ground_only, self.splits, step_derived)
             if resolved.is_err():
                 return Err(resolved.get[1]().value.copy())
 
@@ -2264,7 +2264,7 @@ struct Prover(Movable):
                 continue
             if self.config.use_sos and not given.is_sos and not eq_cl.is_sos:
                 continue
-            var paramod = collect_paramodulate_checked(arena, eq_cl, given, self.ground_only, self.splits, step_derived)
+            var paramod = collect_paramodulate(arena, eq_cl, given, self.ground_only, self.splits, step_derived)
             if paramod.is_err():
                 return Err(paramod.get[1]().value.copy())
 
@@ -2278,7 +2278,7 @@ struct Prover(Movable):
                     continue
                 if self.config.use_sos and not given.is_sos and not target.is_sos:
                     continue
-                var paramod = collect_paramodulate_checked(arena, given, target, self.ground_only, self.splits, step_derived)
+                var paramod = collect_paramodulate(arena, given, target, self.ground_only, self.splits, step_derived)
                 if paramod.is_err():
                     return Err(paramod.get[1]().value.copy())
 

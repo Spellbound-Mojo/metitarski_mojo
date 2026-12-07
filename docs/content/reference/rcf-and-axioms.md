@@ -454,19 +454,13 @@ with rule inter-reduction (`Rewrite.sml:493-640`) and label-subset hygiene.
 | Method | Signature | Description |
 |---|---|---|
 | `__init__` | `__init__()` | Create an empty unit-demodulation rewrite index. |
-| `add_unit_eq_checked` | `add_unit_eq_checked(arena: TermArena, lit: Literal, pid: ProofId, labels: List[Int32]) raises -> Result[Bool, KBOFailure]` | If `lit` is a positive unit equality `l = r`, register it as ordered or unordered rewrite rule(s). |
-| `add_unit_eq` | `add_unit_eq(arena: TermArena, lit: Literal, pid: ProofId, labels: List[Int32]) raises -> Bool` | Temporary raising adapter; use `add_unit_eq_checked`. |
+| `add_unit_eq` | `add_unit_eq(arena: TermArena, lit: Literal, pid: ProofId, labels: List[Int32]) raises -> Result[Bool, KBOFailure]` | If `lit` is a positive unit equality `l = r`, register it as ordered or unordered rewrite rule(s). |
 | `purge_deleted` | `purge_deleted(arena: TermArena, splits: SplitStack) raises` | Remove rewrite rules whose split labels were popped. |
-| `rewrite_one_step_from_checked` | `rewrite_one_step_from_checked(mut arena: TermArena, lits: List[Literal], cl_labels: List[Int32], skip_pid: ProofId, start_li: Int = 0, poly_def_only: Bool = False) raises -> Result[Optional[Tuple[List[Literal], ProofId, Int]], KBOFailure]` | Apply ONE matching rewrite rule (`rule.labels subset cl_labels`) to ONE subterm of `lits[start_li..]`, returning `Some((new_lits, rule_pid, matched_li))` or `None`. |
-| `rewrite_one_step_from` | `rewrite_one_step_from(mut arena: TermArena, lits: List[Literal], cl_labels: List[Int32], skip_pid: ProofId, start_li: Int = 0, poly_def_only: Bool = False) raises -> Optional[Tuple[List[Literal], ProofId, Int]]` | Temporary raising adapter; use `rewrite_one_step_from_checked`. |
-| `rewrite_one_step_checked` | `rewrite_one_step_checked(mut arena: TermArena, lits: List[Literal], cl_labels: List[Int32], skip_pid: ProofId, poly_def_only: Bool = False) raises -> Result[Optional[Tuple[List[Literal], ProofId]], KBOFailure]` | Apply ONE matching rewrite rule (`rule.labels subset cl_labels`) to ONE subterm of `lits`. |
-| `rewrite_one_step` | `rewrite_one_step(mut arena: TermArena, lits: List[Literal], cl_labels: List[Int32], skip_pid: ProofId, poly_def_only: Bool = False) raises -> Optional[Tuple[List[Literal], ProofId]]` | Temporary raising adapter; use `rewrite_one_step_checked`. |
-| `is_clause_rewritable_checked` | `is_clause_rewritable_checked(mut arena: TermArena, lits: List[Literal], cl_labels: List[Int32], skip_pid: ProofId) raises -> Result[Bool, KBOFailure]` | True iff any rule in `self` can rewrite a subterm in `lits` (`Active.sml:1124`). |
-| `is_clause_rewritable` | `is_clause_rewritable(mut arena: TermArena, lits: List[Literal], cl_labels: List[Int32], skip_pid: ProofId) raises -> Bool` | Temporary raising adapter; use `is_clause_rewritable_checked`. |
-| `reduce_rules_with_labels_checked` | `reduce_rules_with_labels_checked(mut arena: TermArena, mut proof: MTProof, ground_only: Bool = False) raises -> Result[List[Tuple[ProofId, List[Int32]]], KBOFailure]` | Inter-reduce existing rules in `self` (`Rewrite.sml:493-640`), rewriting the whole original equality atom from `proof.steps[cur_pid]` and simplifying via `simplify_clause_arith(..., ground_only=ground_only)` BEFORE recording `INF_EQUALITY` (`rw_reduce`) and BEFORE re-inserting into `self.rules`. Returns `(new_pid, labels)` for every non-tautological reduced clause (including empty `[]` from `1 = 0`). |
-| `reduce_rules_with_labels` | `reduce_rules_with_labels(mut arena: TermArena, mut proof: MTProof, ground_only: Bool = False) raises -> List[Tuple[ProofId, List[Int32]]]` | Temporary raising adapter; use `reduce_rules_with_labels_checked`. |
-| `reduce_rules_checked` | `reduce_rules_checked(mut arena: TermArena, mut proof: MTProof, ground_only: Bool = False) raises -> Result[List[ProofId], KBOFailure]` | Inter-reduce existing rules in `self`, returning newly reduced rule `ProofId`s. |
-| `reduce_rules` | `reduce_rules(mut arena: TermArena, mut proof: MTProof, ground_only: Bool = False) raises -> List[ProofId]` | Temporary raising adapter; use `reduce_rules_checked`. |
+| `rewrite_one_step_from` | `rewrite_one_step_from(mut arena: TermArena, lits: List[Literal], cl_labels: List[Int32], skip_pid: ProofId, start_li: Int = 0, poly_def_only: Bool = False) raises -> Result[Optional[Tuple[List[Literal], ProofId, Int]], KBOFailure]` | Apply ONE matching rewrite rule (`rule.labels subset cl_labels`) to ONE subterm of `lits[start_li..]`, returning `Some((new_lits, rule_pid, matched_li))` or `None`. |
+| `rewrite_one_step` | `rewrite_one_step(mut arena: TermArena, lits: List[Literal], cl_labels: List[Int32], skip_pid: ProofId, poly_def_only: Bool = False) raises -> Result[Optional[Tuple[List[Literal], ProofId]], KBOFailure]` | Apply ONE matching rewrite rule (`rule.labels subset cl_labels`) to ONE subterm of `lits`. |
+| `is_clause_rewritable` | `is_clause_rewritable(mut arena: TermArena, lits: List[Literal], cl_labels: List[Int32], skip_pid: ProofId) raises -> Result[Bool, KBOFailure]` | True iff any rule in `self` can rewrite a subterm in `lits` (`Active.sml:1124`). |
+| `reduce_rules_with_labels` | `reduce_rules_with_labels(mut arena: TermArena, mut proof: MTProof, ground_only: Bool = False) raises -> Result[List[Tuple[ProofId, List[Int32]]], KBOFailure]` | Inter-reduce existing rules in `self` (`Rewrite.sml:493-640`), rewriting the whole original equality atom from `proof.steps[cur_pid]` and simplifying via `simplify_clause_arith(..., ground_only=ground_only)` BEFORE recording `INF_EQUALITY` (`rw_reduce`) and BEFORE re-inserting into `self.rules`. Returns `(new_pid, labels)` for every non-tautological reduced clause (including empty `[]` from `1 = 0`). |
+| `reduce_rules` | `reduce_rules(mut arena: TermArena, mut proof: MTProof, ground_only: Bool = False) raises -> Result[List[ProofId], KBOFailure]` | Inter-reduce existing rules in `self`, returning newly reduced rule `ProofId`s. |
 
 ### `UnitStore` { #unitstore .api-name }
 
@@ -550,12 +544,12 @@ def sym_precedence(
 MetiTarski 2.4 `arityPrecedence` (`KnuthBendixOrder.sml:150-155`):
 compare arity first, then symbol name alphabetically (`Name.compare`).
 
-### `kbo_compare_checked` { #kbo_compare_checked .api-name }
+### `kbo_compare` { #kbo_compare .api-name }
 
 <div class="api-signature" markdown="1">
 
 ```mojo
-def kbo_compare_checked(arena: TermArena, t1: TermId, t2: TermId) -> KBOComparisonResult
+def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) -> KBOComparisonResult
 ```
 
 </div>
@@ -565,24 +559,12 @@ Compare two terms with iterative extended KBO.
 Ordering results, including `KBO_INCOMPARABLE`, are `Ok`; arithmetic evaluation
 failures are typed `Err` values and never become partial ordering decisions.
 
-### `kbo_compare` { #kbo_compare .api-name }
+### `select_maximal_literals` { #select_maximal_literals .api-name }
 
 <div class="api-signature" markdown="1">
 
 ```mojo
-def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) raises -> Int
-```
-
-</div>
-
-Temporary raising adapter; remove after all callers use `kbo_compare_checked`.
-
-### `select_maximal_literals_checked` { #select_maximal_literals_checked .api-name }
-
-<div class="api-signature" markdown="1">
-
-```mojo
-def select_maximal_literals_checked(
+def select_maximal_literals(
     arena: TermArena,
     lits: List[Literal],
     ground_only: Bool = True,
@@ -599,22 +581,6 @@ Unsigned maximal literal selection (`Clause.sml:159-194` `UnsignedLiteralOrder`)
 - Unpacks equality atoms `l = r` via `atomToTerms` into `[l, r]` while keeping non-equality
 atoms as `[atom]`, and keeps literals where at least one unpacked term is not strictly
 dominated by any term in the candidate pool.
-
-### `select_maximal_literals` { #select_maximal_literals .api-name }
-
-<div class="api-signature" markdown="1">
-
-```mojo
-def select_maximal_literals(
-    arena: TermArena,
-    lits: List[Literal],
-    ground_only: Bool = True,
-) raises -> List[Int]
-```
-
-</div>
-
-Temporary raising adapter; remove after callers use checked selection.
 
 ## KBO comparison constants { #kbo-comparison-constants }
 

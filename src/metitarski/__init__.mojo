@@ -17,19 +17,16 @@ from .clause import (
     sort_and_dedup_lits, clause_subsumes,
 )
 from .kbo import (
-    kbo_compare, kbo_compare_checked, select_maximal_literals, select_maximal_literals_checked,
-    kbo_error_message, KBOError, KBOExactEvaluationError, KBORationalEvaluationError,
+    kbo_compare, select_maximal_literals, kbo_error_message,
+    KBOError, KBOExactEvaluationError, KBORationalEvaluationError,
     KBOFailure, KBOComparisonResult, KBOSelectionResult,
     KBO_LESS, KBO_EQUAL, KBO_GREATER, KBO_INCOMPARABLE,
 )
 from .arith import (
     SPoly, RFrac, lower_rfrac, spoly_to_term,
-    simplify_literal_arith, simplify_literal_arith_checked,
-    simplify_clause_arith, simplify_clause_arith_checked, is_arith_tautology,
-    product_split_clause, product_split_clause_checked,
-    equals_split_clause, equals_split_clause_checked,
-    square_split_clause, square_split_clause_checked,
-    quotient_zero_split_clause_checked,
+    simplify_literal_arith, simplify_clause_arith, is_arith_tautology,
+    product_split_clause, equals_split_clause, square_split_clause,
+    quotient_zero_split_clause,
 )
 from .rcf import RCFEngine, RCFStats, RCF_SAT, RCF_UNSAT, RCF_UNKNOWN
 from .waiting import WaitingQueue, clause_priority_weight

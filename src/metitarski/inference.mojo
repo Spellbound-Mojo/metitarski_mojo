@@ -8,12 +8,12 @@ from .clause import (
     merge_labels, rename_clause_apart,
 )
 from .kbo import (
-    kbo_compare_checked, select_maximal_literals_checked, kbo_error_message,
+    kbo_compare, select_maximal_literals, kbo_error_message,
     KBO_GREATER, KBO_LESS, KBO_EQUAL, KBOFailure,
 )
 from .arith import (
-    product_split_clause_checked, equals_split_clause_checked, square_split_clause_checked,
-    quotient_zero_split_clause_checked,
+    product_split_clause, equals_split_clause, square_split_clause,
+    quotient_zero_split_clause,
 )
 from .rcf import sturm_deduce_sf_bounds
 from .prover_config import ProverConfig
@@ -33,7 +33,7 @@ def _split_lits_by_max(
     ground_only: Bool = True,
 ) -> Result[Tuple[List[Literal], List[Literal]], KBOFailure]:
     """Partition `lits` into `(largest_lits, non_largest_lits)` via checked selection."""
-    var selection = select_maximal_literals_checked(arena, lits, ground_only)
+    var selection = select_maximal_literals(arena, lits, ground_only)
     if selection.is_err():
         return Err(selection.get[1]().value.copy())
     ref selected = selection.get[0]().value
@@ -88,7 +88,7 @@ struct _DerivedClause(Copyable, Movable):
         self.skip_rewrite_pid = copy.skip_rewrite_pid
 
 
-def collect_case_split_inferences_checked(
+def collect_case_split_inferences(
     mut arena: TermArena,
     given: Clause,
     config: ProverConfig,
@@ -103,7 +103,7 @@ def collect_case_split_inferences_checked(
     ref non_max_lits = max_part[1]
 
     # 1. Product sign-splitting restricted to `largestLiterals` (`Active.sml:103`).
-    var product_result = product_split_clause_checked(arena, max_lits, ground_only=ground_only)
+    var product_result = product_split_clause(arena, max_lits, ground_only=ground_only)
     if product_result.is_err():
         return Err(product_result.get[1]().value.copy())
     ref p_splits = product_result.get[0]().value
@@ -118,7 +118,7 @@ def collect_case_split_inferences_checked(
 
     # 2. Ground quotient sign-splitting restricted to `largestLiterals` (guarded by config toggle).
     if config.use_quotient_zero_split and (not config.use_sos or given.is_sos):
-        var quotient_result = quotient_zero_split_clause_checked(arena, max_lits)
+        var quotient_result = quotient_zero_split_clause(arena, max_lits)
         if quotient_result.is_err():
             return Err(quotient_result.get[1]().value.copy())
         ref q_splits = quotient_result.get[0]().value
@@ -142,7 +142,7 @@ def collect_case_split_inferences_checked(
             else:
                 eq_rest.append(ml)
         if len(eq_cands) > 0:
-            var equality_result = equals_split_clause_checked(
+            var equality_result = equals_split_clause(
                 arena, eq_cands,
                 skip_piecewise=config.skip_piecewise_eq_split,
                 ground_only=ground_only,
@@ -163,7 +163,7 @@ def collect_case_split_inferences_checked(
                 )
 
         # 4. Square/product-zero splitting restricted to `largestLiterals` (`Active.sml:236`).
-        var square_result = square_split_clause_checked(arena, max_lits, ground_only=ground_only)
+        var square_result = square_split_clause(arena, max_lits, ground_only=ground_only)
         if square_result.is_err():
             return Err(square_result.get[1]().value.copy())
         ref sq_splits = square_result.get[0]().value
@@ -174,19 +174,6 @@ def collect_case_split_inferences_checked(
             var parents: List[ProofId] = [given.proof_id]
             step_derived.append(_DerivedClause(br^, given.labels.copy(), given.is_sos, INF_SPLIT, parents^, "square_split"))
     return Ok(NoneType())
-
-
-def collect_case_split_inferences(
-    mut arena: TermArena,
-    given: Clause,
-    config: ProverConfig,
-    ground_only: Bool,
-    mut step_derived: List[_DerivedClause],
-) raises:
-    """Temporary raising adapter; use `collect_case_split_inferences_checked`."""
-    var result = collect_case_split_inferences_checked(arena, given, config, ground_only, step_derived)
-    if result.is_err():
-        raise Error(kbo_error_message(result.get[1]().value))
 
 
 def collect_sturm_inferences(
@@ -205,7 +192,7 @@ def collect_sturm_inferences(
 
 
 
-def collect_resolve_pair_checked(
+def collect_resolve_pair(
     mut arena: TermArena,
     given: Clause,
     partner: Clause,
@@ -216,10 +203,10 @@ def collect_resolve_pair_checked(
     """Binary resolution on unsigned KBO-maximal literals of `given` and `partner`."""
     var g_lits = given.lits.copy()
     var p_lits = rename_clause_apart(arena, partner)
-    var g_selection = select_maximal_literals_checked(arena, g_lits, ground_only)
+    var g_selection = select_maximal_literals(arena, g_lits, ground_only)
     if g_selection.is_err():
         return Err(g_selection.get[1]().value.copy())
-    var p_selection = select_maximal_literals_checked(arena, p_lits, ground_only)
+    var p_selection = select_maximal_literals(arena, p_lits, ground_only)
     if p_selection.is_err():
         return Err(p_selection.get[1]().value.copy())
     ref g_sel = g_selection.get[0]().value
@@ -250,7 +237,7 @@ def collect_resolve_pair_checked(
             for k in range(len(g_lits)):
                 sub_g_lits.append(Literal(g_lits[k].negated, arena.apply_subst(g_lits[k].atom, subst)))
             if len(sub_g_lits) > 1:
-                var g_post_selection = select_maximal_literals_checked(arena, sub_g_lits, ground_only)
+                var g_post_selection = select_maximal_literals(arena, sub_g_lits, ground_only)
                 if g_post_selection.is_err():
                     return Err(g_post_selection.get[1]().value.copy())
                 if not _idx_in_list(idx_g, g_post_selection.get[0]().value):
@@ -259,7 +246,7 @@ def collect_resolve_pair_checked(
             for k in range(len(p_lits)):
                 sub_p_lits.append(Literal(p_lits[k].negated, arena.apply_subst(p_lits[k].atom, subst)))
             if len(sub_p_lits) > 1:
-                var p_post_selection = select_maximal_literals_checked(arena, sub_p_lits, ground_only)
+                var p_post_selection = select_maximal_literals(arena, sub_p_lits, ground_only)
                 if p_post_selection.is_err():
                     return Err(p_post_selection.get[1]().value.copy())
                 if not _idx_in_list(idx_p, p_post_selection.get[0]().value):
@@ -276,21 +263,7 @@ def collect_resolve_pair_checked(
     return Ok(NoneType())
 
 
-def collect_resolve_pair(
-    mut arena: TermArena,
-    given: Clause,
-    partner: Clause,
-    ground_only: Bool,
-    splits: SplitStack,
-    mut out_derived: List[_DerivedClause],
-) raises:
-    """Temporary raising adapter; use `collect_resolve_pair_checked`."""
-    var result = collect_resolve_pair_checked(arena, given, partner, ground_only, splits, out_derived)
-    if result.is_err():
-        raise Error(kbo_error_message(result.get[1]().value))
-
-
-def collect_paramodulate_checked(
+def collect_paramodulate(
     mut arena: TermArena,
     eq_cl: Clause,
     target_cl: Clause,
@@ -306,11 +279,11 @@ def collect_paramodulate_checked(
     if splits.is_deleted(lbls):
         return Ok(NoneType())
     var e_lits = rename_clause_apart(arena, eq_cl)
-    var e_selection = select_maximal_literals_checked(arena, e_lits, ground_only)
+    var e_selection = select_maximal_literals(arena, e_lits, ground_only)
     if e_selection.is_err():
         return Err(e_selection.get[1]().value.copy())
     var t_lits = target_cl.lits.copy()
-    var t_selection = select_maximal_literals_checked(arena, t_lits, ground_only)
+    var t_selection = select_maximal_literals(arena, t_lits, ground_only)
     if t_selection.is_err():
         return Err(t_selection.get[1]().value.copy())
     ref e_sel = e_selection.get[0]().value
@@ -326,7 +299,7 @@ def collect_paramodulate_checked(
         var rhs = arena.arg(le.atom, 1)
         # Pure KBO orientation (`Clause.sml:431-446`): keep both orientations when KBO is incomparable.
         var dirs = List[Tuple[TermId, TermId]]()
-        var comparison = kbo_compare_checked(arena, lhs, rhs)
+        var comparison = kbo_compare(arena, lhs, rhs)
         if comparison.is_err():
             return Err(comparison.get[1]().value.copy())
         var cmp = comparison.get[0]().value
@@ -357,7 +330,7 @@ def collect_paramodulate_checked(
                     # Post-substitution constraint (c): `subst(from_t)` is NOT <= `subst(to_t)` (`Clause.sml:444`).
                     var from_sub = arena.apply_subst(from_t, subst)
                     var to_sub = arena.apply_subst(to_t, subst)
-                    var post_comparison = kbo_compare_checked(arena, from_sub, to_sub)
+                    var post_comparison = kbo_compare(arena, from_sub, to_sub)
                     if post_comparison.is_err():
                         return Err(post_comparison.get[1]().value.copy())
                     var cmp_post = post_comparison.get[0]().value
@@ -369,7 +342,7 @@ def collect_paramodulate_checked(
                     for k in range(len(e_lits)):
                         sub_e_lits.append(Literal(e_lits[k].negated, arena.apply_subst(e_lits[k].atom, subst)))
                     if len(sub_e_lits) > 1:
-                        var e_post_selection = select_maximal_literals_checked(arena, sub_e_lits, ground_only)
+                        var e_post_selection = select_maximal_literals(arena, sub_e_lits, ground_only)
                         if e_post_selection.is_err():
                             return Err(e_post_selection.get[1]().value.copy())
                         if not _idx_in_list(idx_e, e_post_selection.get[0]().value):
@@ -379,7 +352,7 @@ def collect_paramodulate_checked(
                     for k in range(len(t_lits)):
                         sub_t_lits.append(Literal(t_lits[k].negated, arena.apply_subst(t_lits[k].atom, subst)))
                     if len(sub_t_lits) > 1:
-                        var t_post_selection = select_maximal_literals_checked(arena, sub_t_lits, ground_only)
+                        var t_post_selection = select_maximal_literals(arena, sub_t_lits, ground_only)
                         if t_post_selection.is_err():
                             return Err(t_post_selection.get[1]().value.copy())
                         if not _idx_in_list(idx_t, t_post_selection.get[0]().value):
@@ -400,21 +373,7 @@ def collect_paramodulate_checked(
     return Ok(NoneType())
 
 
-def collect_paramodulate(
-    mut arena: TermArena,
-    eq_cl: Clause,
-    target_cl: Clause,
-    ground_only: Bool,
-    splits: SplitStack,
-    mut out_derived: List[_DerivedClause],
-) raises:
-    """Temporary raising adapter; use `collect_paramodulate_checked`."""
-    var result = collect_paramodulate_checked(arena, eq_cl, target_cl, ground_only, splits, out_derived)
-    if result.is_err():
-        raise Error(kbo_error_message(result.get[1]().value))
-
-
-def collect_reflexivity_resolve_checked(
+def collect_reflexivity_resolve(
     mut arena: TermArena,
     given: Clause,
     ground_only: Bool,
@@ -423,7 +382,7 @@ def collect_reflexivity_resolve_checked(
     """Reflexivity resolution: eliminate `~(t = u)` when `t` and `u` unify and the literal
     remains maximal after applying the MGU (`Clause.sml:348-358`).
     """
-    var selection = select_maximal_literals_checked(arena, given.lits, ground_only)
+    var selection = select_maximal_literals(arena, given.lits, ground_only)
     if selection.is_err():
         return Err(selection.get[1]().value.copy())
     ref sel = selection.get[0]().value
@@ -441,7 +400,7 @@ def collect_reflexivity_resolve_checked(
         for k in range(len(given.lits)):
             sub_lits.append(Literal(given.lits[k].negated, arena.apply_subst(given.lits[k].atom, subst)))
         if len(sub_lits) > 1:
-            var post_selection = select_maximal_literals_checked(arena, sub_lits, ground_only)
+            var post_selection = select_maximal_literals(arena, sub_lits, ground_only)
             if post_selection.is_err():
                 return Err(post_selection.get[1]().value.copy())
             if not _idx_in_list(idx, post_selection.get[0]().value):
@@ -453,15 +412,3 @@ def collect_reflexivity_resolve_checked(
         var parents: List[ProofId] = [given.proof_id]
         out_derived.append(_DerivedClause(out^, given.labels.copy(), given.is_sos, INF_REFL, parents^, "refl_resolve"))
     return Ok(NoneType())
-
-
-def collect_reflexivity_resolve(
-    mut arena: TermArena,
-    given: Clause,
-    ground_only: Bool,
-    mut out_derived: List[_DerivedClause],
-) raises:
-    """Temporary raising adapter; use `collect_reflexivity_resolve_checked`."""
-    var result = collect_reflexivity_resolve_checked(arena, given, ground_only, out_derived)
-    if result.is_err():
-        raise Error(kbo_error_message(result.get[1]().value))

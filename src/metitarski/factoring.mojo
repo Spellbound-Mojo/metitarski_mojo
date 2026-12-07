@@ -4,8 +4,8 @@ from std.collections import Dict
 from fp.data import Result, Ok, Err
 from .term import TermArena, Subst, SYM_EQ
 from .clause import Literal, Clause
-from .kbo import select_maximal_literals, select_maximal_literals_checked, kbo_error_message, KBOFailure
-from .arith import simplify_clause_arith_checked
+from .kbo import select_maximal_literals, KBOFailure
+from .arith import simplify_clause_arith
 
 
 struct FactorCursor(Copyable, Movable):
@@ -13,12 +13,6 @@ struct FactorCursor(Copyable, Movable):
     var si: Int
     var sj: Int
     var orientation: Int
-
-    def __init__(out self, arena: TermArena, lits: List[Literal], ground_only: Bool) raises:
-        self.selected = select_maximal_literals(arena, lits, ground_only)
-        self.si = 0
-        self.sj = 1
-        self.orientation = 0
 
     def __init__(out self, var selected: List[Int]):
         self.selected = selected^
@@ -28,12 +22,12 @@ struct FactorCursor(Copyable, Movable):
 
     @staticmethod
     def create(arena: TermArena, lits: List[Literal], ground_only: Bool) -> Result[FactorCursor, KBOFailure]:
-        var selection = select_maximal_literals_checked(arena, lits, ground_only)
+        var selection = select_maximal_literals(arena, lits, ground_only)
         if selection.is_err():
             return Err(selection.get[1]().value.copy())
         return Ok(FactorCursor(selection.get[0]().value.copy()))
 
-    def next_checked(
+    def next(
         mut self,
         mut arena: TermArena,
         cl_lits: List[Literal],
@@ -92,7 +86,7 @@ struct FactorCursor(Copyable, Movable):
             for k in range(len(cl_lits)):
                 if k != j:
                     out.append(Literal(cl_lits[k].negated, arena.apply_subst(cl_lits[k].atom, subst)))
-            var simplified = simplify_clause_arith_checked(arena, out, ground_only=arith_ground_only)
+            var simplified = simplify_clause_arith(arena, out, ground_only=arith_ground_only)
             if simplified.is_err():
                 return Err(simplified.get[1]().value.copy())
             if case .Some(simplified_lits) = simplified.get[0]().value:
@@ -104,21 +98,3 @@ struct FactorCursor(Copyable, Movable):
                 return Ok(Optional[List[Literal]](out^))
             continue
         return Ok(Optional[List[Literal]]())
-
-
-    def next(
-        mut self,
-        mut arena: TermArena,
-        cl_lits: List[Literal],
-        ground_only: Bool,
-        arith_ground_only: Bool,
-        mut local_seen: Dict[String, Bool],
-        mut generated: Int,
-    ) raises -> Optional[List[Literal]]:
-        """Temporary raising adapter; use `next_checked`."""
-        var result = self.next_checked(
-            arena, cl_lits, ground_only, arith_ground_only, local_seen, generated
-        )
-        if result.is_err():
-            raise Error(kbo_error_message(result.get[1]().value))
-        return result.get[0]().value.copy()

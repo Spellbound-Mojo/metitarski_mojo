@@ -19,14 +19,14 @@ from .term import (
     is_special_sym,
 )
 from .clause import Literal, Clause, sort_and_dedup_lits, simplify_clause_eq_rules
-from .kbo import kbo_compare_checked, KBO_GREATER, select_maximal_literals_checked, kbo_error_message, KBOFailure
+from .kbo import kbo_compare, KBO_GREATER, select_maximal_literals, kbo_error_message, KBOFailure
 from .poly import (
     MonoFactor, Monomial, SPolyTerm, SPoly, RFrac,
     spoly_add, spoly_neg, spoly_sub, spoly_scale, spoly_mul, spoly_pow,
     spoly_to_term, lower_rfrac,
     mono_lt, spoly_is_strictly_pos, spoly_is_nonneg,
     strip_strictly_pos_factors, merge_guards, rfrac_to_term,
-    kbo_or_term_gt_checked,
+    kbo_or_term_gt,
 )
 
 
@@ -42,7 +42,7 @@ def _max_special_atom(arena: TermArena, p: SPoly) -> Result[Optional[TermId], KB
             if not is_special_sym(arena.nodes[Int(atom)].sym, Int(arena.nodes[Int(atom)].arity)):
                 continue
             if case .Some(cur_best) = best:
-                var greater = kbo_or_term_gt_checked(arena, atom, cur_best)
+                var greater = kbo_or_term_gt(arena, atom, cur_best)
                 if greater.is_err():
                     return Err(greater.get[1]().value.copy())
                 if greater.get[0]().value:
@@ -131,7 +131,7 @@ def _max_div_atom(arena: TermArena, p: SPoly) -> Result[Optional[TermId], KBOFai
             if arena.nodes[Int(atom)].sym != SYM_DIV or Int(arena.nodes[Int(atom)].arity) != 2:
                 continue
             if case .Some(cur_best) = best:
-                var greater = kbo_or_term_gt_checked(arena, atom, cur_best)
+                var greater = kbo_or_term_gt(arena, atom, cur_best)
                 if greater.is_err():
                     return Err(greater.get[1]().value.copy())
                 if greater.get[0]().value:
@@ -208,7 +208,7 @@ def _collect_special_atoms_sorted(arena: TermArena, a: SPoly, b: SPoly, c: SPoly
         var key = out[i]
         var j = i - 1
         while j >= 0:
-            var greater = kbo_or_term_gt_checked(arena, key, out[j])
+            var greater = kbo_or_term_gt(arena, key, out[j])
             if greater.is_err():
                 return Err(greater.get[1]().value.copy())
             if not greater.get[0]().value:
@@ -938,7 +938,7 @@ def _simplify_literal_arith_once(
     return Ok((LIT_KEEP, Literal(lit.negated, arena.mk_binary(sym, quo_t, zero))))
 
 
-def simplify_literal_arith_checked(
+def simplify_literal_arith(
     mut arena: TermArena,
     lit: Literal,
     ground_only: Bool = False,
@@ -962,18 +962,6 @@ def simplify_literal_arith_checked(
             break
         cur = step[1]
     return Ok((LIT_KEEP, cur, extra^))
-
-
-def simplify_literal_arith(
-    mut arena: TermArena,
-    lit: Literal,
-    ground_only: Bool = False,
-) raises -> Tuple[UInt8, Literal, List[Literal]]:
-    """Temporary raising adapter; use `simplify_literal_arith_checked`."""
-    var result = simplify_literal_arith_checked(arena, lit, ground_only)
-    if result.is_err():
-        raise Error(kbo_error_message(result.get[1]().value))
-    return result.get[0]().value.copy()
 
 
 def is_arith_tautology(arena: TermArena, lits: List[Literal]) -> Bool:
@@ -1258,7 +1246,7 @@ def _drop_subsumed_zero_eqs(mut arena: TermArena, lits: List[Literal]) raises ->
     return out^
 
 
-def simplify_clause_arith_checked(
+def simplify_clause_arith(
     mut arena: TermArena,
     lits: List[Literal],
     ground_only: Bool = False,
@@ -1271,7 +1259,7 @@ def simplify_clause_arith_checked(
     var out = List[Literal](capacity=len(lits))
     var pending_guards = List[Literal]()
     for i in range(len(lits)):
-        var res_result = simplify_literal_arith_checked(arena, lits[i], ground_only)
+        var res_result = simplify_literal_arith(arena, lits[i], ground_only)
         if res_result.is_err():
             return Err(res_result.get[1]().value.copy())
         ref res = res_result.get[0]().value
@@ -1302,7 +1290,7 @@ def simplify_clause_arith_checked(
             out.append(glit)
             continue
         g_steps += 1
-        var gres_result = simplify_literal_arith_checked(arena, glit, ground_only)
+        var gres_result = simplify_literal_arith(arena, glit, ground_only)
         if gres_result.is_err():
             return Err(gres_result.get[1]().value.copy())
         ref gres = gres_result.get[0]().value
@@ -1319,18 +1307,6 @@ def simplify_clause_arith_checked(
         return Ok(Optional[List[Literal]]())
     var pruned = _drop_subsumed_zero_eqs(arena, cleaned[0])
     return Ok(Optional[List[Literal]](pruned^))
-
-
-def simplify_clause_arith(
-    mut arena: TermArena,
-    lits: List[Literal],
-    ground_only: Bool = False,
-) raises -> Optional[List[Literal]]:
-    """Temporary raising adapter; use `simplify_clause_arith_checked`."""
-    var result = simplify_clause_arith_checked(arena, lits, ground_only)
-    if result.is_err():
-        raise Error(kbo_error_message(result.get[1]().value))
-    return result.get[0]().value.copy()
 
 
 def _is_elem_prod(arena: TermArena, tid: TermId) -> Bool:
@@ -1355,7 +1331,7 @@ def _lit_index_in(idx: Int, allowed: List[Int]) -> Bool:
     return False
 
 
-def product_split_clause_checked(
+def product_split_clause(
     mut arena: TermArena,
     lits: List[Literal],
     only_maximal: Bool = True,
@@ -1371,7 +1347,7 @@ def product_split_clause_checked(
     var out = List[List[Literal]]()
     var max_idxs = List[Int]()
     if only_maximal:
-        var selection = select_maximal_literals_checked(arena, lits, ground_only)
+        var selection = select_maximal_literals(arena, lits, ground_only)
         if selection.is_err():
             return Err(selection.get[1]().value.copy())
         max_idxs = selection.get[0]().value.copy()
@@ -1405,7 +1381,7 @@ def product_split_clause_checked(
                 f_guards = rf_f.value().guards.copy()
             var should_replace = target_idx < 0
             if not should_replace:
-                var comparison = kbo_compare_checked(arena, atom, best_atom)
+                var comparison = kbo_compare(arena, atom, best_atom)
                 if comparison.is_err():
                     return Err(comparison.get[1]().value.copy())
                 should_replace = comparison.get[0]().value == KBO_GREATER
@@ -1464,19 +1440,6 @@ def product_split_clause_checked(
     return Ok(out^)
 
 
-def product_split_clause(
-    mut arena: TermArena,
-    lits: List[Literal],
-    only_maximal: Bool = True,
-    ground_only: Bool = True,
-) raises -> List[List[Literal]]:
-    """Temporary raising adapter; use `product_split_clause_checked`."""
-    var result = product_split_clause_checked(arena, lits, only_maximal, ground_only)
-    if result.is_err():
-        raise Error(kbo_error_message(result.get[1]().value))
-    return result.get[0]().value.copy()
-
-
 def _is_bare_special(arena: TermArena, tid: TermId) -> Bool:
     return (
         arena.is_app(tid)
@@ -1484,7 +1447,7 @@ def _is_bare_special(arena: TermArena, tid: TermId) -> Bool:
     )
 
 
-def quotient_zero_split_clause_checked(mut arena: TermArena, lits: List[Literal]) raises -> Result[List[List[Literal]], KBOFailure]:
+def quotient_zero_split_clause(mut arena: TermArena, lits: List[Literal]) raises -> Result[List[List[Literal]], KBOFailure]:
     """Sound sign-splitting of a ground quotient inequality `A / B <= C` or `A <= B / C`
     (with polarity `pol`), equivalent to resolving with `general.ax`
     `leq_{left,right}_{mul_divide,divide_mul}_{pos,neg}`:
@@ -1533,7 +1496,7 @@ def quotient_zero_split_clause_checked(mut arena: TermArena, lits: List[Literal]
                 choose_left = False
         var should_replace = target_idx < 0
         if not should_replace:
-            var comparison = kbo_compare_checked(arena, atom, best_atom)
+            var comparison = kbo_compare(arena, atom, best_atom)
             if comparison.is_err():
                 return Err(comparison.get[1]().value.copy())
             should_replace = comparison.get[0]().value == KBO_GREATER
@@ -1585,14 +1548,6 @@ def quotient_zero_split_clause_checked(mut arena: TermArena, lits: List[Literal]
     return Ok(out^)
 
 
-def quotient_zero_split_clause(mut arena: TermArena, lits: List[Literal]) raises -> List[List[Literal]]:
-    """Temporary raising adapter; use `quotient_zero_split_clause_checked`."""
-    var result = quotient_zero_split_clause_checked(arena, lits)
-    if result.is_err():
-        raise Error(kbo_error_message(result.get[1]().value))
-    return result.get[0]().value.copy()
-
-
 def _has_piecewise_sym(arena: TermArena, tid: TermId) -> Bool:
     var seen = Dict[TermId, Bool]()
     var stack: List[TermId] = [tid]
@@ -1613,7 +1568,7 @@ def _has_piecewise_sym(arena: TermArena, tid: TermId) -> Bool:
     return False
 
 
-def equals_split_clause_checked(
+def equals_split_clause(
     mut arena: TermArena,
     lits: List[Literal],
     only_maximal: Bool = True,
@@ -1628,7 +1583,7 @@ def equals_split_clause_checked(
     var out = List[List[Literal]]()
     var max_idxs = List[Int]()
     if only_maximal:
-        var selection = select_maximal_literals_checked(arena, lits, ground_only)
+        var selection = select_maximal_literals(arena, lits, ground_only)
         if selection.is_err():
             return Err(selection.get[1]().value.copy())
         max_idxs = selection.get[0]().value.copy()
@@ -1652,7 +1607,7 @@ def equals_split_clause_checked(
             continue
         var should_replace = target_idx < 0
         if not should_replace:
-            var comparison = kbo_compare_checked(arena, lit.atom, best_atom)
+            var comparison = kbo_compare(arena, lit.atom, best_atom)
             if comparison.is_err():
                 return Err(comparison.get[1]().value.copy())
             should_replace = comparison.get[0]().value == KBO_GREATER
@@ -1678,23 +1633,6 @@ def equals_split_clause_checked(
     b2.append(Literal(False, arena.mk_binary(SYM_LE, u, t)))
     out.append(b2^)
     return Ok(out^)
-
-
-def equals_split_clause(
-    mut arena: TermArena,
-    lits: List[Literal],
-    only_maximal: Bool = True,
-    require_skolem: Bool = True,
-    skip_piecewise: Bool = True,
-    ground_only: Bool = True,
-) raises -> List[List[Literal]]:
-    """Temporary raising adapter; use `equals_split_clause_checked`."""
-    var result = equals_split_clause_checked(
-        arena, lits, only_maximal, require_skolem, skip_piecewise, ground_only
-    )
-    if result.is_err():
-        raise Error(kbo_error_message(result.get[1]().value))
-    return result.get[0]().value.copy()
 
 
 def _collect_mul_factors(mut arena: TermArena, root: TermId) raises -> List[TermId]:
@@ -1763,7 +1701,7 @@ def _find_non_alg_square(mut arena: TermArena, t: TermId) raises -> Optional[Tup
     return None
 
 
-def square_split_clause_checked(
+def square_split_clause(
     mut arena: TermArena,
     lits: List[Literal],
     only_maximal: Bool = True,
@@ -1778,7 +1716,7 @@ def square_split_clause_checked(
     var out = List[List[Literal]]()
     var max_idxs = List[Int]()
     if only_maximal:
-        var selection = select_maximal_literals_checked(arena, lits, ground_only)
+        var selection = select_maximal_literals(arena, lits, ground_only)
         if selection.is_err():
             return Err(selection.get[1]().value.copy())
         max_idxs = selection.get[0]().value.copy()
@@ -1838,7 +1776,7 @@ def square_split_clause_checked(
         if cand_kind != 0:
             var should_replace = target_idx < 0
             if not should_replace:
-                var comparison = kbo_compare_checked(arena, lit.atom, best_atom)
+                var comparison = kbo_compare(arena, lit.atom, best_atom)
                 if comparison.is_err():
                     return Err(comparison.get[1]().value.copy())
                 should_replace = comparison.get[0]().value == KBO_GREATER
@@ -1905,16 +1843,3 @@ def square_split_clause_checked(
             b2.append(Literal(True, y_le))
             out.append(b2^)
     return Ok(out^)
-
-
-def square_split_clause(
-    mut arena: TermArena,
-    lits: List[Literal],
-    only_maximal: Bool = True,
-    ground_only: Bool = True,
-) raises -> List[List[Literal]]:
-    """Temporary raising adapter; use `square_split_clause_checked`."""
-    var result = square_split_clause_checked(arena, lits, only_maximal, ground_only)
-    if result.is_err():
-        raise Error(kbo_error_message(result.get[1]().value))
-    return result.get[0]().value.copy()

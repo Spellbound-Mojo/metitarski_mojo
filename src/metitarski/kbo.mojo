@@ -343,7 +343,7 @@ def _rat_wf_gt(ra: Rational, rb: Rational) -> Result[Bool, KBOFailure]:
         return Err(failure^)
 
 
-def kbo_compare_checked(arena: TermArena, t1: TermId, t2: TermId) -> KBOComparisonResult:
+def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) -> KBOComparisonResult:
     """Compare two terms with iterative extended KBO.
 
     Ordering results, including `KBO_INCOMPARABLE`, are `Ok`; arithmetic evaluation
@@ -468,14 +468,6 @@ def kbo_compare_checked(arena: TermArena, t1: TermId, t2: TermId) -> KBOComparis
     return Ok(KBO_EQUAL)
 
 
-def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) raises -> Int:
-    """Temporary raising adapter; remove after all callers use `kbo_compare_checked`."""
-    try:
-        return kbo_compare_checked(arena, t1, t2).raise_on_err()
-    except error:
-        raise Error(kbo_error_message(error))
-
-
 def _is_label_literal(arena: TermArena, lit: Literal) -> Bool:
     """A 0-ary predicate literal represents a split label (`Clause.sml:160`, `Literal.is_label`)."""
     ref anode = arena.nodes[Int(lit.atom)]
@@ -505,7 +497,7 @@ def _not_strictly_less_any(arena: TermArena, xs: List[TermId], ys: List[TermId])
         var x = xs[xi]
         var has_strictly_larger = False
         for yi in range(len(ys)):
-            var comparison = kbo_compare_checked(arena, x, ys[yi])
+            var comparison = kbo_compare(arena, x, ys[yi])
             if comparison.is_err():
                 return Err(comparison.get[1]().value.copy())
             if comparison.get[0]().value == KBO_LESS:
@@ -516,7 +508,7 @@ def _not_strictly_less_any(arena: TermArena, xs: List[TermId], ys: List[TermId])
     return Ok(False)
 
 
-def select_maximal_literals_checked(
+def select_maximal_literals(
     arena: TermArena,
     lits: List[Literal],
     ground_only: Bool = True,
@@ -591,15 +583,3 @@ def select_maximal_literals_checked(
     if len(selected) == 0:
         selected.append(cands[0])
     return Ok(selected^)
-
-
-def select_maximal_literals(
-    arena: TermArena,
-    lits: List[Literal],
-    ground_only: Bool = True,
-) raises -> List[Int]:
-    """Temporary raising adapter; remove after callers use checked selection."""
-    try:
-        return select_maximal_literals_checked(arena, lits, ground_only).raise_on_err()
-    except error:
-        raise Error(kbo_error_message(error))

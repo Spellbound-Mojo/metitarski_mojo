@@ -19,7 +19,7 @@ from .term import (
     SYM_SQRT, SYM_CBRT, SYM_ABS, SYM_MIN, SYM_MAX, SYM_PI,
     is_special_sym,
 )
-from .kbo import kbo_compare_checked, kbo_error_message, KBO_GREATER, KBO_LESS, KBOFailure
+from .kbo import kbo_compare, kbo_error_message, KBO_GREATER, KBO_LESS, KBOFailure
 
 
 @fieldwise_init
@@ -690,11 +690,11 @@ def term_compare(arena: TermArena, a: TermId, b: TermId) -> Int:
     return 0
 
 
-def kbo_or_term_gt_checked(arena: TermArena, a: TermId, b: TermId) -> Result[Bool, KBOFailure]:
+def kbo_or_term_gt(arena: TermArena, a: TermId, b: TermId) -> Result[Bool, KBOFailure]:
     """KBO with `Term.compare` tie-breaking and checked arithmetic evaluation."""
     if a == b:
         return Ok(False)
-    var comparison = kbo_compare_checked(arena, a, b)
+    var comparison = kbo_compare(arena, a, b)
     if comparison.is_err():
         return Err(comparison.get[1]().value.copy())
     var cmp = comparison.get[0]().value
@@ -705,15 +705,7 @@ def kbo_or_term_gt_checked(arena: TermArena, a: TermId, b: TermId) -> Result[Boo
     return Ok(term_compare(arena, a, b) > 0)
 
 
-def kbo_or_term_gt(arena: TermArena, a: TermId, b: TermId) raises -> Bool:
-    """Temporary raising adapter; remove after arithmetic callers migrate."""
-    try:
-        return kbo_or_term_gt_checked(arena, a, b).raise_on_err()
-    except error:
-        raise Error(kbo_error_message(error))
-
-
-def _horner_priority_gt_checked(arena: TermArena, a: TermId, b: TermId) -> Result[Bool, KBOFailure]:
+def _horner_priority_gt(arena: TermArena, a: TermId, b: TermId) -> Result[Bool, KBOFailure]:
     """Checked Horner priority with quotient dominance and KBO tie-breaking."""
     if a == b:
         return Ok(False)
@@ -721,15 +713,7 @@ def _horner_priority_gt_checked(arena: TermArena, a: TermId, b: TermId) -> Resul
     var b_div = arena.is_app(b) and arena.nodes[Int(b)].sym == SYM_DIV and Int(arena.nodes[Int(b)].arity) == 2
     if a_div != b_div:
         return Ok(a_div)
-    return kbo_or_term_gt_checked(arena, a, b)
-
-
-def _horner_priority_gt(arena: TermArena, a: TermId, b: TermId) raises -> Bool:
-    """Temporary raising adapter for Horner priority tests and legacy callers."""
-    try:
-        return _horner_priority_gt_checked(arena, a, b).raise_on_err()
-    except error:
-        raise Error(kbo_error_message(error))
+    return kbo_or_term_gt(arena, a, b)
 
 
 def _spoly_split_by_atom(p: SPoly, atom: TermId) -> Tuple[SPoly, SPoly]:
@@ -945,7 +929,12 @@ def spoly_to_term(mut arena: TermArena, p: SPoly) raises -> TermId:
     for i in range(1, len(atoms)):
         var key = atoms[i]
         var j = i - 1
-        while j >= 0 and _horner_priority_gt(arena, key, atoms[j]):
+        while j >= 0:
+            var priority = _horner_priority_gt(arena, key, atoms[j])
+            if priority.is_err():
+                return _spoly_to_term_flat(arena, p)
+            if not priority.get[0]().value:
+                break
             atoms[j + 1] = atoms[j]
             j -= 1
         atoms[j + 1] = key
