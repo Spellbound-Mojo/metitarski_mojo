@@ -2,8 +2,10 @@
 
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
 from apn_mojo import Integer, Rational
+from metitarski.kbo import KBOStats, _capture_exact_failure
 from metitarski import (
     TermArena, Subst, Literal, Clause,
+    TermId, kbo_compare_checked, select_maximal_literals_checked, kbo_error_message,
     SYM_ADD, SYM_SUB, SYM_MUL, SYM_DIV, SYM_POW, SYM_LE, SYM_EQ,
     SYM_EXP, SYM_LN, SYM_SIN, SYM_COS, SYM_ARCTAN,
     kbo_compare, KBO_GREATER, KBO_LESS, KBO_EQUAL, select_maximal_literals,
@@ -48,6 +50,29 @@ def test_kbo_subterm_coefficients() raises:
     var sel = select_maximal_literals(a, [lit_bd, lit_ln])
     assert_equal(len(sel), 1)
     assert_equal(sel[0], 1)
+
+
+def test_checked_kbo_results() raises:
+    var a = TermArena()
+    var x = a.fresh_skolem("x")
+    var y = a.fresh_skolem("y")
+    var comparison = kbo_compare_checked(a, x, y)
+    assert_true(comparison.is_ok())
+    assert_equal(comparison.get[0]().value, KBO_LESS)
+
+    var selection = select_maximal_literals_checked(a, [Literal(False, x)])
+    assert_true(selection.is_ok())
+    assert_equal(len(selection.get[0]().value), 1)
+
+    def injected_failure() raises -> KBOStats:
+        raise Error("injected exact failure")
+
+    var failed = _capture_exact_failure(TermId(7), injected_failure)
+    assert_true(failed.is_err())
+    var message = kbo_error_message(failed.get[1]().value)
+    assert_true("Exact KBO evaluation failed" in message)
+    assert_true("injected exact failure" in message)
+    assert_true("term 7" in message)
 
 
 def test_arith_isolation_and_scalar_guards() raises:

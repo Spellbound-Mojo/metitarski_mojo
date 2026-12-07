@@ -16,7 +16,12 @@ from .clause import (
     INF_SUBST, INF_RESOLVE, INF_REFL, INF_EQUALITY,
     sort_and_dedup_lits, clause_subsumes,
 )
-from .kbo import kbo_compare, KBO_LESS, KBO_EQUAL, KBO_GREATER, KBO_INCOMPARABLE, select_maximal_literals
+from .kbo import (
+    kbo_compare, kbo_compare_checked, select_maximal_literals, select_maximal_literals_checked,
+    kbo_error_message, KBOError, KBOExactEvaluationError, KBORationalEvaluationError,
+    KBOFailure, KBOComparisonResult, KBOSelectionResult,
+    KBO_LESS, KBO_EQUAL, KBO_GREATER, KBO_INCOMPARABLE,
+)
 from .arith import (
     SPoly, RFrac, lower_rfrac, spoly_to_term,
     simplify_literal_arith, simplify_clause_arith, is_arith_tautology,

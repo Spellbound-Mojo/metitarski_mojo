@@ -689,7 +689,7 @@ def term_compare(arena: TermArena, a: TermId, b: TermId) -> Int:
     return 0
 
 
-def kbo_or_term_gt(arena: TermArena, a: TermId, b: TermId) -> Bool:
+def kbo_or_term_gt(arena: TermArena, a: TermId, b: TermId) raises -> Bool:
     """MetiTarski 2.4 `Poly.sml:55-58` `priority_aux`: KBO with `Term.compare` tie-breaker."""
     if a == b:
         return False
@@ -701,7 +701,7 @@ def kbo_or_term_gt(arena: TermArena, a: TermId, b: TermId) -> Bool:
     return term_compare(arena, a, b) > 0
 
 
-def _horner_priority_gt(arena: TermArena, a: TermId, b: TermId) -> Bool:
+def _horner_priority_gt(arena: TermArena, a: TermId, b: TermId) raises -> Bool:
     """MetiTarski 2.4 `Poly.sml:55-69` `priority`:
     strict total order putting quotients (`SYM_DIV`) above all non-quotient atoms, then KBO with `Term.compare` tie-break.
     """

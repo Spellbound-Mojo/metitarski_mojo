@@ -60,7 +60,7 @@ def _clause_utility(arena: TermArena, lits: List[Literal]) -> Int:
     return n
 
 
-def _has_positive_max_eq(arena: TermArena, cl: Clause, ground_only: Bool = True) -> Bool:
+def _has_positive_max_eq(arena: TermArena, cl: Clause, ground_only: Bool = True) raises -> Bool:
     var sel = select_maximal_literals(arena, cl.lits, ground_only)
     for i in range(len(sel)):
         ref lit = cl.lits[sel[i]]
@@ -1066,7 +1066,7 @@ struct Prover(Movable):
                 c += 1
         return c
 
-    def _pick_split_literal(self, arena: TermArena, lits: List[Literal]) -> Int:
+    def _pick_split_literal(self, arena: TermArena, lits: List[Literal]) raises -> Int:
         """MetiTarski `Active.sml:356` split selection: pick the KBO-smallest special-function `<=` literal."""
         var best = -1
         for i in range(len(lits)):

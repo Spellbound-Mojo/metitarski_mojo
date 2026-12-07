@@ -13,7 +13,7 @@ struct FactorCursor(Movable):
     var sj: Int
     var orientation: Int
 
-    def __init__(out self, arena: TermArena, lits: List[Literal], ground_only: Bool):
+    def __init__(out self, arena: TermArena, lits: List[Literal], ground_only: Bool) raises:
         self.selected = select_maximal_literals(arena, lits, ground_only)
         self.si = 0
         self.sj = 1

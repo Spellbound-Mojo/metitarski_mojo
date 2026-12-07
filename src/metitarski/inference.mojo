@@ -29,7 +29,7 @@ def _split_lits_by_max(
     arena: TermArena,
     lits: List[Literal],
     ground_only: Bool = True,
-) -> Tuple[List[Literal], List[Literal]]:
+) raises -> Tuple[List[Literal], List[Literal]]:
     """Partition `lits` into `(largest_lits, non_largest_lits)` via `select_maximal_literals`."""
     var selected = select_maximal_literals(arena, lits, ground_only)
     var max_lits = List[Literal](capacity=len(selected))

@@ -475,6 +475,16 @@ with full equality symmetry (`l = r` <-> `r = l`, `l != r` <-> `r != l`).
 | `check_literal` | `check_literal(arena: TermArena, lit: Literal, cl_labels: List[Int32], skip_pid: ProofId = NO_PROOF) raises -> Tuple[UInt8, ProofId]` | Check `lit` against active units (ground & non-ground) with `labels_subset`. |
 | `check_literal_cross_level` | `check_literal_cross_level(arena: TermArena, lit: Literal, cl_labels: List[Int32], splits: SplitStack, skip_pid: ProofId = NO_PROOF) raises -> Tuple[UInt8, ProofId, List[Int32]]` | Check `lit` against deeper split-level active units (`not labels_subset(u.labels, cl_labels)`). |
 
+### `kbo_error_message` { #kbo_error_message .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def kbo_error_message(error: KBOFailure) -> String
+```
+
+</div>
+
 ### `sym_weight` { #sym_weight .api-name }
 
 <div class="api-signature" markdown="1">
@@ -534,35 +544,43 @@ def sym_precedence(
 MetiTarski 2.4 `arityPrecedence` (`KnuthBendixOrder.sml:150-155`):
 compare arity first, then symbol name alphabetically (`Name.compare`).
 
+### `kbo_compare_checked` { #kbo_compare_checked .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def kbo_compare_checked(arena: TermArena, t1: TermId, t2: TermId) -> KBOComparisonResult
+```
+
+</div>
+
+Compare two terms with iterative extended KBO.
+
+Ordering results, including `KBO_INCOMPARABLE`, are `Ok`; arithmetic evaluation
+failures are typed `Err` values and never become partial ordering decisions.
+
 ### `kbo_compare` { #kbo_compare .api-name }
 
 <div class="api-signature" markdown="1">
 
 ```mojo
-def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) -> Int
+def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) raises -> Int
 ```
 
 </div>
 
-Iterative extended KBO comparison with Ludwig-Waldmann subterm coefficients
-(`KnuthBendixOrder.sml`).
+Temporary raising adapter; remove after all callers use `kbo_compare_checked`.
 
-Note: Checks the exact per-variable Ludwig-Waldmann condition `coeff(v, a) >= coeff(v, b)`
-for every variable `v` (strictly more faithful to Ludwig & Waldmann's theorem than
-Original's aggregate `coeffsum` approximation).
-
-Returns `KBO_LESS` (-1), `KBO_EQUAL` (0), `KBO_GREATER` (1), or `KBO_INCOMPARABLE` (2).
-
-### `select_maximal_literals` { #select_maximal_literals .api-name }
+### `select_maximal_literals_checked` { #select_maximal_literals_checked .api-name }
 
 <div class="api-signature" markdown="1">
 
 ```mojo
-def select_maximal_literals(
+def select_maximal_literals_checked(
     arena: TermArena,
     lits: List[Literal],
     ground_only: Bool = True,
-) -> List[Int]
+) -> KBOSelectionResult
 ```
 
 </div>
@@ -576,6 +594,22 @@ Unsigned maximal literal selection (`Clause.sml:159-194` `UnsignedLiteralOrder`)
 atoms as `[atom]`, and keeps literals where at least one unpacked term is not strictly
 dominated by any term in the candidate pool.
 
+### `select_maximal_literals` { #select_maximal_literals .api-name }
+
+<div class="api-signature" markdown="1">
+
+```mojo
+def select_maximal_literals(
+    arena: TermArena,
+    lits: List[Literal],
+    ground_only: Bool = True,
+) raises -> List[Int]
+```
+
+</div>
+
+Temporary raising adapter; remove after callers use checked selection.
+
 ## KBO comparison constants { #kbo-comparison-constants }
 
 | Constant | Definition |
@@ -584,3 +618,6 @@ dominated by any term in the candidate pool.
 | `KBO_EQUAL` | `comptime KBO_EQUAL: Int = 0` |
 | `KBO_GREATER` | `comptime KBO_GREATER: Int = 1` |
 | `KBO_INCOMPARABLE` | `comptime KBO_INCOMPARABLE: Int = 2` |
+| `KBOFailure` | `comptime KBOFailure = Choice[KBOError]` |
+| `KBOComparisonResult` | `comptime KBOComparisonResult = Result[Int, KBOFailure]` |
+| `KBOSelectionResult` | `comptime KBOSelectionResult = Result[List[Int], KBOFailure]` |

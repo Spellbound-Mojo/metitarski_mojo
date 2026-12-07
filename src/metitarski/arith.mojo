@@ -29,7 +29,7 @@ from .poly import (
 )
 
 
-def _max_special_atom(arena: TermArena, p: SPoly) -> Optional[TermId]:
+def _max_special_atom(arena: TermArena, p: SPoly) raises -> Optional[TermId]:
     """Find the KBO-maximal special-function atom occurring in `p` (`Poly.sml:55-58`)."""
     var best: Optional[TermId] = None
     for i in range(len(p.terms)):
@@ -115,7 +115,7 @@ def _poly_contains_atom(p: SPoly, atom: TermId) -> Bool:
     return False
 
 
-def _max_div_atom(arena: TermArena, p: SPoly) -> Optional[TermId]:
+def _max_div_atom(arena: TermArena, p: SPoly) raises -> Optional[TermId]:
     """Find the KBO-maximal quotient atom `A / B` occurring in `p` (`Poly.sml:60-69`)."""
     var best: Optional[TermId] = None
     for i in range(len(p.terms)):
@@ -187,7 +187,7 @@ def _try_isolate_quotient(
 
 
 
-def _collect_special_atoms_sorted(arena: TermArena, a: SPoly, b: SPoly, c: SPoly, d: SPoly) -> List[TermId]:
+def _collect_special_atoms_sorted(arena: TermArena, a: SPoly, b: SPoly, c: SPoly, d: SPoly) raises -> List[TermId]:
     """Collect distinct special-function atoms across 4 polynomials, sorted KBO-descending."""
     var seen = Dict[TermId, Bool]()
     var out = List[TermId]()
@@ -1537,7 +1537,7 @@ def equals_split_clause(
     require_skolem: Bool = True,
     skip_piecewise: Bool = True,
     ground_only: Bool = True,
-) -> List[List[Literal]]:
+) raises -> List[List[Literal]]:
     """MetiTarski `Active.sml:117-143` `equals_split_clause`: split a maximal ground positive
     non-algebraic equality `t = u | C` (containing a Skolem constant when `require_skolem=True`)
     into `t <= u | C` and `u <= t | C`.

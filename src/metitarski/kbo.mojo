@@ -5,6 +5,9 @@ and unsigned maximal literal selection (ported faithfully from MetiTarski 2.4
 
 from std.collections import Dict
 from apn_mojo import Integer, Rational
+import fp
+from fp.adt import Cases, Choice, Data, Value
+from fp.data import Result, Ok, Err
 from .term import (
     TermArena, TermId, VarId, SymId, Subst,
     KIND_VAR, KIND_RAT, KIND_APP,
@@ -24,6 +27,44 @@ comptime KBO_EQUAL: Int = 0
 comptime KBO_GREATER: Int = 1
 comptime KBO_INCOMPARABLE: Int = 2
 comptime _KBO_FAST_MULT_CAP: Int = 1_000_000_000_000  # 10^12; switch to exact Integer above this
+
+
+@fieldwise_init
+struct KBOExactEvaluationError(Copyable, Movable):
+    var term: TermId
+    var detail: String
+
+
+@fieldwise_init
+struct KBORationalEvaluationError(Copyable, Movable):
+    var detail: String
+
+
+struct KBOError(Data):
+    comptime Layer[R: Value] = Cases[KBOExactEvaluationError, KBORationalEvaluationError]
+
+
+comptime KBOFailure = Choice[KBOError]
+comptime KBOComparisonResult = Result[Int, KBOFailure]
+comptime KBOSelectionResult = Result[List[Int], KBOFailure]
+
+
+@fieldwise_init
+struct KBOStats(Copyable, Movable):
+    var weight: Integer
+    var var_coeffs: Dict[VarId, Integer]
+
+
+def _exact_error_message(error: KBOExactEvaluationError) -> String:
+    return String("Exact KBO evaluation failed for term ", error.term, ": ", error.detail)
+
+
+def _rational_error_message(error: KBORationalEvaluationError) -> String:
+    return String("Rational KBO evaluation failed: ", error.detail)
+
+
+def kbo_error_message(error: KBOFailure) -> String:
+    return fp.match(error, _exact_error_message, _rational_error_message)
 
 
 def _is_bessel_j(name: String) -> Bool:
@@ -218,54 +259,62 @@ def _kbo_stats_fast(
     return (total_weight, False)
 
 
-def _kbo_stats_exact(
-    arena: TermArena,
-    tid: TermId,
-    mut var_coeffs: Dict[VarId, Integer],
-    sign: Int,
-) -> Integer:
-    """DAG-linear exact arbitrary-precision (`apn_mojo.Integer`) KBO weight & variable coefficients,
-    matching Original's `IntInf` in `O(V + E)` time even on exponentially shared DAGs.
-    """
+def _kbo_stats_exact_native(arena: TermArena, tid: TermId, sign: Int) raises -> KBOStats:
     var total_weight = Integer(0)
+    var var_coeffs = Dict[VarId, Integer]()
+    var topo = _kbo_topo_order(arena, tid)
+    var node_mult = Dict[TermId, Integer]()
+    node_mult[tid] = Integer(1)
+    var sign_int = Integer(sign)
+    var zero = Integer(0)
+    for idx in range(len(topo) - 1, -1, -1):
+        var cur = topo[idx]
+        var mult_opt = node_mult.get(cur)
+        if not mult_opt:
+            continue
+        var mult = mult_opt.take()
+        if mult == zero:
+            continue
+        ref node = arena.nodes[Int(cur)]
+        if node.kind == KIND_VAR:
+            total_weight = total_weight + mult
+            var prev = var_coeffs.get(node.data).or_else(Integer(0))
+            var_coeffs[node.data] = prev + sign_int * mult
+        elif node.kind == KIND_RAT:
+            total_weight = total_weight + mult
+        else:
+            var ar = Int(node.arity)
+            var w = sym_weight(arena, node.sym, ar)
+            total_weight = total_weight + mult * Integer(w)
+            var sc = sym_subterm_coeff(arena, node.sym, ar)
+            var child_mult = mult * Integer(sc) if sc != 1 else mult.copy()
+            var start = Int(node.data)
+            for i in range(ar):
+                var child = arena.arg_pool[start + i]
+                var cm_prev = node_mult.get(child).or_else(Integer(0))
+                node_mult[child] = cm_prev + child_mult
+    return KBOStats(total_weight^, var_coeffs^)
+
+
+def _capture_exact_failure[F: def() raises -> KBOStats](
+    tid: TermId,
+    var operation: F,
+) -> Result[KBOStats, KBOFailure]:
     try:
-        var topo = _kbo_topo_order(arena, tid)
-        var node_mult = Dict[TermId, Integer]()
-        node_mult[tid] = Integer(1)
-        var sign_int = Integer(sign)
-        var zero = Integer(0)
-        for idx in range(len(topo) - 1, -1, -1):
-            var cur = topo[idx]
-            var mult_opt = node_mult.get(cur)
-            if not mult_opt:
-                continue
-            var mult = mult_opt.take()
-            if mult == zero:
-                continue
-            ref node = arena.nodes[Int(cur)]
-            if node.kind == KIND_VAR:
-                total_weight = total_weight + mult
-                var prev = var_coeffs.get(node.data).or_else(Integer(0))
-                var_coeffs[node.data] = prev + sign_int * mult
-            elif node.kind == KIND_RAT:
-                total_weight = total_weight + mult
-            else:
-                var ar = Int(node.arity)
-                var w = sym_weight(arena, node.sym, ar)
-                total_weight = total_weight + mult * Integer(w)
-                var sc = sym_subterm_coeff(arena, node.sym, ar)
-                var child_mult = mult * Integer(sc) if sc != 1 else mult.copy()
-                var start = Int(node.data)
-                for i in range(ar):
-                    var child = arena.arg_pool[start + i]
-                    var cm_prev = node_mult.get(child).or_else(Integer(0))
-                    node_mult[child] = cm_prev + child_mult
-    except:
-        pass
-    return total_weight^
+        return Ok(operation())
+    except error:
+        var failure: KBOFailure = KBOExactEvaluationError(tid, String(error))
+        return Err(failure^)
 
 
-def _rat_wf_gt(ra: Rational, rb: Rational) -> Bool:
+def _kbo_stats_exact(arena: TermArena, tid: TermId, sign: Int) -> Result[KBOStats, KBOFailure]:
+    """Return complete exact statistics or a typed failure, never a partial value."""
+    def operation() raises {imm arena, imm tid, imm sign} -> KBOStats:
+        return _kbo_stats_exact_native(arena, tid, sign)
+    return _capture_exact_failure(tid, operation)
+
+
+def _rat_wf_gt(ra: Rational, rb: Rational) -> Result[Bool, KBOFailure]:
     """Well-founded strict total order on `Q` for equal-weight `KIND_RAT` KBO ties.
 
     Orders rationals by `(abs(num) + den, den, abs(num), is_neg)` with unique minimum `0 = 0/1`,
@@ -283,25 +332,22 @@ def _rat_wf_gt(ra: Rational, rb: Rational) -> Bool:
         var sum_a = abs_na + da
         var sum_b = abs_nb + db
         if sum_a != sum_b:
-            return sum_a > sum_b
+            return Ok(sum_a > sum_b)
         if da != db:
-            return da > db
+            return Ok(da > db)
         if abs_na != abs_nb:
-            return abs_na > abs_nb
-        return neg_a and not neg_b
-    except:
-        return False
+            return Ok(abs_na > abs_nb)
+        return Ok(neg_a and not neg_b)
+    except error:
+        var failure: KBOFailure = KBORationalEvaluationError(String(error))
+        return Err(failure^)
 
 
-def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) -> Int:
-    """Iterative extended KBO comparison with Ludwig-Waldmann subterm coefficients
-    (`KnuthBendixOrder.sml`).
+def kbo_compare_checked(arena: TermArena, t1: TermId, t2: TermId) -> KBOComparisonResult:
+    """Compare two terms with iterative extended KBO.
 
-    Note: Checks the exact per-variable Ludwig-Waldmann condition `coeff(v, a) >= coeff(v, b)`
-    for every variable `v` (strictly more faithful to Ludwig & Waldmann's theorem than
-    Original's aggregate `coeffsum` approximation).
-
-    Returns `KBO_LESS` (-1), `KBO_EQUAL` (0), `KBO_GREATER` (1), or `KBO_INCOMPARABLE` (2).
+    Ordering results, including `KBO_INCOMPARABLE`, are `Ok`; arithmetic evaluation
+    failures are typed `Err` values and never become partial ordering decisions.
     """
     var stack: List[Tuple[TermId, TermId]] = [(t1, t2)]
     var allow_gt = True
@@ -314,19 +360,18 @@ def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) -> Int:
             continue
         var ka = arena.nodes[Int(a)].kind
         var kb = arena.nodes[Int(b)].kind
-        # Variable checks: a > v iff v occurs in a.
         if ka == KIND_VAR and kb == KIND_VAR:
-            return KBO_INCOMPARABLE
+            return Ok(KBO_INCOMPARABLE)
         if ka == KIND_VAR:
             var empty = Subst()
             if allow_lt and arena.occurs(arena.nodes[Int(a)].data, b, empty):
-                return KBO_LESS
-            return KBO_INCOMPARABLE
+                return Ok(KBO_LESS)
+            return Ok(KBO_INCOMPARABLE)
         if kb == KIND_VAR:
             var empty = Subst()
             if allow_gt and arena.occurs(arena.nodes[Int(b)].data, a, empty):
-                return KBO_GREATER
-            return KBO_INCOMPARABLE
+                return Ok(KBO_GREATER)
+            return Ok(KBO_INCOMPARABLE)
 
         var coeffs = Dict[VarId, Int]()
         var ra_fast = _kbo_stats_fast(arena, a, coeffs, 1)
@@ -334,7 +379,7 @@ def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) -> Int:
 
         var can_gt = True
         var can_lt = True
-        var wt_cmp = 0  # -1 if wa < wb, 0 if equal, 1 if wa > wb
+        var wt_cmp = 0
         if not ra_fast[1] and not rb_fast[1]:
             for entry in coeffs.items():
                 var diff = entry.value
@@ -347,53 +392,67 @@ def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) -> Int:
             elif ra_fast[0] < rb_fast[0]:
                 wt_cmp = -1
         else:
-            var exact_coeffs = Dict[VarId, Integer]()
-            var wa_ex = _kbo_stats_exact(arena, a, exact_coeffs, 1)
-            var wb_ex = _kbo_stats_exact(arena, b, exact_coeffs, -1)
+            var left_result = _kbo_stats_exact(arena, a, 1)
+            if left_result.is_err():
+                return Err(left_result.get[1]().value.copy())
+            var right_result = _kbo_stats_exact(arena, b, -1)
+            if right_result.is_err():
+                return Err(right_result.get[1]().value.copy())
+            ref left = left_result.get[0]().value
+            ref right = right_result.get[0]().value
+            var exact_coeffs = left.var_coeffs.copy()
+            try:
+                for entry in right.var_coeffs.items():
+                    var previous = exact_coeffs.get(entry.key).or_else(Integer(0))
+                    exact_coeffs[entry.key] = previous + entry.value
+            except error:
+                var failure: KBOFailure = KBOExactEvaluationError(a, String(error))
+                return Err(failure^)
             var zero = Integer(0)
             for entry in exact_coeffs.items():
                 if entry.value < zero:
                     can_gt = False
                 elif entry.value > zero:
                     can_lt = False
-            if wa_ex > wb_ex:
+            if left.weight > right.weight:
                 wt_cmp = 1
-            elif wa_ex < wb_ex:
+            elif left.weight < right.weight:
                 wt_cmp = -1
 
         allow_gt = allow_gt and can_gt
         allow_lt = allow_lt and can_lt
         if not allow_gt and not allow_lt:
-            return KBO_INCOMPARABLE
+            return Ok(KBO_INCOMPARABLE)
 
         if wt_cmp > 0:
-            return KBO_GREATER if allow_gt else KBO_INCOMPARABLE
+            return Ok(KBO_GREATER if allow_gt else KBO_INCOMPARABLE)
         if wt_cmp < 0:
-            return KBO_LESS if allow_lt else KBO_INCOMPARABLE
+            return Ok(KBO_LESS if allow_lt else KBO_INCOMPARABLE)
 
-        # Equal weight: compare heads / rationals (`KnuthBendixOrder.sml:205-215`, well-founded on Q).
         if ka == KIND_RAT and kb == KIND_RAT:
             var ra = arena.rat_value(a)
             var rb = arena.rat_value(b)
             if ra == rb:
                 continue
-            if _rat_wf_gt(ra, rb):
-                return KBO_GREATER if allow_gt else KBO_INCOMPARABLE
-            return KBO_LESS if allow_lt else KBO_INCOMPARABLE
+            var greater = _rat_wf_gt(ra, rb)
+            if greater.is_err():
+                return Err(greater.get[1]().value.copy())
+            if greater.get[0]().value:
+                return Ok(KBO_GREATER if allow_gt else KBO_INCOMPARABLE)
+            return Ok(KBO_LESS if allow_lt else KBO_INCOMPARABLE)
         if ka == KIND_RAT:
-            return KBO_LESS if allow_lt else KBO_INCOMPARABLE
+            return Ok(KBO_LESS if allow_lt else KBO_INCOMPARABLE)
         if kb == KIND_RAT:
-            return KBO_GREATER if allow_gt else KBO_INCOMPARABLE
+            return Ok(KBO_GREATER if allow_gt else KBO_INCOMPARABLE)
 
         ref na = arena.nodes[Int(a)]
         ref nb = arena.nodes[Int(b)]
         var pcmp = sym_precedence(arena, na.sym, nb.sym, Int(na.arity), Int(nb.arity))
         if pcmp > 0:
-            return KBO_GREATER if allow_gt else KBO_INCOMPARABLE
+            return Ok(KBO_GREATER if allow_gt else KBO_INCOMPARABLE)
         if pcmp < 0:
-            return KBO_LESS if allow_lt else KBO_INCOMPARABLE
+            return Ok(KBO_LESS if allow_lt else KBO_INCOMPARABLE)
 
-        # Same head & arity: lexicographic comparison on first differing child.
         var sa = Int(na.data)
         var sb = Int(nb.data)
         var pushed = False
@@ -406,7 +465,15 @@ def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) -> Int:
                 break
         if not pushed:
             continue
-    return KBO_EQUAL
+    return Ok(KBO_EQUAL)
+
+
+def kbo_compare(arena: TermArena, t1: TermId, t2: TermId) raises -> Int:
+    """Temporary raising adapter; remove after all callers use `kbo_compare_checked`."""
+    try:
+        return kbo_compare_checked(arena, t1, t2).raise_on_err()
+    except error:
+        raise Error(kbo_error_message(error))
 
 
 def _is_label_literal(arena: TermArena, lit: Literal) -> Bool:
@@ -430,7 +497,7 @@ def _atom_to_terms(arena: TermArena, atom: TermId) -> List[TermId]:
     return out^
 
 
-def _not_strictly_less_any(arena: TermArena, xs: List[TermId], ys: List[TermId]) -> Bool:
+def _not_strictly_less_any(arena: TermArena, xs: List[TermId], ys: List[TermId]) -> Result[Bool, KBOFailure]:
     """MetiTarski 2.4 `Clause.sml:168-173` `notStrictlyLess`:
     True iff NOT every `x in xs` has some `y in ys` with `x < y` under KBO.
     """
@@ -438,19 +505,22 @@ def _not_strictly_less_any(arena: TermArena, xs: List[TermId], ys: List[TermId])
         var x = xs[xi]
         var has_strictly_larger = False
         for yi in range(len(ys)):
-            if kbo_compare(arena, x, ys[yi]) == KBO_LESS:
+            var comparison = kbo_compare_checked(arena, x, ys[yi])
+            if comparison.is_err():
+                return Err(comparison.get[1]().value.copy())
+            if comparison.get[0]().value == KBO_LESS:
                 has_strictly_larger = True
                 break
         if not has_strictly_larger:
-            return True
-    return False
+            return Ok(True)
+    return Ok(False)
 
 
-def select_maximal_literals(
+def select_maximal_literals_checked(
     arena: TermArena,
     lits: List[Literal],
     ground_only: Bool = True,
-) -> List[Int]:
+) -> KBOSelectionResult:
     """Unsigned maximal literal selection (`Clause.sml:159-194` `UnsignedLiteralOrder`).
 
     - Ignores algebraic literals (ground when `ground_only=True`, all pure-poly when
@@ -463,10 +533,10 @@ def select_maximal_literals(
     var n = len(lits)
     var selected = List[Int]()
     if n == 0:
-        return selected^
+        return Ok(selected^)
     if n == 1:
         selected.append(0)
-        return selected^
+        return Ok(selected^)
 
     # Check if any negated 0-ary split label exists (`Clause.sml:186-192`).
     var neg_label_idxs = List[Int]()
@@ -480,11 +550,14 @@ def select_maximal_literals(
             var idx = neg_label_idxs[k]
             var single = List[TermId](capacity=1)
             single.append(lits[idx].atom)
-            if _not_strictly_less_any(arena, single, neg_label_terms):
+            var maximal = _not_strictly_less_any(arena, single, neg_label_terms)
+            if maximal.is_err():
+                return Err(maximal.get[1]().value.copy())
+            if maximal.get[0]().value:
                 selected.append(idx)
         if len(selected) == 0:
             selected.append(neg_label_idxs[0])
-        return selected^
+        return Ok(selected^)
 
     # Ignore algebraic literals unless ALL non-label literals are algebraic (`Clause.sml:182-183`).
     var has_non_alg_non_label = False
@@ -498,7 +571,7 @@ def select_maximal_literals(
             cands.append(i)
     if len(cands) == 1:
         selected.append(cands[0])
-        return selected^
+        return Ok(selected^)
 
     # Collect `tms = concat(atomToTerms(l) for l in cands)` (`Clause.sml:184-185`).
     var tms = List[TermId](capacity=len(cands) * 2)
@@ -510,8 +583,23 @@ def select_maximal_literals(
     for ci in range(len(cands)):
         var idx = cands[ci]
         var xs = _atom_to_terms(arena, lits[idx].atom)
-        if _not_strictly_less_any(arena, xs, tms):
+        var maximal = _not_strictly_less_any(arena, xs, tms)
+        if maximal.is_err():
+            return Err(maximal.get[1]().value.copy())
+        if maximal.get[0]().value:
             selected.append(idx)
     if len(selected) == 0:
         selected.append(cands[0])
-    return selected^
+    return Ok(selected^)
+
+
+def select_maximal_literals(
+    arena: TermArena,
+    lits: List[Literal],
+    ground_only: Bool = True,
+) raises -> List[Int]:
+    """Temporary raising adapter; remove after callers use checked selection."""
+    try:
+        return select_maximal_literals_checked(arena, lits, ground_only).raise_on_err()
+    except error:
+        raise Error(kbo_error_message(error))

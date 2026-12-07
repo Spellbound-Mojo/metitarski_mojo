@@ -452,6 +452,9 @@ FIELD_DOCS: dict[tuple[str, str], str] = {
 
 STRUCT_DOCS: dict[str, str] = {
     "ProverConfig": "Tuning options for `Prover` (clause limits, RCF timeouts, axiom tier, splitting, and counterexample search).",
+    "KBOExactEvaluationError": "Exact arbitrary-precision KBO statistics could not be completed; carries the term and native diagnostic without exposing partial statistics.",
+    "KBORationalEvaluationError": "The well-founded rational comparison could not be evaluated; never treated as an ordinary ordering result.",
+    "KBOError": "Closed set of checked KBO evaluation failures.",
     "ValidatedProverConfig": "A configuration marker checked by `validate_prover_config`; `Prover` and `Solver` revalidate it because Mojo cannot make the direct constructor package-private.",
     "ConfigInvalidLimit": "An integer configuration limit below its permitted minimum.",
     "ConfigInvalidAxiomTier": "An axiom tier other than the supported values `0` and `1`.",
