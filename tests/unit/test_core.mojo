@@ -9,7 +9,8 @@ from metitarski import (
     SYM_ADD, SYM_SUB, SYM_MUL, SYM_DIV, SYM_POW, SYM_LE, SYM_EQ,
     SYM_EXP, SYM_LN, SYM_SIN, SYM_COS, SYM_ARCTAN,
     kbo_compare, KBO_GREATER, KBO_LESS, KBO_EQUAL, select_maximal_literals,
-    simplify_clause_arith, product_split_clause, clause_subsumes,
+    simplify_clause_arith, simplify_clause_arith_checked,
+    product_split_clause, product_split_clause_checked, clause_subsumes,
 )
 
 
@@ -73,6 +74,28 @@ def test_checked_kbo_results() raises:
     assert_true("Exact KBO evaluation failed" in message)
     assert_true("injected exact failure" in message)
     assert_true("term 7" in message)
+
+
+def test_checked_arithmetic_results() raises:
+    var a = TermArena()
+    var x = a.fresh_skolem("x")
+    var ln_x = a.mk_unary(SYM_LN, x)
+    var lhs = a.mk_binary(SYM_MUL, a.mk_int(-2), ln_x)
+    var lit = Literal(False, a.mk_binary(SYM_LE, lhs, a.mk_int(4)))
+    var simplified = simplify_clause_arith_checked(a, [lit])
+    assert_true(simplified.is_ok())
+    if case .Some(lits) = simplified.get[0]().value:
+        assert_equal(len(lits), 1)
+    else:
+        assert_true(False)
+
+    var y = a.fresh_skolem("y")
+    var z = a.fresh_skolem("z")
+    var product = a.mk_binary(SYM_MUL, a.mk_unary(SYM_EXP, x), y)
+    var product_lit = Literal(False, a.mk_binary(SYM_LE, product, z))
+    var splits = product_split_clause_checked(a, [product_lit])
+    assert_true(splits.is_ok())
+    assert_equal(len(splits.get[0]().value), 3)
 
 
 def test_arith_isolation_and_scalar_guards() raises:

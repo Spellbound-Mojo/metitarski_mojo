@@ -7,6 +7,7 @@ All operations are strictly iterative (zero recursion).
 """
 
 from std.collections import Dict
+from fp.data import Result, Ok, Err
 from apn_mojo import Integer, Rational
 from .term import (
     TermArena, TermId, SymId,
@@ -18,7 +19,7 @@ from .term import (
     SYM_SQRT, SYM_CBRT, SYM_ABS, SYM_MIN, SYM_MAX, SYM_PI,
     is_special_sym,
 )
-from .kbo import kbo_compare, KBO_GREATER, KBO_LESS
+from .kbo import kbo_compare_checked, kbo_error_message, KBO_GREATER, KBO_LESS, KBOFailure
 
 
 @fieldwise_init
@@ -689,29 +690,46 @@ def term_compare(arena: TermArena, a: TermId, b: TermId) -> Int:
     return 0
 
 
-def kbo_or_term_gt(arena: TermArena, a: TermId, b: TermId) raises -> Bool:
-    """MetiTarski 2.4 `Poly.sml:55-58` `priority_aux`: KBO with `Term.compare` tie-breaker."""
+def kbo_or_term_gt_checked(arena: TermArena, a: TermId, b: TermId) -> Result[Bool, KBOFailure]:
+    """KBO with `Term.compare` tie-breaking and checked arithmetic evaluation."""
     if a == b:
-        return False
-    var cmp = kbo_compare(arena, a, b)
+        return Ok(False)
+    var comparison = kbo_compare_checked(arena, a, b)
+    if comparison.is_err():
+        return Err(comparison.get[1]().value.copy())
+    var cmp = comparison.get[0]().value
     if cmp == KBO_GREATER:
-        return True
+        return Ok(True)
     if cmp == KBO_LESS:
-        return False
-    return term_compare(arena, a, b) > 0
+        return Ok(False)
+    return Ok(term_compare(arena, a, b) > 0)
 
 
-def _horner_priority_gt(arena: TermArena, a: TermId, b: TermId) raises -> Bool:
-    """MetiTarski 2.4 `Poly.sml:55-69` `priority`:
-    strict total order putting quotients (`SYM_DIV`) above all non-quotient atoms, then KBO with `Term.compare` tie-break.
-    """
+def kbo_or_term_gt(arena: TermArena, a: TermId, b: TermId) raises -> Bool:
+    """Temporary raising adapter; remove after arithmetic callers migrate."""
+    try:
+        return kbo_or_term_gt_checked(arena, a, b).raise_on_err()
+    except error:
+        raise Error(kbo_error_message(error))
+
+
+def _horner_priority_gt_checked(arena: TermArena, a: TermId, b: TermId) -> Result[Bool, KBOFailure]:
+    """Checked Horner priority with quotient dominance and KBO tie-breaking."""
     if a == b:
-        return False
+        return Ok(False)
     var a_div = arena.is_app(a) and arena.nodes[Int(a)].sym == SYM_DIV and Int(arena.nodes[Int(a)].arity) == 2
     var b_div = arena.is_app(b) and arena.nodes[Int(b)].sym == SYM_DIV and Int(arena.nodes[Int(b)].arity) == 2
     if a_div != b_div:
-        return a_div
-    return kbo_or_term_gt(arena, a, b)
+        return Ok(a_div)
+    return kbo_or_term_gt_checked(arena, a, b)
+
+
+def _horner_priority_gt(arena: TermArena, a: TermId, b: TermId) raises -> Bool:
+    """Temporary raising adapter for Horner priority tests and legacy callers."""
+    try:
+        return _horner_priority_gt_checked(arena, a, b).raise_on_err()
+    except error:
+        raise Error(kbo_error_message(error))
 
 
 def _spoly_split_by_atom(p: SPoly, atom: TermId) -> Tuple[SPoly, SPoly]:

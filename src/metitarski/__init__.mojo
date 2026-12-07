@@ -24,8 +24,12 @@ from .kbo import (
 )
 from .arith import (
     SPoly, RFrac, lower_rfrac, spoly_to_term,
-    simplify_literal_arith, simplify_clause_arith, is_arith_tautology,
-    product_split_clause, equals_split_clause, square_split_clause,
+    simplify_literal_arith, simplify_literal_arith_checked,
+    simplify_clause_arith, simplify_clause_arith_checked, is_arith_tautology,
+    product_split_clause, product_split_clause_checked,
+    equals_split_clause, equals_split_clause_checked,
+    square_split_clause, square_split_clause_checked,
+    quotient_zero_split_clause_checked,
 )
 from .rcf import RCFEngine, RCFStats, RCF_SAT, RCF_UNSAT, RCF_UNKNOWN
 from .waiting import WaitingQueue, clause_priority_weight

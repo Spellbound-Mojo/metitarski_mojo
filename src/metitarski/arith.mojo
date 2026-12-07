@@ -6,6 +6,7 @@ lives in `poly.mojo` and is re-exported here for backward compatibility.
 """
 
 from std.collections import Dict
+from fp.data import Result, Ok, Err
 from apn_mojo import Integer, Rational
 from .term import (
     TermArena, TermId, SymId,
@@ -18,18 +19,18 @@ from .term import (
     is_special_sym,
 )
 from .clause import Literal, Clause, sort_and_dedup_lits, simplify_clause_eq_rules
-from .kbo import kbo_compare, KBO_GREATER, select_maximal_literals
+from .kbo import kbo_compare_checked, KBO_GREATER, select_maximal_literals_checked, kbo_error_message, KBOFailure
 from .poly import (
     MonoFactor, Monomial, SPolyTerm, SPoly, RFrac,
     spoly_add, spoly_neg, spoly_sub, spoly_scale, spoly_mul, spoly_pow,
     spoly_to_term, lower_rfrac,
     mono_lt, spoly_is_strictly_pos, spoly_is_nonneg,
     strip_strictly_pos_factors, merge_guards, rfrac_to_term,
-    kbo_or_term_gt,
+    kbo_or_term_gt_checked,
 )
 
 
-def _max_special_atom(arena: TermArena, p: SPoly) raises -> Optional[TermId]:
+def _max_special_atom(arena: TermArena, p: SPoly) -> Result[Optional[TermId], KBOFailure]:
     """Find the KBO-maximal special-function atom occurring in `p` (`Poly.sml:55-58`)."""
     var best: Optional[TermId] = None
     for i in range(len(p.terms)):
@@ -41,11 +42,14 @@ def _max_special_atom(arena: TermArena, p: SPoly) raises -> Optional[TermId]:
             if not is_special_sym(arena.nodes[Int(atom)].sym, Int(arena.nodes[Int(atom)].arity)):
                 continue
             if case .Some(cur_best) = best:
-                if kbo_or_term_gt(arena, atom, cur_best):
+                var greater = kbo_or_term_gt_checked(arena, atom, cur_best)
+                if greater.is_err():
+                    return Err(greater.get[1]().value.copy())
+                if greater.get[0]().value:
                     best = atom
             else:
                 best = atom
-    return best
+    return Ok(best)
 
 
 def _extract_linear_in_atom(p: SPoly, atom: TermId) raises -> Optional[Tuple[SPoly, SPoly]]:
@@ -115,7 +119,7 @@ def _poly_contains_atom(p: SPoly, atom: TermId) -> Bool:
     return False
 
 
-def _max_div_atom(arena: TermArena, p: SPoly) raises -> Optional[TermId]:
+def _max_div_atom(arena: TermArena, p: SPoly) -> Result[Optional[TermId], KBOFailure]:
     """Find the KBO-maximal quotient atom `A / B` occurring in `p` (`Poly.sml:60-69`)."""
     var best: Optional[TermId] = None
     for i in range(len(p.terms)):
@@ -127,11 +131,14 @@ def _max_div_atom(arena: TermArena, p: SPoly) raises -> Optional[TermId]:
             if arena.nodes[Int(atom)].sym != SYM_DIV or Int(arena.nodes[Int(atom)].arity) != 2:
                 continue
             if case .Some(cur_best) = best:
-                if kbo_or_term_gt(arena, atom, cur_best):
+                var greater = kbo_or_term_gt_checked(arena, atom, cur_best)
+                if greater.is_err():
+                    return Err(greater.get[1]().value.copy())
+                if greater.get[0]().value:
                     best = atom
             else:
                 best = atom
-    return best
+    return Ok(best)
 
 
 def _try_isolate_quotient(
@@ -139,55 +146,48 @@ def _try_isolate_quotient(
     sym: SymId,
     negated: Bool,
     diff_term: TermId,
-) raises -> Optional[Tuple[Literal, List[TermId]]]:
-    """MetiTarski `Poly.sml:60-158` quotient-preserving Horner isolation:
-    when a literal has distinct quotients or a special function inside a denominator,
-    isolate the KBO-maximal quotient `A / B <= R` (or `R <= A / B`) without cross-multiplying.
-    """
+) raises -> Result[Optional[Tuple[Literal, List[TermId]]], KBOFailure]:
+    """Isolate the KBO-maximal quotient without cross-multiplying, preserving checked failures."""
     var rf_opt = lower_rfrac(arena, diff_term, keep_nonconst_div_atomic=True)
     if not rf_opt:
-        return None
+        return Ok(Optional[Tuple[Literal, List[TermId]]]())
     var rf = rf_opt.take()
     if not rf.den.is_const() or rf.den.const_val().sign() == 0:
-        return None
+        return Ok(Optional[Tuple[Literal, List[TermId]]]())
     var poly = spoly_scale(rf.num, Rational(1) / rf.den.const_val())
-    var max_q = _max_div_atom(arena, poly)
-    if not max_q:
-        return None
-    var q_atom = max_q.value()
-    var lin = _extract_linear_in_atom(poly, q_atom)
-    if not lin:
-        return None
-    var pair = lin.take()
-    var c_poly = pair[0].copy()
-    var rest = pair[1].copy()
-    if not c_poly.is_const() or c_poly.const_val().sign() == 0 or rest.is_zero():
-        return None
-
-    # Only preserve quotient isolation when a special function is involved (avoids multiplying
-    # denominators containing special functions or mixing special functions into cross-products,
-    # while allowing pure-algebraic `A/B <= C/D` quotients to combine and cancel via `lower_rfrac`).
-    var q_den = arena.arg(q_atom, 1)
-    var beneficial = (
-        arena.has_special(q_den)
-        or Bool(_max_special_atom(arena, rest))
-    )
-    if not beneficial:
-        return None
-
-    var cv = c_poly.const_val()
-    var rhs_poly = spoly_scale(spoly_neg(rest), Rational(1) / cv)
-    var rhs_t = spoly_to_term(arena, rhs_poly)
-    var out_lit: Literal
-    if sym == SYM_EQ or cv.sign() > 0:
-        out_lit = Literal(negated, arena.mk_binary(sym, q_atom, rhs_t))
-    else:
-        out_lit = Literal(negated, arena.mk_binary(SYM_LE, rhs_t, q_atom))
-    return (out_lit, rf.guards.copy())
+    var max_q_result = _max_div_atom(arena, poly)
+    if max_q_result.is_err():
+        return Err(max_q_result.get[1]().value.copy())
+    if case .Some(q_atom) = max_q_result.get[0]().value:
+        var lin = _extract_linear_in_atom(poly, q_atom)
+        if not lin:
+            return Ok(Optional[Tuple[Literal, List[TermId]]]())
+        var pair = lin.take()
+        var c_poly = pair[0].copy()
+        var rest = pair[1].copy()
+        if not c_poly.is_const() or c_poly.const_val().sign() == 0 or rest.is_zero():
+            return Ok(Optional[Tuple[Literal, List[TermId]]]())
+        var q_den = arena.arg(q_atom, 1)
+        var max_special = _max_special_atom(arena, rest)
+        if max_special.is_err():
+            return Err(max_special.get[1]().value.copy())
+        var beneficial = arena.has_special(q_den) or Bool(max_special.get[0]().value)
+        if not beneficial:
+            return Ok(Optional[Tuple[Literal, List[TermId]]]())
+        var cv = c_poly.const_val()
+        var rhs_poly = spoly_scale(spoly_neg(rest), Rational(1) / cv)
+        var rhs_t = spoly_to_term(arena, rhs_poly)
+        var out_lit: Literal
+        if sym == SYM_EQ or cv.sign() > 0:
+            out_lit = Literal(negated, arena.mk_binary(sym, q_atom, rhs_t))
+        else:
+            out_lit = Literal(negated, arena.mk_binary(SYM_LE, rhs_t, q_atom))
+        return Ok(Optional[Tuple[Literal, List[TermId]]]((out_lit, rf.guards.copy())))
+    return Ok(Optional[Tuple[Literal, List[TermId]]]())
 
 
 
-def _collect_special_atoms_sorted(arena: TermArena, a: SPoly, b: SPoly, c: SPoly, d: SPoly) raises -> List[TermId]:
+def _collect_special_atoms_sorted(arena: TermArena, a: SPoly, b: SPoly, c: SPoly, d: SPoly) -> Result[List[TermId], KBOFailure]:
     """Collect distinct special-function atoms across 4 polynomials, sorted KBO-descending."""
     var seen = Dict[TermId, Bool]()
     var out = List[TermId]()
@@ -207,11 +207,16 @@ def _collect_special_atoms_sorted(arena: TermArena, a: SPoly, b: SPoly, c: SPoly
     for i in range(1, len(out)):
         var key = out[i]
         var j = i - 1
-        while j >= 0 and kbo_or_term_gt(arena, key, out[j]):
+        while j >= 0:
+            var greater = kbo_or_term_gt_checked(arena, key, out[j])
+            if greater.is_err():
+                return Err(greater.get[1]().value.copy())
+            if not greater.get[0]().value:
+                break
             out[j + 1] = out[j]
             j -= 1
         out[j + 1] = key
-    return out^
+    return Ok(out^)
 
 
 def _try_isolate_one_special(
@@ -338,15 +343,12 @@ def _try_isolate_special(
     rf_l: RFrac,
     rf_r: RFrac,
     max_terms: Int = 512,
-) raises -> Optional[Literal]:
-    """Isolate the KBO-largest linearly-isolatable special function `sf` as `sf <= R` or `R <= sf`
-    without destroying an existing rational-function RHS/LHS denominator (`Poly.sml:441`).
-
-    When both denominators are constant, only the Horner-dominant special function `cands[0]`
-    may be isolated here; if `deg(cands[0]) >= 2`, we return `None` so `_extract_horner_in_atom`
-    isolates `cands[0]` outermost rather than pre-empting it with a smaller special function.
-    """
-    var cands = _collect_special_atoms_sorted(arena, rf_l.num, rf_l.den, rf_r.num, rf_r.den)
+) raises -> Result[Optional[Literal], KBOFailure]:
+    """Isolate the KBO-largest linearly-isolatable special function with checked ordering."""
+    var candidates = _collect_special_atoms_sorted(arena, rf_l.num, rf_l.den, rf_r.num, rf_r.den)
+    if candidates.is_err():
+        return Err(candidates.get[1]().value.copy())
+    ref cands = candidates.get[0]().value
     var both_const_den = rf_l.den.is_const() and rf_r.den.is_const()
     for ci in range(len(cands)):
         var res = _try_isolate_one_special(
@@ -355,10 +357,10 @@ def _try_isolate_special(
             max_terms=max_terms,
         )
         if res:
-            return res.take()
+            return Ok(Optional[Literal](res.take()))
         if both_const_den:
             break
-    return None
+    return Ok(Optional[Literal]())
 
 
 def _normalize_coeff_scale(p: SPoly) raises -> SPoly:
@@ -607,11 +609,11 @@ def _simplify_literal_arith_once(
     lit: Literal,
     mut extra: List[Literal],
     ground_only: Bool,
-) raises -> Tuple[UInt8, Literal]:
+) raises -> Result[Tuple[UInt8, Literal], KBOFailure]:
     """Single non-recursive pass of literal arithmetic simplification (`Poly.sml:539-572`)."""
     var atom = lit.atom
     if not arena.is_app(atom):
-        return (LIT_KEEP, lit.copy())
+        return Ok((LIT_KEEP, lit.copy()))
     var sym = arena.nodes[Int(atom)].sym
     var ar = Int(arena.nodes[Int(atom)].arity)
 
@@ -620,16 +622,16 @@ def _simplify_literal_arith_once(
         var sname = arena.sym_names[Int(sym)]
         if sname == "$real":
             if arena.has_div(arena.arg(atom, 0)):
-                return (LIT_KEEP, lit.copy())
-            return (LIT_FALSE if lit.negated else LIT_TRUE, lit.copy())
+                return Ok((LIT_KEEP, lit.copy()))
+            return Ok((LIT_FALSE if lit.negated else LIT_TRUE, lit.copy()))
         if sname == "$rat":
             var orig_a0 = arena.arg(atom, 0)
             var a0 = _simp_term_independent(arena, orig_a0, extra)
             if arena.is_rat(a0):
-                return (LIT_FALSE if lit.negated else LIT_TRUE, lit.copy())
+                return Ok((LIT_FALSE if lit.negated else LIT_TRUE, lit.copy()))
             if a0 != orig_a0:
-                return (LIT_KEEP, Literal(lit.negated, arena.mk_unary(sym, a0)))
-            return (LIT_KEEP, lit.copy())
+                return Ok((LIT_KEEP, Literal(lit.negated, arena.mk_unary(sym, a0))))
+            return Ok((LIT_KEEP, lit.copy()))
         if sname == "$int":
             var orig_a0 = arena.arg(atom, 0)
             var a0 = _simp_term_independent(arena, orig_a0, extra)
@@ -637,10 +639,10 @@ def _simplify_literal_arith_once(
                 var holds = (arena.rat_value(a0).denominator() == Integer(1))
                 if lit.negated:
                     holds = not holds
-                return (LIT_TRUE if holds else LIT_FALSE, lit.copy())
+                return Ok((LIT_TRUE if holds else LIT_FALSE, lit.copy()))
             if a0 != orig_a0:
-                return (LIT_KEEP, Literal(lit.negated, arena.mk_unary(sym, a0)))
-            return (LIT_KEEP, lit.copy())
+                return Ok((LIT_KEEP, Literal(lit.negated, arena.mk_unary(sym, a0))))
+            return Ok((LIT_KEEP, lit.copy()))
 
     # Concrete lgen elimination: lgen(0, X, Y) <=> X <= Y; lgen(1, X, Y) <=> ~(Y <= X).
     if sym == SYM_LGEN and ar == 3:
@@ -650,10 +652,10 @@ def _simplify_literal_arith_once(
             var x = arena.arg(atom, 1)
             var y = arena.arg(atom, 2)
             if rv == Rational(0):
-                return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, x, y)))
+                return Ok((LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, x, y))))
             elif rv == Rational(1):
-                return (LIT_KEEP, Literal(not lit.negated, arena.mk_binary(SYM_LE, y, x)))
-        return (LIT_KEEP, lit.copy())
+                return Ok((LIT_KEEP, Literal(not lit.negated, arena.mk_binary(SYM_LE, y, x))))
+        return Ok((LIT_KEEP, lit.copy()))
 
     if sym != SYM_LE and sym != SYM_EQ:
         # MetiTarski `Poly.sml:533-534, 557`: simplify polynomial arguments of other predicates
@@ -668,13 +670,13 @@ def _simplify_literal_arith_once(
                     changed = True
                 new_args.append(new_a)
             if changed:
-                return (LIT_KEEP, Literal(lit.negated, arena.mk_app(sym, new_args)))
-        return (LIT_KEEP, lit.copy())
+                return Ok((LIT_KEEP, Literal(lit.negated, arena.mk_app(sym, new_args))))
+        return Ok((LIT_KEEP, lit.copy()))
 
     # Fast MetiTarski `simp_rel_zero` pass (`exp(t) <= 0`, `ln(t) = 0`, `sqrt(t) >= 0`, `t*r <= 0`, ...).
     var z_simp = _simp_rel_zero(arena, lit, extra)
     if case .Some(zr) = z_simp:
-        return (zr[0], zr[1])
+        return Ok((zr[0], zr[1]))
 
     var lhs = arena.arg(atom, 0)
     var rhs = arena.arg(atom, 1)
@@ -690,7 +692,7 @@ def _simplify_literal_arith_once(
             var holds = (rl <= rr) if sym == SYM_LE else (rl == rr)
             if lit.negated:
                 holds = not holds
-            return (LIT_TRUE if holds else LIT_FALSE, lit.copy())
+            return Ok((LIT_TRUE if holds else LIT_FALSE, lit.copy()))
         # MetiTarski `Poly.sml:367`: flip `(-s) <= (-t)` -> `t <= s` and `(-s) = (-t)` -> `t = s`.
         if (arena.is_app(nl) and arena.nodes[Int(nl)].sym == SYM_NEG and Int(arena.nodes[Int(nl)].arity) == 1
                 and arena.is_app(nr) and arena.nodes[Int(nr)].sym == SYM_NEG and Int(arena.nodes[Int(nr)].arity) == 1):
@@ -701,8 +703,8 @@ def _simplify_literal_arith_once(
         var cand = Literal(lit.negated, arena.mk_binary(sym, nl, nr))
         var z_ng = _simp_rel_zero(arena, cand, extra)
         if case .Some(zng) = z_ng:
-            return (zng[0], zng[1])
-        return (LIT_KEEP, cand)
+            return Ok((zng[0], zng[1]))
+        return Ok((LIT_KEEP, cand))
 
     var zero = arena.mk_int(0)
 
@@ -730,12 +732,14 @@ def _simplify_literal_arith_once(
     var rhs_bare_sf = _is_bare_special(arena, rhs)
     if (arena.has_div(lhs) or arena.has_div(rhs)) and not lhs_bare_sf and not rhs_bare_sf:
         var q_iso_first = _try_isolate_quotient(arena, sym, lit.negated, diff_term)
-        if case .Some(qres) = q_iso_first:
+        if q_iso_first.is_err():
+            return Err(q_iso_first.get[1]().value.copy())
+        if case .Some(qres) = q_iso_first.get[0]().value:
             var skip_den: Optional[TermId] = (
                 _surviving_lit_den(arena, qres[0]) if already_single_quo else None
             )
             _emit_guards_excluding_den(arena, qres[1], skip_den, extra)
-            return (LIT_KEEP, qres[0])
+            return Ok((LIT_KEEP, qres[0]))
 
     # Next try rational-preserving special-function isolation on `lhs` and `rhs` separately
     # so `sf <= P/Q` and `P/Q <= sf` keep `sf` isolated without multiplying by `Q`!
@@ -745,7 +749,9 @@ def _simplify_literal_arith_once(
         var rf_l = rf_l_opt.take()
         var rf_r = rf_r_opt.take()
         var iso = _try_isolate_special(arena, sym, lit.negated, rf_l, rf_r)
-        if case .Some(iso_lit) = iso:
+        if iso.is_err():
+            return Err(iso.get[1]().value.copy())
+        if case .Some(iso_lit) = iso.get[0]().value:
             var merged_g = merge_guards(rf_l.guards, rf_r.guards)
             var skip_den: Optional[TermId] = (
                 _surviving_lit_den(arena, iso_lit) if already_single_quo else None
@@ -753,22 +759,24 @@ def _simplify_literal_arith_once(
             _emit_guards_excluding_den(arena, merged_g, skip_den, extra)
             var z2 = _simp_rel_zero(arena, iso_lit, extra)
             if case .Some(zr2) = z2:
-                return (zr2[0], zr2[1])
-            return (LIT_KEEP, iso_lit)
+                return Ok((zr2[0], zr2[1]))
+            return Ok((LIT_KEEP, iso_lit))
 
     # Fallback quotient-preserving isolation when `lhs` or `rhs` was a bare special function.
     if (arena.has_div(lhs) or arena.has_div(rhs)) and (lhs_bare_sf or rhs_bare_sf):
         var q_iso = _try_isolate_quotient(arena, sym, lit.negated, diff_term)
-        if case .Some(qres) = q_iso:
+        if q_iso.is_err():
+            return Err(q_iso.get[1]().value.copy())
+        if case .Some(qres) = q_iso.get[0]().value:
             var skip_den: Optional[TermId] = (
                 _surviving_lit_den(arena, qres[0]) if already_single_quo else None
             )
             _emit_guards_excluding_den(arena, qres[1], skip_den, extra)
-            return (LIT_KEEP, qres[0])
+            return Ok((LIT_KEEP, qres[0]))
 
     var rf_opt = lower_rfrac(arena, diff_term)
     if not rf_opt:
-        return (LIT_KEEP, lit.copy())
+        return Ok((LIT_KEEP, lit.copy()))
     var rf = rf_opt.take()
 
     # Clear constant, strictly definite, or (under Scalar guard `den = 0`) semidefinite / SYM_EQ denominator!
@@ -776,7 +784,7 @@ def _simplify_literal_arith_once(
     if rf.den.is_const():
         var dv = rf.den.const_val()
         if dv.sign() == 0:
-            return (LIT_KEEP, lit.copy())
+            return Ok((LIT_KEEP, lit.copy()))
         # Exact identity for any nonzero rational dv: num / dv == num * (1 / dv).
         cleared_poly = spoly_scale(rf.num, Rational(1) / dv)
     elif spoly_is_strictly_pos(arena, rf.den):
@@ -811,28 +819,30 @@ def _simplify_literal_arith_once(
                 holds = (cv.sign() == 0)
             if lit.negated:
                 holds = not holds
-            return (LIT_TRUE if holds else LIT_FALSE, lit.copy())
+            return Ok((LIT_TRUE if holds else LIT_FALSE, lit.copy()))
 
         # Exact sign-definite / semidefinite polynomial evaluation (`exp(1)^4 > 0`, `-X^4*exp(1) <= 0`, ...).
         if spoly_is_strictly_pos(arena, poly):
             # poly > 0 everywhere => `poly <= 0` and `poly = 0` are both FALSE.
             var holds = lit.negated
-            return (LIT_TRUE if holds else LIT_FALSE, lit.copy())
+            return Ok((LIT_TRUE if holds else LIT_FALSE, lit.copy()))
         var neg_poly = spoly_neg(poly)
         if spoly_is_strictly_pos(arena, neg_poly):
             # poly < 0 everywhere => `poly <= 0` is TRUE, `poly = 0` is FALSE.
             var holds = (sym == SYM_LE)
             if lit.negated:
                 holds = not holds
-            return (LIT_TRUE if holds else LIT_FALSE, lit.copy())
+            return Ok((LIT_TRUE if holds else LIT_FALSE, lit.copy()))
         if sym == SYM_LE and spoly_is_nonneg(arena, neg_poly):
             # poly <= 0 everywhere => `poly <= 0` is TRUE!
             var holds = not lit.negated
-            return (LIT_TRUE if holds else LIT_FALSE, lit.copy())
+            return Ok((LIT_TRUE if holds else LIT_FALSE, lit.copy()))
 
         if sym == SYM_EQ:
             var max_sf_eq = _max_special_atom(arena, poly)
-            if case .Some(sf) = max_sf_eq:
+            if max_sf_eq.is_err():
+                return Err(max_sf_eq.get[1]().value.copy())
+            if case .Some(sf) = max_sf_eq.get[0]().value:
                 var lin = _extract_linear_in_atom(poly, sf)
                 if case .Some(pair) = lin:
                     var c_poly = pair[0].copy()
@@ -846,8 +856,8 @@ def _simplify_literal_arith_once(
                             if rest.is_zero():
                                 var zr = _simp_rel_zero(arena, cand, extra)
                                 if case .Some(zres) = zr:
-                                    return (zres[0], zres[1])
-                            return (LIT_KEEP, cand)
+                                    return Ok((zres[0], zres[1]))
+                            return Ok((LIT_KEEP, cand))
             # Isolate single-Skolem rational equalities `c * s + b = 0` as `s = -b/c`
             # so paramodulation immediately substitutes `a -> 2` in `(1 - t/a)^a` and `X -> 15839/128` in Nichols!
             if len(poly.terms) == 1 or len(poly.terms) == 2:
@@ -874,14 +884,16 @@ def _simplify_literal_arith_once(
                         break
                 if ok_lin_sk and Bool(sk_atom) and sk_coeff.sign() != 0:
                     var rhs_r = arena.mk_rat((-const_c) / sk_coeff)
-                    return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_EQ, sk_atom.value(), rhs_r)))
+                    return Ok((LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_EQ, sk_atom.value(), rhs_r))))
             var normed = _normalize_coeff_scale(poly)
             var nt = spoly_to_term(arena, normed)
-            return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_EQ, nt, zero)))
+            return Ok((LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_EQ, nt, zero))))
 
         # SYM_LE: attempt special-function isolation for KBO-maximal special function!
         var max_sf = _max_special_atom(arena, poly)
-        if case .Some(sf) = max_sf:
+        if max_sf.is_err():
+            return Err(max_sf.get[1]().value.copy())
+        if case .Some(sf) = max_sf.get[0]().value:
             var lin = _extract_linear_in_atom(poly, sf)
             if case .Some(pair) = lin:
                 var c_poly = pair[0].copy()
@@ -895,14 +907,14 @@ def _simplify_literal_arith_once(
                         if rest.is_zero():
                             var zr = _simp_rel_zero(arena, cand, extra)
                             if case .Some(zres) = zr:
-                                return (zres[0], zres[1])
-                        return (LIT_KEEP, cand)
+                                return Ok((zres[0], zres[1]))
+                        return Ok((LIT_KEEP, cand))
                 else:
                     # Non-constant factor: keep `sf * factor <= -rest` for product_split!
                     var fac_t = spoly_to_term(arena, c_poly)
                     var rhs_t = spoly_to_term(arena, spoly_neg(rest))
                     var prod_t = arena.mk_binary(SYM_MUL, sf, fac_t)
-                    return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, prod_t, rhs_t)))
+                    return Ok((LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, prod_t, rhs_t))))
             else:
                 # Degree >= 2 in `sf`: Horner extraction `sf * Q <= -R` for product_split!
                 var horner = _extract_horner_in_atom(poly, sf)
@@ -910,12 +922,12 @@ def _simplify_literal_arith_once(
                     var fac_t = spoly_to_term(arena, hpair[0])
                     var rhs_t = spoly_to_term(arena, spoly_neg(hpair[1]))
                     var prod_t = arena.mk_binary(SYM_MUL, sf, fac_t)
-                    return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, prod_t, rhs_t)))
+                    return Ok((LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, prod_t, rhs_t))))
 
         # Pure algebraic or nonlinear special-function inequality: canonicalize `normed <= 0`.
         var normed = _normalize_coeff_scale(poly)
         var nt = spoly_to_term(arena, normed)
-        return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, nt, zero)))
+        return Ok((LIT_KEEP, Literal(lit.negated, arena.mk_binary(SYM_LE, nt, zero))))
 
     # Non-constant denominator remains: flatten into single quotient `num / den <= 0` (or `= 0`).
     var num_t = spoly_to_term(arena, rf.num)
@@ -923,14 +935,14 @@ def _simplify_literal_arith_once(
     var skip_den: Optional[TermId] = Optional[TermId](den_t) if already_single_quo else None
     _emit_guards_excluding_den(arena, rf.guards, skip_den, extra)
     var quo_t = arena.mk_binary(SYM_DIV, num_t, den_t)
-    return (LIT_KEEP, Literal(lit.negated, arena.mk_binary(sym, quo_t, zero)))
+    return Ok((LIT_KEEP, Literal(lit.negated, arena.mk_binary(sym, quo_t, zero))))
 
 
-def simplify_literal_arith(
+def simplify_literal_arith_checked(
     mut arena: TermArena,
     lit: Literal,
     ground_only: Bool = False,
-) raises -> Tuple[UInt8, Literal, List[Literal]]:
+) raises -> Result[Tuple[UInt8, Literal, List[Literal]], KBOFailure]:
     """Iteratively simplify one literal to fixed point (`Poly.sml:562-572` `metis_poly_lit_repeat`)
     with polynomial canonicalization, guarded fraction flattening, `$real`/`$rat`/`$int` evaluation,
     and special-function isolation.
@@ -940,13 +952,28 @@ def simplify_literal_arith(
     var extra = List[Literal]()
     var cur = lit.copy()
     for _ in range(4):
-        var step = _simplify_literal_arith_once(arena, cur, extra, ground_only)
+        var step_result = _simplify_literal_arith_once(arena, cur, extra, ground_only)
+        if step_result.is_err():
+            return Err(step_result.get[1]().value.copy())
+        ref step = step_result.get[0]().value
         if step[0] != LIT_KEEP:
-            return (step[0], step[1], extra^)
+            return Ok((step[0], step[1], extra^))
         if step[1] == cur:
             break
         cur = step[1]
-    return (LIT_KEEP, cur, extra^)
+    return Ok((LIT_KEEP, cur, extra^))
+
+
+def simplify_literal_arith(
+    mut arena: TermArena,
+    lit: Literal,
+    ground_only: Bool = False,
+) raises -> Tuple[UInt8, Literal, List[Literal]]:
+    """Temporary raising adapter; use `simplify_literal_arith_checked`."""
+    var result = simplify_literal_arith_checked(arena, lit, ground_only)
+    if result.is_err():
+        raise Error(kbo_error_message(result.get[1]().value))
+    return result.get[0]().value.copy()
 
 
 def is_arith_tautology(arena: TermArena, lits: List[Literal]) -> Bool:
@@ -1231,11 +1258,11 @@ def _drop_subsumed_zero_eqs(mut arena: TermArena, lits: List[Literal]) raises ->
     return out^
 
 
-def simplify_clause_arith(
+def simplify_clause_arith_checked(
     mut arena: TermArena,
     lits: List[Literal],
     ground_only: Bool = False,
-) raises -> Optional[List[Literal]]:
+) raises -> Result[Optional[List[Literal]], KBOFailure]:
     """Apply `simplify_literal_arith` to every literal in `lits`.
 
     Returns `None` if the clause is simplified to a tautology; otherwise returns the cleaned,
@@ -1244,10 +1271,13 @@ def simplify_clause_arith(
     var out = List[Literal](capacity=len(lits))
     var pending_guards = List[Literal]()
     for i in range(len(lits)):
-        var res = simplify_literal_arith(arena, lits[i], ground_only)
+        var res_result = simplify_literal_arith_checked(arena, lits[i], ground_only)
+        if res_result.is_err():
+            return Err(res_result.get[1]().value.copy())
+        ref res = res_result.get[0]().value
         var status = res[0]
         if status == LIT_TRUE:
-            return None
+            return Ok(Optional[List[Literal]]())
         elif status == LIT_KEEP:
             out.append(res[1])
         for j in range(len(res[2])):
@@ -1272,20 +1302,35 @@ def simplify_clause_arith(
             out.append(glit)
             continue
         g_steps += 1
-        var gres = simplify_literal_arith(arena, glit, ground_only)
+        var gres_result = simplify_literal_arith_checked(arena, glit, ground_only)
+        if gres_result.is_err():
+            return Err(gres_result.get[1]().value.copy())
+        ref gres = gres_result.get[0]().value
         if gres[0] == LIT_TRUE:
-            return None
+            return Ok(Optional[List[Literal]]())
         elif gres[0] == LIT_KEEP:
             out.append(gres[1])
         for k in range(len(gres[2])):
             pending_guards.append(gres[2][k])
     var cleaned = simplify_clause_eq_rules(arena, out^)
     if cleaned[1]:
-        return None
+        return Ok(Optional[List[Literal]]())
     if is_arith_tautology(arena, cleaned[0]):
-        return None
+        return Ok(Optional[List[Literal]]())
     var pruned = _drop_subsumed_zero_eqs(arena, cleaned[0])
-    return pruned^
+    return Ok(Optional[List[Literal]](pruned^))
+
+
+def simplify_clause_arith(
+    mut arena: TermArena,
+    lits: List[Literal],
+    ground_only: Bool = False,
+) raises -> Optional[List[Literal]]:
+    """Temporary raising adapter; use `simplify_clause_arith_checked`."""
+    var result = simplify_clause_arith_checked(arena, lits, ground_only)
+    if result.is_err():
+        raise Error(kbo_error_message(result.get[1]().value))
+    return result.get[0]().value.copy()
 
 
 def _is_elem_prod(arena: TermArena, tid: TermId) -> Bool:
@@ -1310,12 +1355,12 @@ def _lit_index_in(idx: Int, allowed: List[Int]) -> Bool:
     return False
 
 
-def product_split_clause(
+def product_split_clause_checked(
     mut arena: TermArena,
     lits: List[Literal],
     only_maximal: Bool = True,
     ground_only: Bool = True,
-) raises -> List[List[Literal]]:
+) raises -> Result[List[List[Literal]], KBOFailure]:
     """MetiTarski product-splitting rule (`Active.sml:51-108` `quotient_split_clause`):
     inspects `largestLiterals` (when `only_maximal=True`); if a literal has `(f(t) * u) <= v`
     or `v <= (f(t) * u)`, returns 3 sign-case clauses:
@@ -1324,7 +1369,12 @@ def product_split_clause(
       3. `0 <= v | ~(u <= 0) | ~(0 <= u) | C`   (i.e. `u = 0 => 0 <= v`)
     """
     var out = List[List[Literal]]()
-    var max_idxs = select_maximal_literals(arena, lits, ground_only) if only_maximal else List[Int]()
+    var max_idxs = List[Int]()
+    if only_maximal:
+        var selection = select_maximal_literals_checked(arena, lits, ground_only)
+        if selection.is_err():
+            return Err(selection.get[1]().value.copy())
+        max_idxs = selection.get[0]().value.copy()
     var target_idx = -1
     var best_atom: TermId = 0
     var best_f_guards = List[TermId]()
@@ -1353,12 +1403,18 @@ def product_split_clause(
                 if not rf_f:
                     continue
                 f_guards = rf_f.value().guards.copy()
-            if target_idx < 0 or kbo_compare(arena, atom, best_atom) == KBO_GREATER:
+            var should_replace = target_idx < 0
+            if not should_replace:
+                var comparison = kbo_compare_checked(arena, atom, best_atom)
+                if comparison.is_err():
+                    return Err(comparison.get[1]().value.copy())
+                should_replace = comparison.get[0]().value == KBO_GREATER
+            if should_replace:
                 target_idx = i
                 best_atom = atom
                 best_f_guards = f_guards^
     if target_idx < 0:
-        return out^
+        return Ok(out^)
 
     var pol = lits[target_idx].negated
     var atom = lits[target_idx].atom
@@ -1405,7 +1461,20 @@ def product_split_clause(
         b3.append(Literal(False, arena.mk_binary(SYM_EQ, best_f_guards[gi], zero)))
     out.append(b3^)
 
-    return out^
+    return Ok(out^)
+
+
+def product_split_clause(
+    mut arena: TermArena,
+    lits: List[Literal],
+    only_maximal: Bool = True,
+    ground_only: Bool = True,
+) raises -> List[List[Literal]]:
+    """Temporary raising adapter; use `product_split_clause_checked`."""
+    var result = product_split_clause_checked(arena, lits, only_maximal, ground_only)
+    if result.is_err():
+        raise Error(kbo_error_message(result.get[1]().value))
+    return result.get[0]().value.copy()
 
 
 def _is_bare_special(arena: TermArena, tid: TermId) -> Bool:
@@ -1415,7 +1484,7 @@ def _is_bare_special(arena: TermArena, tid: TermId) -> Bool:
     )
 
 
-def quotient_zero_split_clause(mut arena: TermArena, lits: List[Literal]) raises -> List[List[Literal]]:
+def quotient_zero_split_clause_checked(mut arena: TermArena, lits: List[Literal]) raises -> Result[List[List[Literal]], KBOFailure]:
     """Sound sign-splitting of a ground quotient inequality `A / B <= C` or `A <= B / C`
     (with polarity `pol`), equivalent to resolving with `general.ax`
     `leq_{left,right}_{mul_divide,divide_mul}_{pos,neg}`:
@@ -1462,12 +1531,18 @@ def quotient_zero_split_clause(mut arena: TermArena, lits: List[Literal]) raises
             var rden_alg = not arena.has_special(arena.arg(rhs, 1))
             if rden_alg and not lden_alg:
                 choose_left = False
-        if target_idx < 0 or kbo_compare(arena, atom, best_atom) == KBO_GREATER:
+        var should_replace = target_idx < 0
+        if not should_replace:
+            var comparison = kbo_compare_checked(arena, atom, best_atom)
+            if comparison.is_err():
+                return Err(comparison.get[1]().value.copy())
+            should_replace = comparison.get[0]().value == KBO_GREATER
+        if should_replace:
             target_idx = i
             split_left_side = choose_left
             best_atom = atom
     if target_idx < 0:
-        return out^
+        return Ok(out^)
 
     var pol = lits[target_idx].negated
     var lhs = arena.arg(lits[target_idx].atom, 0)
@@ -1507,7 +1582,15 @@ def quotient_zero_split_clause(mut arena: TermArena, lits: List[Literal]) raises
         b2.append(Literal(False, arena.mk_binary(SYM_LE, zero, den)))
         out.append(b2^)
 
-    return out^
+    return Ok(out^)
+
+
+def quotient_zero_split_clause(mut arena: TermArena, lits: List[Literal]) raises -> List[List[Literal]]:
+    """Temporary raising adapter; use `quotient_zero_split_clause_checked`."""
+    var result = quotient_zero_split_clause_checked(arena, lits)
+    if result.is_err():
+        raise Error(kbo_error_message(result.get[1]().value))
+    return result.get[0]().value.copy()
 
 
 def _has_piecewise_sym(arena: TermArena, tid: TermId) -> Bool:
@@ -1530,20 +1613,25 @@ def _has_piecewise_sym(arena: TermArena, tid: TermId) -> Bool:
     return False
 
 
-def equals_split_clause(
+def equals_split_clause_checked(
     mut arena: TermArena,
     lits: List[Literal],
     only_maximal: Bool = True,
     require_skolem: Bool = True,
     skip_piecewise: Bool = True,
     ground_only: Bool = True,
-) raises -> List[List[Literal]]:
+) raises -> Result[List[List[Literal]], KBOFailure]:
     """MetiTarski `Active.sml:117-143` `equals_split_clause`: split a maximal ground positive
     non-algebraic equality `t = u | C` (containing a Skolem constant when `require_skolem=True`)
     into `t <= u | C` and `u <= t | C`.
     """
     var out = List[List[Literal]]()
-    var max_idxs = select_maximal_literals(arena, lits, ground_only) if only_maximal else List[Int]()
+    var max_idxs = List[Int]()
+    if only_maximal:
+        var selection = select_maximal_literals_checked(arena, lits, ground_only)
+        if selection.is_err():
+            return Err(selection.get[1]().value.copy())
+        max_idxs = selection.get[0]().value.copy()
     var target_idx = -1
     var best_atom: TermId = 0
     for i in range(len(lits)):
@@ -1562,11 +1650,17 @@ def equals_split_clause(
         # unless `skip_piecewise=False` (faithful Original `Active.sml` mode).
         if skip_piecewise and _has_piecewise_sym(arena, lit.atom):
             continue
-        if target_idx < 0 or kbo_compare(arena, lit.atom, best_atom) == KBO_GREATER:
+        var should_replace = target_idx < 0
+        if not should_replace:
+            var comparison = kbo_compare_checked(arena, lit.atom, best_atom)
+            if comparison.is_err():
+                return Err(comparison.get[1]().value.copy())
+            should_replace = comparison.get[0]().value == KBO_GREATER
+        if should_replace:
             target_idx = i
             best_atom = lit.atom
     if target_idx < 0:
-        return out^
+        return Ok(out^)
 
     var atom = lits[target_idx].atom
     var t = arena.arg(atom, 0)
@@ -1583,7 +1677,24 @@ def equals_split_clause(
     var b2 = rest.copy()
     b2.append(Literal(False, arena.mk_binary(SYM_LE, u, t)))
     out.append(b2^)
-    return out^
+    return Ok(out^)
+
+
+def equals_split_clause(
+    mut arena: TermArena,
+    lits: List[Literal],
+    only_maximal: Bool = True,
+    require_skolem: Bool = True,
+    skip_piecewise: Bool = True,
+    ground_only: Bool = True,
+) raises -> List[List[Literal]]:
+    """Temporary raising adapter; use `equals_split_clause_checked`."""
+    var result = equals_split_clause_checked(
+        arena, lits, only_maximal, require_skolem, skip_piecewise, ground_only
+    )
+    if result.is_err():
+        raise Error(kbo_error_message(result.get[1]().value))
+    return result.get[0]().value.copy()
 
 
 def _collect_mul_factors(mut arena: TermArena, root: TermId) raises -> List[TermId]:
@@ -1652,12 +1763,12 @@ def _find_non_alg_square(mut arena: TermArena, t: TermId) raises -> Optional[Tup
     return None
 
 
-def square_split_clause(
+def square_split_clause_checked(
     mut arena: TermArena,
     lits: List[Literal],
     only_maximal: Bool = True,
     ground_only: Bool = True,
-) raises -> List[List[Literal]]:
+) raises -> Result[List[List[Literal]], KBOFailure]:
     """MetiTarski `Active.sml:145-241` `square_split_clause`:
       - inspects `largestLiterals` (when `only_maximal=True`)
       - `t^2 * u <= 0 | C` -> `t = 0 | u <= 0 | C`  (and symmetric `0 <= t^2 * u`, and negated splits)
@@ -1665,7 +1776,12 @@ def square_split_clause(
       - `~(t * u = 0) | C` -> `~(t = 0) | C` and `~(u = 0) | C`
     """
     var out = List[List[Literal]]()
-    var max_idxs = select_maximal_literals(arena, lits, ground_only) if only_maximal else List[Int]()
+    var max_idxs = List[Int]()
+    if only_maximal:
+        var selection = select_maximal_literals_checked(arena, lits, ground_only)
+        if selection.is_err():
+            return Err(selection.get[1]().value.copy())
+        max_idxs = selection.get[0]().value.copy()
     var zero = arena.mk_int(0)
     # MetiTarski `Active.sml:238`: pick the KBO-maximal splittable literal (`find_max`), not the first match.
     var target_idx = -1
@@ -1720,7 +1836,13 @@ def square_split_clause(
                 cand_y = pair[1]
 
         if cand_kind != 0:
-            if target_idx < 0 or kbo_compare(arena, lit.atom, best_atom) == KBO_GREATER:
+            var should_replace = target_idx < 0
+            if not should_replace:
+                var comparison = kbo_compare_checked(arena, lit.atom, best_atom)
+                if comparison.is_err():
+                    return Err(comparison.get[1]().value.copy())
+                should_replace = comparison.get[0]().value == KBO_GREATER
+            if should_replace:
                 target_idx = idx
                 best_atom = lit.atom
                 best_kind = cand_kind
@@ -1729,7 +1851,7 @@ def square_split_clause(
                 best_t_zero = t_zero
 
     if target_idx < 0:
-        return out^
+        return Ok(out^)
 
     var target_neg = lits[target_idx].negated
     var rest = List[Literal](capacity=len(lits) - 1)
@@ -1782,4 +1904,17 @@ def square_split_clause(
             var b2 = rest.copy()
             b2.append(Literal(True, y_le))
             out.append(b2^)
-    return out^
+    return Ok(out^)
+
+
+def square_split_clause(
+    mut arena: TermArena,
+    lits: List[Literal],
+    only_maximal: Bool = True,
+    ground_only: Bool = True,
+) raises -> List[List[Literal]]:
+    """Temporary raising adapter; use `square_split_clause_checked`."""
+    var result = square_split_clause_checked(arena, lits, only_maximal, ground_only)
+    if result.is_err():
+        raise Error(kbo_error_message(result.get[1]().value))
+    return result.get[0]().value.copy()
