@@ -8,13 +8,14 @@ Every demodulation, rule inter-reduction, `neq_conv`, or unit-deletion step emit
 """
 
 from std.collections import Dict
+from fp.data import Result, Ok, Err
 from .term import (
     TermArena, TermId, SymId, VarId, Subst,
     KIND_APP, SYM_ADD, SYM_SUB, SYM_EQ, SYM_ABS, is_special_sym,
 )
 from .clause import Literal, ProofId, NO_PROOF, MTProof, INF_EQUALITY
-from .kbo import kbo_compare, KBO_GREATER, KBO_LESS
-from .arith import simplify_clause_arith
+from .kbo import kbo_compare_checked, kbo_error_message, KBO_GREATER, KBO_LESS, KBOFailure
+from .arith import simplify_clause_arith_checked
 from .split_stack import SplitStack, labels_subset
 
 
@@ -112,16 +113,16 @@ def _collect_arg_subterms_preorder(arena: TermArena, atom: TermId) -> List[TermI
     return out^
 
 
-def rewrite_neq_convs_one_step(
+def rewrite_neq_convs_one_step_checked(
     mut arena: TermArena,
     lits: List[Literal],
-) raises -> Optional[List[Literal]]:
+) raises -> Result[Optional[List[Literal]], KBOFailure]:
     """MetiTarski `Rewrite.sml:272-397` `mkNeqConvs`:
     use an orientable negative equality `~(l = r)` within a clause to rewrite its sibling literals
     (replacing the KBO-larger side by the KBO-smaller side). Returns `Some(new_lits)` if changed.
     """
     if len(lits) < 2:
-        return None
+        return Ok(Optional[List[Literal]]())
     for ni in range(len(lits)):
         ref nlit = lits[ni]
         if not nlit.negated or not arena.is_app(nlit.atom) or arena.nodes[Int(nlit.atom)].sym != SYM_EQ:
@@ -132,7 +133,10 @@ def rewrite_neq_convs_one_step(
         var r = arena.arg(nlit.atom, 1)
         if l == r:
             continue
-        var cmp = kbo_compare(arena, l, r)
+        var comparison = kbo_compare_checked(arena, l, r)
+        if comparison.is_err():
+            return Err(comparison.get[1]().value.copy())
+        var cmp = comparison.get[0]().value
         var from_t: TermId
         var to_t: TermId
         if cmp == KBO_GREATER:
@@ -152,8 +156,19 @@ def rewrite_neq_convs_one_step(
             if new_atom != orig_atom:
                 var out = lits.copy()
                 out[ki] = Literal(lits[ki].negated, new_atom)
-                return out^
-    return None
+                return Ok(Optional[List[Literal]](out^))
+    return Ok(Optional[List[Literal]]())
+
+
+def rewrite_neq_convs_one_step(
+    mut arena: TermArena,
+    lits: List[Literal],
+) raises -> Optional[List[Literal]]:
+    """Temporary raising adapter; use `rewrite_neq_convs_one_step_checked`."""
+    var result = rewrite_neq_convs_one_step_checked(arena, lits)
+    if result.is_err():
+        raise Error(kbo_error_message(result.get[1]().value))
+    return result.get[0]().value.copy()
 
 
 struct RewriteRule(Copyable, Movable):
@@ -236,31 +251,34 @@ struct RewriteSet(Movable):
         r: TermId,
         pid: ProofId,
         labels: List[Int32],
-    ) raises -> Bool:
+    ) raises -> Result[Bool, KBOFailure]:
         """Orient `(l, r)` via KBO (or `is_def_expansion`, or unordered both directions) and insert."""
         if l == r:
-            return False
-        var cmp = kbo_compare(arena, l, r)
+            return Ok(False)
+        var comparison = kbo_compare_checked(arena, l, r)
+        if comparison.is_err():
+            return Err(comparison.get[1]().value.copy())
+        var cmp = comparison.get[0]().value
         if cmp == KBO_GREATER and arena.is_app(l) and _vars_subset(arena, r, l):
             if self._has_dup_rule(arena, l, r, labels):
-                return False
+                return Ok(False)
             self._insert_rule(arena, RewriteRule(l, r, pid, labels.copy(), is_def_expansion(arena, l, r), ordered=True))
-            return True
+            return Ok(True)
         if cmp == KBO_LESS and arena.is_app(r) and _vars_subset(arena, l, r):
             if self._has_dup_rule(arena, r, l, labels):
-                return False
+                return Ok(False)
             self._insert_rule(arena, RewriteRule(r, l, pid, labels.copy(), is_def_expansion(arena, r, l), ordered=True))
-            return True
+            return Ok(True)
         if is_def_expansion(arena, l, r):
             if self._has_dup_rule(arena, l, r, labels):
-                return False
+                return Ok(False)
             self._insert_rule(arena, RewriteRule(l, r, pid, labels.copy(), True, ordered=True))
-            return True
+            return Ok(True)
         if is_def_expansion(arena, r, l):
             if self._has_dup_rule(arena, r, l, labels):
-                return False
+                return Ok(False)
             self._insert_rule(arena, RewriteRule(r, l, pid, labels.copy(), True, ordered=True))
-            return True
+            return Ok(True)
         # KBO-incomparable: register unordered rules in both valid directions (`Rewrite.sml:195-200`),
         # checked dynamically per matched instance (`kbo_compare(sub, repl) == KBO_GREATER`)!
         var added = False
@@ -270,7 +288,26 @@ struct RewriteSet(Movable):
         if arena.is_app(r) and _vars_subset(arena, l, r) and not self._has_dup_rule(arena, r, l, labels):
             self._insert_rule(arena, RewriteRule(r, l, pid, labels.copy(), False, ordered=False))
             added = True
-        return added
+        return Ok(added)
+
+    def add_unit_eq_checked(
+        mut self,
+        arena: TermArena,
+        lit: Literal,
+        pid: ProofId,
+        labels: List[Int32],
+    ) raises -> Result[Bool, KBOFailure]:
+        """If `lit` is a positive unit equality `l = r`, register it as ordered or unordered rewrite rule(s)."""
+        if lit.negated or not arena.is_app(lit.atom) or arena.nodes[Int(lit.atom)].sym != SYM_EQ:
+            return Ok(False)
+        var l = arena.arg(lit.atom, 0)
+        var r = arena.arg(lit.atom, 1)
+        var added_result = self._add_oriented_pair(arena, l, r, pid, labels)
+        if added_result.is_err():
+            return Err(added_result.get[1]().value.copy())
+        if added_result.get[0]().value:
+            self.needs_reduce = True
+        return Ok(added_result.get[0]().value)
 
     def add_unit_eq(
         mut self,
@@ -279,15 +316,11 @@ struct RewriteSet(Movable):
         pid: ProofId,
         labels: List[Int32],
     ) raises -> Bool:
-        """If `lit` is a positive unit equality `l = r`, register it as ordered or unordered rewrite rule(s)."""
-        if lit.negated or not arena.is_app(lit.atom) or arena.nodes[Int(lit.atom)].sym != SYM_EQ:
-            return False
-        var l = arena.arg(lit.atom, 0)
-        var r = arena.arg(lit.atom, 1)
-        var added = self._add_oriented_pair(arena, l, r, pid, labels)
-        if added:
-            self.needs_reduce = True
-        return added
+        """Temporary raising adapter; use `add_unit_eq_checked`."""
+        var result = self.add_unit_eq_checked(arena, lit, pid, labels)
+        if result.is_err():
+            raise Error(kbo_error_message(result.get[1]().value))
+        return result.get[0]().value
 
     def purge_deleted(mut self, arena: TermArena, splits: SplitStack) raises:
         var kept = List[RewriteRule](capacity=len(self.rules))
@@ -304,7 +337,7 @@ struct RewriteSet(Movable):
         cl_labels: List[Int32],
         skip_pid: ProofId,
         poly_def_only: Bool = False,
-    ) raises -> Optional[Tuple[TermId, ProofId]]:
+    ) raises -> Result[Optional[Tuple[TermId, ProofId]], KBOFailure]:
         var subs = _collect_subterms_preorder(arena, root)
         for si in range(len(subs)):
             var sub = subs[si]
@@ -327,14 +360,18 @@ struct RewriteSet(Movable):
                 if repl == sub:
                     continue
                 # Dynamic KBO termination check for unordered rules (`Rewrite.sml:255-257`).
-                if not rule.ordered and kbo_compare(arena, sub, repl) != KBO_GREATER:
-                    continue
+                if not rule.ordered:
+                    var comparison = kbo_compare_checked(arena, sub, repl)
+                    if comparison.is_err():
+                        return Err(comparison.get[1]().value.copy())
+                    if comparison.get[0]().value != KBO_GREATER:
+                        continue
                 var new_root = arena.replace_subterm(root, sub, repl)
                 if new_root != root:
-                    return (new_root, rule.pid)
-        return None
+                    return Ok(Optional[Tuple[TermId, ProofId]]((new_root, rule.pid)))
+        return Ok(Optional[Tuple[TermId, ProofId]]())
 
-    def rewrite_one_step_from(
+    def rewrite_one_step_from_checked(
         self,
         mut arena: TermArena,
         lits: List[Literal],
@@ -342,12 +379,12 @@ struct RewriteSet(Movable):
         skip_pid: ProofId,
         start_li: Int = 0,
         poly_def_only: Bool = False,
-    ) raises -> Optional[Tuple[List[Literal], ProofId, Int]]:
+    ) raises -> Result[Optional[Tuple[List[Literal], ProofId, Int]], KBOFailure]:
         """Apply ONE matching rewrite rule (`rule.labels subset cl_labels`) to ONE subterm of
         `lits[start_li..]`, returning `Some((new_lits, rule_pid, matched_li))` or `None`.
         """
         if len(self.rules) == 0 or start_li >= len(lits):
-            return None
+            return Ok(Optional[Tuple[List[Literal], ProofId, Int]]())
         for li in range(start_li, len(lits)):
             var atom = lits[li].atom
             var subs = _collect_arg_subterms_preorder(arena, atom)
@@ -372,48 +409,84 @@ struct RewriteSet(Movable):
                     if repl == sub:
                         continue
                     # Dynamic KBO termination check for unordered rules (`Rewrite.sml:255-257`).
-                    if not rule.ordered and kbo_compare(arena, sub, repl) != KBO_GREATER:
-                        continue
+                    if not rule.ordered:
+                        var comparison = kbo_compare_checked(arena, sub, repl)
+                        if comparison.is_err():
+                            return Err(comparison.get[1]().value.copy())
+                        if comparison.get[0]().value != KBO_GREATER:
+                            continue
                     var new_atom = arena.replace_subterm(atom, sub, repl)
                     if new_atom == atom:
                         continue
                     var new_lits = lits.copy()
                     new_lits[li] = Literal(lits[li].negated, new_atom)
-                    return (new_lits^, rule.pid, li)
-        return None
+                    return Ok(Optional[Tuple[List[Literal], ProofId, Int]]((new_lits^, rule.pid, li)))
+        return Ok(Optional[Tuple[List[Literal], ProofId, Int]]())
 
-    def rewrite_one_step(
+    def rewrite_one_step_from(
+        mut self,
+        mut arena: TermArena,
+        lits: List[Literal],
+        cl_labels: List[Int32],
+        skip_pid: ProofId,
+        start_li: Int = 0,
+        poly_def_only: Bool = False,
+    ) raises -> Optional[Tuple[List[Literal], ProofId, Int]]:
+        """Temporary raising adapter; use `rewrite_one_step_from_checked`."""
+        var result = self.rewrite_one_step_from_checked(
+            arena, lits, cl_labels, skip_pid, start_li, poly_def_only
+        )
+        if result.is_err():
+            raise Error(kbo_error_message(result.get[1]().value))
+        return result.get[0]().value.copy()
+
+    def rewrite_one_step_checked(
         self,
         mut arena: TermArena,
         lits: List[Literal],
         cl_labels: List[Int32],
         skip_pid: ProofId,
         poly_def_only: Bool = False,
-    ) raises -> Optional[Tuple[List[Literal], ProofId]]:
+    ) raises -> Result[Optional[Tuple[List[Literal], ProofId]], KBOFailure]:
         """Apply ONE matching rewrite rule (`rule.labels subset cl_labels`) to ONE subterm of `lits`.
 
         When `poly_def_only=True`, only applies definitional polynomial-expansion rules
         (`rule.is_def and not arena.has_special(rule.rhs)`, e.g. `Bessel.ax` `j_15_1(X) = poly(X)`).
         Returns `Some((new_lits, rule_pid))` if rewritten, or `None` if irreducible.
         """
-        var res = self.rewrite_one_step_from(
+        var res = self.rewrite_one_step_from_checked(
             arena, lits, cl_labels, skip_pid, start_li=0, poly_def_only=poly_def_only
         )
-        if not res:
-            return None
-        var r = res.take()
-        return (r[0].copy(), r[1])
+        if res.is_err():
+            return Err(res.get[1]().value.copy())
+        if case .Some(r) = res.get[0]().value:
+            return Ok(Optional[Tuple[List[Literal], ProofId]]((r[0].copy(), r[1])))
+        return Ok(Optional[Tuple[List[Literal], ProofId]]())
 
-    def is_clause_rewritable(
+    def rewrite_one_step(
+        mut self,
+        mut arena: TermArena,
+        lits: List[Literal],
+        cl_labels: List[Int32],
+        skip_pid: ProofId,
+        poly_def_only: Bool = False,
+    ) raises -> Optional[Tuple[List[Literal], ProofId]]:
+        """Temporary raising adapter; use `rewrite_one_step_checked`."""
+        var result = self.rewrite_one_step_checked(arena, lits, cl_labels, skip_pid, poly_def_only)
+        if result.is_err():
+            raise Error(kbo_error_message(result.get[1]().value))
+        return result.get[0]().value.copy()
+
+    def is_clause_rewritable_checked(
         self,
         mut arena: TermArena,
         lits: List[Literal],
         cl_labels: List[Int32],
         skip_pid: ProofId,
-    ) raises -> Bool:
+    ) raises -> Result[Bool, KBOFailure]:
         """True iff any rule in `self` can rewrite a subterm in `lits` (`Active.sml:1124`)."""
         if len(self.rules) == 0 or len(lits) == 0:
-            return False
+            return Ok(False)
         for li in range(len(lits)):
             var subs = _collect_arg_subterms_preorder(arena, lits[li].atom)
             for si in range(len(subs)):
@@ -434,17 +507,34 @@ struct RewriteSet(Movable):
                     var repl = arena.apply_match_subst(rule.rhs, subst)
                     if repl == sub:
                         continue
-                    if not rule.ordered and kbo_compare(arena, sub, repl) != KBO_GREATER:
-                        continue
-                    return True
-        return False
+                    if not rule.ordered:
+                        var comparison = kbo_compare_checked(arena, sub, repl)
+                        if comparison.is_err():
+                            return Err(comparison.get[1]().value.copy())
+                        if comparison.get[0]().value != KBO_GREATER:
+                            continue
+                    return Ok(True)
+        return Ok(False)
 
-    def reduce_rules_with_labels(
+    def is_clause_rewritable(
+        mut self,
+        mut arena: TermArena,
+        lits: List[Literal],
+        cl_labels: List[Int32],
+        skip_pid: ProofId,
+    ) raises -> Bool:
+        """Temporary raising adapter; use `is_clause_rewritable_checked`."""
+        var result = self.is_clause_rewritable_checked(arena, lits, cl_labels, skip_pid)
+        if result.is_err():
+            raise Error(kbo_error_message(result.get[1]().value))
+        return result.get[0]().value
+
+    def reduce_rules_with_labels_checked(
         mut self,
         mut arena: TermArena,
         mut proof: MTProof,
         ground_only: Bool = False,
-    ) raises -> List[Tuple[ProofId, List[Int32]]]:
+    ) raises -> Result[List[Tuple[ProofId, List[Int32]]], KBOFailure]:
         """Inter-reduce existing rules in `self` (`Rewrite.sml:493-640`), rewriting the whole
         original equality atom from `proof.steps[cur_pid]` and simplifying via
         `simplify_clause_arith(..., ground_only=ground_only)` BEFORE recording `INF_EQUALITY`
@@ -454,7 +544,7 @@ struct RewriteSet(Movable):
         var changed = List[Tuple[ProofId, List[Int32]]]()
         if not self.needs_reduce or len(self.rules) <= 1:
             self.needs_reduce = False
-            return changed^
+            return Ok(changed^)
 
         var superseded = Dict[ProofId, Bool]()
         var steps = 0
@@ -483,10 +573,12 @@ struct RewriteSet(Movable):
                 else:
                     orig_lits = [Literal(False, arena.mk_binary(SYM_EQ, cur_l, cur_r))]
 
-                var rw_step = self.rewrite_one_step_from(
+                var rw_step = self.rewrite_one_step_from_checked(
                     arena, orig_lits, cur_lbls, cur_pid, start_li=0, poly_def_only=False
                 )
-                if case .Some(st) = rw_step:
+                if rw_step.is_err():
+                    return Err(rw_step.get[1]().value.copy())
+                if case .Some(st) = rw_step.get[0]().value:
                     var rw_lits = st[0].copy()
                     var rw_pid = st[1]
                     steps += 1
@@ -500,9 +592,10 @@ struct RewriteSet(Movable):
                     self.rules = kept^
                     self._rebuild_index(arena)
 
-                    var simp = simplify_clause_arith(arena, rw_lits, ground_only=ground_only)
-                    if simp:
-                        var r_lits = simp.take()
+                    var simp = simplify_clause_arith_checked(arena, rw_lits, ground_only=ground_only)
+                    if simp.is_err():
+                        return Err(simp.get[1]().value.copy())
+                    if case .Some(r_lits) = simp.get[0]().value:
                         # Preserve clean `l = r` rewrite form when `simplify_clause_arith` only
                         # de-isolated a 2-symbol equality `z_a = a_c` into `(a_c - z_a) = 0`.
                         var rec_lits = r_lits.copy()
@@ -534,13 +627,15 @@ struct RewriteSet(Movable):
                                 and arena.is_app(rec_lits[0].atom)
                                 and arena.nodes[Int(rec_lits[0].atom)].sym == SYM_EQ
                                 and Int(arena.nodes[Int(rec_lits[0].atom)].arity) == 2):
-                            _ = self._add_oriented_pair(
+                            var readded = self._add_oriented_pair(
                                 arena,
                                 arena.arg(rec_lits[0].atom, 0),
                                 arena.arg(rec_lits[0].atom, 1),
                                 new_pid,
                                 cur_lbls,
                             )
+                            if readded.is_err():
+                                return Err(readded.get[1]().value.copy())
                         changed.append((new_pid, cur_lbls^))
                     # Restart scan safely after rebuilding `self.rules`.
                     break
@@ -551,7 +646,35 @@ struct RewriteSet(Movable):
         for i in range(len(changed)):
             if changed[i][0] not in superseded:
                 final_changed.append((changed[i][0], changed[i][1].copy()))
-        return final_changed^
+        return Ok(final_changed^)
+
+    def reduce_rules_with_labels(
+        mut self,
+        mut arena: TermArena,
+        mut proof: MTProof,
+        ground_only: Bool = False,
+    ) raises -> List[Tuple[ProofId, List[Int32]]]:
+        """Temporary raising adapter; use `reduce_rules_with_labels_checked`."""
+        var result = self.reduce_rules_with_labels_checked(arena, proof, ground_only)
+        if result.is_err():
+            raise Error(kbo_error_message(result.get[1]().value))
+        return result.get[0]().value.copy()
+
+    def reduce_rules_checked(
+        mut self,
+        mut arena: TermArena,
+        mut proof: MTProof,
+        ground_only: Bool = False,
+    ) raises -> Result[List[ProofId], KBOFailure]:
+        """Inter-reduce existing rules in `self`, returning newly reduced rule `ProofId`s."""
+        var pairs_result = self.reduce_rules_with_labels_checked(arena, proof, ground_only=ground_only)
+        if pairs_result.is_err():
+            return Err(pairs_result.get[1]().value.copy())
+        ref pairs = pairs_result.get[0]().value
+        var out = List[ProofId](capacity=len(pairs))
+        for i in range(len(pairs)):
+            out.append(pairs[i][0])
+        return Ok(out^)
 
     def reduce_rules(
         mut self,
@@ -559,12 +682,11 @@ struct RewriteSet(Movable):
         mut proof: MTProof,
         ground_only: Bool = False,
     ) raises -> List[ProofId]:
-        """Inter-reduce existing rules in `self`, returning newly reduced rule `ProofId`s."""
-        var pairs = self.reduce_rules_with_labels(arena, proof, ground_only=ground_only)
-        var out = List[ProofId](capacity=len(pairs))
-        for i in range(len(pairs)):
-            out.append(pairs[i][0])
-        return out^
+        """Temporary raising adapter; use `reduce_rules_checked`."""
+        var result = self.reduce_rules_checked(arena, proof, ground_only)
+        if result.is_err():
+            raise Error(kbo_error_message(result.get[1]().value))
+        return result.get[0]().value.copy()
 
 
 struct UnitEntry(Copyable, Movable):

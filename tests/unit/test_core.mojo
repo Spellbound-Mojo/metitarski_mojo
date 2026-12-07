@@ -3,8 +3,9 @@
 from std.testing import assert_equal, assert_true, assert_false, TestSuite
 from apn_mojo import Integer, Rational
 from metitarski.kbo import KBOStats, _capture_exact_failure
+from metitarski.rewrite import rewrite_neq_convs_one_step_checked
 from metitarski import (
-    TermArena, Subst, Literal, Clause,
+    TermArena, Subst, Literal, Clause, LiteralNet,
     TermId, kbo_compare_checked, select_maximal_literals_checked, kbo_error_message,
     SYM_ADD, SYM_SUB, SYM_MUL, SYM_DIV, SYM_POW, SYM_LE, SYM_EQ,
     SYM_EXP, SYM_LN, SYM_SIN, SYM_COS, SYM_ARCTAN,
@@ -74,6 +75,29 @@ def test_checked_kbo_results() raises:
     assert_true("Exact KBO evaluation failed" in message)
     assert_true("injected exact failure" in message)
     assert_true("term 7" in message)
+
+
+def test_checked_rewrite_and_index_results() raises:
+    var a = TermArena()
+    var x = a.fresh_skolem("x")
+    var exp_x = a.mk_unary(SYM_EXP, x)
+    var zero = a.mk_int(0)
+    var neq = Literal(True, a.mk_binary(SYM_EQ, exp_x, x))
+    var sibling = Literal(False, a.mk_binary(SYM_LE, exp_x, zero))
+    var rewritten = rewrite_neq_convs_one_step_checked(a, [neq, sibling])
+    assert_true(rewritten.is_ok())
+    if case .Some(lits) = rewritten.get[0]().value:
+        assert_equal(len(lits), 2)
+        assert_equal(lits[1].atom, a.mk_binary(SYM_LE, x, zero))
+    else:
+        assert_true(False)
+
+    var net = LiteralNet()
+    var inserted = net.insert_clause_checked(a, 0, Clause(0, [sibling]))
+    assert_true(inserted.is_ok())
+    var candidates = net.query_complementary_checked(a, Clause(1, [Literal(True, sibling.atom)]))
+    assert_true(candidates.is_ok())
+    assert_equal(candidates.get[0]().value, [0])
 
 
 def test_checked_arithmetic_results() raises:
