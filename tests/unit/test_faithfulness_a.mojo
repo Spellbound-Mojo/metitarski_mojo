@@ -135,13 +135,13 @@ def test_item3_and_item9_arith() raises:
     # 4. Item 9 soundness: `sqrt(x) >= 0` WITHOUT `x >= 0` MUST NOT be falsely proved!
     var ctx = Context()
     var rx = Real("x", ctx)
-    var r_unguarded = prove(sqrt(rx) >= 0)
+    var r_unguarded = prove(sqrt(rx) >= 0).get[0]().value.copy()
     assert_false(r_unguarded.is_proved())
     # With `x >= 0`, it proves immediately!
-    var r_guarded = prove(sqrt(rx) >= 0, assume=[rx >= 0])
+    var r_guarded = prove(sqrt(rx) >= 0, assume=[rx >= 0]).get[0]().value.copy()
     assert_true(r_guarded.is_proved())
     # `sqrt(x^2) >= 0` proves without extra hypothesis since `x^2 >= 0`!
-    var r_sq = prove(sqrt(rx**2) >= 0)
+    var r_sq = prove(sqrt(rx**2) >= 0).get[0]().value.copy()
     assert_true(r_sq.is_proved())
     print("  [PASS] Items 3 & 9: Horner form, quotient-first isolation, split guards, sound sqrt")
 
@@ -203,7 +203,7 @@ def test_item8_tptp_tstp_smt2() raises:
     # 4. Standard TSTP CNFRefutation formatting
     var ctx = Context()
     var x = Real("x", ctx)
-    var res = prove(exp(x) >= 1 + x)
+    var res = prove(exp(x) >= 1 + x).get[0]().value.copy()
     assert_true(res.is_proved())
     var tstp = format_tstp_proof(ctx.arena(), "exp_lb", prove_result_proof(res).value(), prove_result_proof_root(res))
     assert_true("% SZS status Theorem for exp_lb" in tstp)
@@ -737,11 +737,11 @@ def test_round8_track_local_soundness() raises:
     var ctx7 = Context()
     var x7 = Real("x", ctx7)
     # Out-of-domain `arccos(2) <= pi/2 - arcsin(2)` MUST NOT prove!
-    assert_false(prove(arccos(ctx7.val(2)) <= pi(ctx7) / 2 - arcsin(ctx7.val(2))).is_proved())
+    assert_false(prove(arccos(ctx7.val(2)) <= pi(ctx7) / 2 - arcsin(ctx7.val(2))).get[0]().value.copy().is_proved())
     # Negative-domain `cbrt` bounds work!
-    assert_true(prove(cbrt(x7) >= x7 / 3 - ctx7.rat(2, 3), assume=[x7 <= 0]).is_proved())
+    assert_true(prove(cbrt(x7) >= x7 / 3 - ctx7.rat(2, 3), assume=[x7 <= 0]).get[0]().value.copy().is_proved())
     # `nthrt(2, x) >= 0` for `x >= 0` proves!
-    assert_true(prove(nthrt(2, x7) >= 0, assume=[x7 >= 0]).is_proved())
+    assert_true(prove(nthrt(2, x7) >= 0, assume=[x7 >= 0]).get[0]().value.copy().is_proved())
 
     # 8. `api.mojo`: `ExistsReal` inside `assume=[...]` raises; `LowerBoundAxiom` avoids `__MT_BOUND_Y` capture!
     var ctx8 = Context()
@@ -774,14 +774,14 @@ def test_round8_track_local_soundness() raises:
     var eng = MetiTarskiEngine()
     var cross_var_raised = False
     try:
-        _ = eng.prove_checked(x9a**2 >= 0, real_vars=[x9b])
+        _ = eng.prove_checked(x9a**2 >= 0, real_vars=[x9b]).get[0]().value.copy()
     except:
         cross_var_raised = True
     assert_true(cross_var_raised)
     var s9b = Solver(ctx9b)
     var cross_solver_raised = False
     try:
-        _ = eng.prove_checked(s9b, x9a**2 >= 0, real_vars=[x9a])
+        _ = eng.prove_checked(s9b, x9a**2 >= 0, real_vars=[x9a]).get[0]().value.copy()
     except:
         cross_solver_raised = True
     assert_true(cross_solver_raised)
@@ -809,7 +809,7 @@ def test_round8_track_local_soundness() raises:
     var dc9c = DomainContext()
     dc9c.declare_real(x9c)
     dc9c.declare_real_sym(ctx9c.arena().intern_sym("g_custom"))
-    var out_ax = eng.prove_checked(g9c(x9c) >= 1, dc9c, extra_axioms=s9c.axioms())
+    var out_ax = eng.prove_checked(g9c(x9c) >= 1, dc9c, extra_axioms=s9c.axioms()).get[0]().value.copy()
     assert_true(engine_outcome_is_checked(out_ax))
     var rec_ax = engine_outcome_recipe(out_ax).value().copy()
     assert_true(rec_ax.has_dependency_class(DEP_IMPORTED_STATEMENT))
@@ -991,7 +991,7 @@ def test_round9_track_local_soundness() raises:
     # 8. `axioms.mojo`: `nthrt(4, x)` bounds are KBO-active and prove `x >= 0 => nthrt(4, x) <= (x + 3) / 4`!
     var ctx8 = Context()
     var x8 = Real("x", ctx8)
-    assert_true(prove(nthrt(4, x8) <= (x8 + 3) / 4, assume=[x8 >= 0]).is_proved())
+    assert_true(prove(nthrt(4, x8) <= (x8 + 3) / 4, assume=[x8 >= 0]).get[0]().value.copy().is_proved())
 
     # 9. `formula.mojo`: `parse_exact_rational("1e999999999")` raises; `formula_to_cnf` raises on quantifiers!
     var ov_raised = False
@@ -1089,7 +1089,7 @@ def test_round9_track_local_soundness() raises:
     var c_uncert = Real("c_uncert", ctx13b)
     var eng13 = MetiTarskiEngine()
     var bad_ax = Axiom("uncert_ax", c_uncert**2 + 1 <= 0)
-    var out_bad_ax = eng13.prove_checked(x13b**2 >= 0, real_vars=[x13b], extra_axioms=bad_ax)
+    var out_bad_ax = eng13.prove_checked(x13b**2 >= 0, real_vars=[x13b], extra_axioms=bad_ax).get[0]().value.copy()
     assert_equal(engine_outcome_status(out_bad_ax), ENGINE_REFUSED_DOMAIN)
 
     print("  [PASS] Round-9 Track Local: reconstruct bypass/alpha/subset-ext, poly overflow/horner, kbo wf/DAG, smt2, api, domain_check")
@@ -1230,7 +1230,7 @@ def test_round10_track_local_soundness() raises:
     # Empty `negated_goal_clauses` MUST still return `DOMAIN_EMPTY_GOAL` even when `extra_axioms` is non-empty!
     var eng4 = MetiTarskiEngine()
     var ax_ok = Axiom("ok_ax", x4**2 >= 0)
-    var out_empty = eng4.prove_checked(ctx4.arena(), List[List[Literal]](), dc4, extra_axioms=ax_ok)
+    var out_empty = eng4.prove_checked(ctx4.arena(), List[List[Literal]](), dc4, extra_axioms=ax_ok).get[0]().value.copy()
     assert_equal(engine_outcome_status(out_empty), ENGINE_REFUSED_DOMAIN)
     assert_equal(domain_check_status(engine_outcome_domain_check(out_empty)), DOMAIN_EMPTY_GOAL)
 
@@ -1696,11 +1696,11 @@ def test_round14_track_local_soundness() raises:
     var x_fn = Real("x", ctx_fn)
     var f_neg = Function("neg", ctx_fn)
     var f_exp = Function("exp", ctx_fn)
-    var res_neg = prove(Eq(f_neg(x_fn), -x_fn), config=ProverConfig(max_given=30, use_preflight_refute=False))
+    var res_neg = prove(Eq(f_neg(x_fn), -x_fn), config=ProverConfig(max_given=30, use_preflight_refute=False)).get[0]().value.copy()
     assert_false(res_neg.is_proved())
-    var res_exp = prove(f_exp(x_fn) > 0, config=ProverConfig(max_given=30, use_preflight_refute=False))
+    var res_exp = prove(f_exp(x_fn) > 0, config=ProverConfig(max_given=30, use_preflight_refute=False)).get[0]().value.copy()
     assert_false(res_exp.is_proved())
-    var res_func_neg = prove(Eq(ctx_fn.func("neg", x_fn), -x_fn), config=ProverConfig(max_given=30, use_preflight_refute=False))
+    var res_func_neg = prove(Eq(ctx_fn.func("neg", x_fn), -x_fn), config=ProverConfig(max_given=30, use_preflight_refute=False)).get[0]().value.copy()
     assert_false(res_func_neg.is_proved())
 
     # 4. `tptp.mojo`: `__tptp_u_` escaping is cleanly unescaped in TSTP proofs and unrecognized-function warnings!

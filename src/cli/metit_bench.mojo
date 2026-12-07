@@ -3,8 +3,10 @@
 from std.sys import argv
 from std.time import perf_counter_ns
 from fp.adt import Choice
+from fp.data import Result
 from metitarski import (
     TermArena, Prover, ProverConfig, ProveResult, ProveOutcome, ProofLimit,
+    KBOFailure, kbo_error_message,
     prove_staged, parse_tptp_file,
     prove_result_status, prove_result_proof_root, prove_result_proof,
     STATUS_PROVED, STATUS_EXHAUSTED, STATUS_COUNTEREXAMPLE,
@@ -23,7 +25,7 @@ def _prove_one_goal(
     tlimit_ms: Int,
     rem_ms: Int,
     trace: Bool,
-) raises -> ProveResult:
+) raises -> Result[ProveResult, KBOFailure]:
     if use_explicit:
         var t_start = perf_counter_ns()
         var prover = Prover(
@@ -48,7 +50,7 @@ def _prove_one_goal(
             extra_axioms=axioms,
         )
         # MetiTarski 2.4 `Resolution.sml:272`: if exhausted with `maxalg=100`, rerun with `maxalg=1000`!
-        if prove_result_status(res) == STATUS_EXHAUSTED:
+        if res.is_ok() and prove_result_status(res.get[0]().value) == STATUS_EXHAUSTED:
             var elapsed_ms = Int(Float64(perf_counter_ns() - t_start) / 1.0e6)
             var rem2_ms = rem_ms - elapsed_ms
             if rem2_ms > 200:
@@ -169,7 +171,7 @@ def main() raises:
                     if rem_ms <= 0:
                         last_outcome = ProofLimit()
                         break
-                    var sres = _prove_one_goal(
+                    var sres_result = _prove_one_goal(
                         arena,
                         parsed.subgoal_clauses[si],
                         parsed.axioms,
@@ -178,6 +180,9 @@ def main() raises:
                         rem_ms,
                         trace,
                     )
+                    if sres_result.is_err():
+                        raise Error(kbo_error_message(sres_result.get[1]().value))
+                    var sres = sres_result.get[0]().value.copy()
                     agg_given += sres.given_steps
                     agg_gen += sres.clauses_generated
                     agg_splits += sres.total_splits
@@ -209,7 +214,7 @@ def main() raises:
                     agg_stats,
                 )
             else:
-                res = _prove_one_goal(
+                var res_result = _prove_one_goal(
                     arena,
                     parsed.goal_clauses,
                     parsed.axioms,
@@ -218,6 +223,9 @@ def main() raises:
                     time_ms,
                     trace,
                 )
+                if res_result.is_err():
+                    raise Error(kbo_error_message(res_result.get[1]().value))
+                res = res_result.get[0]().value.copy()
                 if res.is_proved():
                     var proved = prove_result_proof(res)
                     subgoal_proofs.append((proved.value().copy(), prove_result_proof_root(res)))

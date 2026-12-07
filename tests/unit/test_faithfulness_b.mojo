@@ -72,7 +72,7 @@ def test_config_defaults_and_soft_sos() raises:
         AxiomDef("ax_neg", [not_p_a]),
     ]
     var pr_soft = Prover(ProverConfig(max_given=50, use_sos=False, use_preflight_refute=False))
-    var r_soft = pr_soft.prove(a1, [[q_a]], use_auto_axioms=False, extra_axioms=extra)
+    var r_soft = pr_soft.prove(a1, [[q_a]], use_auto_axioms=False, extra_axioms=extra).get[0]().value.copy()
     assert_true(r_soft.is_proved())
     var rec = reconstruct_recipe(a1, [[q_a]], prove_result_proof(r_soft).value(), prove_result_proof_root(r_soft), extra_axioms=extra)
     assert_true(rec.verified)
@@ -91,11 +91,11 @@ def test_config_defaults_and_soft_sos() raises:
     var extra2: List[AxiomDef] = [ax1^, ax2^, ax3^, ax4^]
     var goal2: List[List[Literal]] = [[Literal(False, a2.mk_unary(q2, sa2))]]
     var pr_hard = Prover(ProverConfig(max_given=50, use_sos=True, use_preflight_refute=False, rerun_high_max_alg=False))
-    var r_hard = pr_hard.prove(a2, goal2, use_auto_axioms=False, extra_axioms=extra2)
+    var r_hard = pr_hard.prove(a2, goal2, use_auto_axioms=False, extra_axioms=extra2).get[0]().value.copy()
     assert_false(r_hard.is_proved())
 
     var pr_soft2 = Prover(ProverConfig(max_given=50, use_sos=False, use_preflight_refute=False))
-    var r_soft2 = pr_soft2.prove(a2, goal2, use_auto_axioms=False, extra_axioms=extra2)
+    var r_soft2 = pr_soft2.prove(a2, goal2, use_auto_axioms=False, extra_axioms=extra2).get[0]().value.copy()
     assert_true(r_soft2.is_proved())
     print("  [PASS] Soft SOS vs hard SOS + ProverConfig defaults verified")
 
@@ -142,7 +142,7 @@ def test_paramod_single_path_and_post_subst_ordering() raises:
     var c3: List[Literal] = [Literal(False, a2.mk_binary(SYM_LE, a2.mk_binary(SYM_ADD, fs, fs), a2.mk_int(3)))]
     var goals: List[List[Literal]] = [c1^, c2^, c3^]
     var pr = Prover(ProverConfig(max_given=50, use_preflight_refute=False))
-    var res = pr.prove(a2, goals, use_auto_axioms=False)
+    var res = pr.prove(a2, goals, use_auto_axioms=False).get[0]().value.copy()
     assert_true(res.is_proved())
     var rec = reconstruct_recipe(a2, goals, prove_result_proof(res).value(), prove_result_proof_root(res))
     assert_true(rec.verified)
@@ -165,7 +165,7 @@ def test_eager_recursive_factoring() raises:
     var c2: List[Literal] = [Literal(True, a.mk_unary(sym_p, sk_a))]
     var goals: List[List[Literal]] = [c1^, c2^]
     var pr = Prover(ProverConfig(max_given=30, use_preflight_refute=False))
-    var res = pr.prove(a, goals, use_auto_axioms=False)
+    var res = pr.prove(a, goals, use_auto_axioms=False).get[0]().value.copy()
     assert_true(res.is_proved())
     var rec = reconstruct_recipe(a, goals, prove_result_proof(res).value(), prove_result_proof_root(res))
     assert_true(rec.verified)
@@ -325,7 +325,7 @@ def test_rewrite_inter_reduce_unordered_neq_convs_and_unit_sym() raises:
         [Literal(False, a3.mk_binary(SYM_EQ, gs3, a3.mk_int(1)))],
     ]
     var pr3 = Prover(ProverConfig(max_given=30, use_preflight_refute=False))
-    var r3 = pr3.prove(a3, goals3, use_auto_axioms=False)
+    var r3 = pr3.prove(a3, goals3, use_auto_axioms=False).get[0]().value.copy()
     assert_true(r3.is_proved())
     var rec3 = reconstruct_recipe(a3, goals3, prove_result_proof(r3).value(), prove_result_proof_root(r3))
     assert_true(rec3.verified)
@@ -347,7 +347,7 @@ def test_rewrite_inter_reduce_unordered_neq_convs_and_unit_sym() raises:
         [Literal(True, a4.mk_binary(SYM_EQ, u2, u1))],
     ]
     var pr4 = Prover(ProverConfig(max_given=30, use_preflight_refute=False))
-    var r4 = pr4.prove(a4, goals4, use_auto_axioms=False)
+    var r4 = pr4.prove(a4, goals4, use_auto_axioms=False).get[0]().value.copy()
     assert_true(r4.is_proved())
     var rec4 = reconstruct_recipe(a4, goals4, prove_result_proof(r4).value(), prove_result_proof_root(r4))
     assert_true(rec4.verified)
@@ -366,13 +366,13 @@ def test_posthoc_minimization_and_faithful_pi_bounds() raises:
         [Literal(True, a1.mk_binary(SYM_LE, x, a1.mk_int(5)))],      # needed (x > 5)
     ]
     var pr_noopt = Prover(ProverConfig(max_given=30, optimize_proof=False, use_preflight_refute=False))
-    var r_noopt = pr_noopt.prove(a1, goals, use_auto_axioms=False)
+    var r_noopt = pr_noopt.prove(a1, goals, use_auto_axioms=False).get[0]().value.copy()
     assert_true(r_noopt.is_proved())
     assert_equal(r_noopt.rcf_stats.min_ns, 0)
     assert_equal(len(prove_result_proof(r_noopt).value().steps[Int(prove_result_proof_root(r_noopt))].parents), 4)
 
     var pr_opt = Prover(ProverConfig(max_given=30, optimize_proof=True, use_preflight_refute=False))
-    var r_opt = pr_opt.prove(a1, goals, use_auto_axioms=False)
+    var r_opt = pr_opt.prove(a1, goals, use_auto_axioms=False).get[0]().value.copy()
     assert_true(r_opt.is_proved())
     assert_true(len(prove_result_proof(r_opt).value().steps[Int(prove_result_proof_root(r_opt))].parents) == 2)
     var rec = reconstruct_recipe(a1, goals, prove_result_proof(r_opt).value(), prove_result_proof_root(r_opt))
@@ -419,7 +419,7 @@ def test_inplace_maxalg_1001_retry() raises:
             use_preflight_refute=False,
         )
     )
-    var res = pr.prove(a, goals, use_auto_axioms=False)
+    var res = pr.prove(a, goals, use_auto_axioms=False).get[0]().value.copy()
     assert_true(res.is_proved())
     var rec = reconstruct_recipe(a, goals, prove_result_proof(res).value(), prove_result_proof_root(res))
     assert_true(rec.verified)
@@ -464,7 +464,7 @@ def test_round2_right_collapse_proof_and_reconstruct() raises:
         "fof(split_rc, conjecture, ! [X] : ((X <= -1 | 1 <= X) => exp(abs(X)) >= 2)).",
     )
     var pr = Prover(ProverConfig(max_given=200, use_preflight_refute=False))
-    var res = pr.prove(a2, parsed[1])
+    var res = pr.prove(a2, parsed[1]).get[0]().value.copy()
     assert_true(res.is_proved())
     var rec = reconstruct_recipe(a2, parsed[1], prove_result_proof(res).value(), prove_result_proof_root(res))
     assert_true(rec.verified)
@@ -493,7 +493,7 @@ def test_round2_prover_faithful_preset_weight_and_refl() raises:
     var a = TermArena()
     var p = parse_tptp_conjecture(a, "fof(exp_f, conjecture, ! [X] : (exp(X) >= 1 + X)).")
     var pr_f = Prover(cfg_f)
-    var res_f = pr_f.prove(a, p[1])
+    var res_f = pr_f.prove(a, p[1]).get[0]().value.copy()
     assert_true(res_f.is_proved())
     var rec_f = reconstruct_recipe(a, p[1], prove_result_proof(res_f).value(), prove_result_proof_root(res_f))
     assert_true(rec_f.verified)
@@ -655,7 +655,7 @@ def test_round4_expand_abbrev_eq_symmetry_and_popped_active_simplify() raises:
         Literal(False, a1.mk_binary(SYM_LE, exp_a, a1.mk_int(0))),
     ]
     var pr1 = Prover(ProverConfig(max_given=50, use_preflight_refute=False))
-    var r1 = pr1.prove(a1, [c_abbrev.copy()], use_auto_axioms=False)
+    var r1 = pr1.prove(a1, [c_abbrev.copy()], use_auto_axioms=False).get[0]().value.copy()
     assert_true(r1.is_proved())
     var rec1 = reconstruct_recipe(a1, [c_abbrev.copy()], prove_result_proof(r1).value(), prove_result_proof_root(r1))
     assert_true(rec1.verified, rec1.failure_reason)
@@ -698,7 +698,7 @@ def test_round4_expand_abbrev_eq_symmetry_and_popped_active_simplify() raises:
     var l_neq = Literal(True, a3.mk_binary(SYM_EQ, a3.mk_unary(f_sym, cb3), a3.mk_unary(g_sym, ca3)))
     var goals3: List[List[Literal]] = [[l_eq1, l_eq2], [l_neq]]
     var pr3 = Prover(ProverConfig.faithful(max_given=30))
-    var r3 = pr3.prove(a3, goals3, use_auto_axioms=False)
+    var r3 = pr3.prove(a3, goals3, use_auto_axioms=False).get[0]().value.copy()
     assert_true(r3.is_proved())
     var rec3 = reconstruct_recipe(a3, goals3, prove_result_proof(r3).value(), prove_result_proof_root(r3))
     assert_true(rec3.verified, rec3.failure_reason)
@@ -835,13 +835,13 @@ def test_round6_horner_dominance_tptp_and_pow_pos() raises:
     )
     assert_equal(p_pred[0], "p'taut\\1")
     var pr3 = Prover(ProverConfig(max_given=30, use_preflight_refute=False))
-    var r3 = pr3.prove(a3, p_pred[1], use_auto_axioms=False)
+    var r3 = pr3.prove(a3, p_pred[1], use_auto_axioms=False).get[0]().value.copy()
     assert_true(r3.is_proved())
 
     var a3b = TermArena()
     var p_int = parse_tptp_conjecture(a3b, "fof(int_ok, conjecture, $int(2)).")
     var pr3b = Prover(ProverConfig(max_given=20, use_preflight_refute=False))
-    assert_true(pr3b.prove(a3b, p_int[1], use_auto_axioms=False).is_proved())
+    assert_true(pr3b.prove(a3b, p_int[1], use_auto_axioms=False).get[0]().value.copy().is_proved())
 
     var a3c = TermArena()
     var p_unparen = parse_tptp_conjecture(
@@ -849,7 +849,7 @@ def test_round6_horner_dominance_tptp_and_pow_pos() raises:
         "fof(unparen_q, conjecture, ! [X] : 0 < X => 0 <= X).",
     )
     var pr3c = Prover(ProverConfig(max_given=20, use_preflight_refute=False))
-    assert_true(pr3c.prove(a3c, p_unparen[1], use_auto_axioms=False).is_proved())
+    assert_true(pr3c.prove(a3c, p_unparen[1], use_auto_axioms=False).get[0]().value.copy().is_proved())
 
     # 4. `Thm.isOrderTaut` (`Thm.sml:149`): `pow(x, y) > 0`!
     var a4 = TermArena()
@@ -939,14 +939,14 @@ def test_round7_cad_soundness_smt2_and_reconstruct() raises:
     var as1 = TermArena()
     var smt_d3 = parse_smt2_conjecture(as1, "(assert (distinct true true true))")
     var pr_s1 = Prover(ProverConfig(max_given=20, use_preflight_refute=False))
-    assert_true(pr_s1.prove(as1, smt_d3.goal_clauses, use_auto_axioms=False).is_proved())
+    assert_true(pr_s1.prove(as1, smt_d3.goal_clauses, use_auto_axioms=False).get[0]().value.copy().is_proved())
 
     # 3b. SMT-LIB2 `:chainable` Boolean `=` with >= 3 args (`(= false false true)` is UNSAT!)
     #     and MetiTarski `<=>` alias!
     var as2 = TermArena()
     var smt_eq3 = parse_smt2_conjecture(as2, "(assert (= false false true))")
     var pr_s2 = Prover(ProverConfig(max_given=20, use_preflight_refute=False))
-    assert_true(pr_s2.prove(as2, smt_eq3.goal_clauses, use_auto_axioms=False).is_proved())
+    assert_true(pr_s2.prove(as2, smt_eq3.goal_clauses, use_auto_axioms=False).get[0]().value.copy().is_proved())
 
     var as2b = TermArena()
     var smt_iff = parse_smt2_conjecture(
@@ -954,7 +954,7 @@ def test_round7_cad_soundness_smt2_and_reconstruct() raises:
         "(declare-fun x () Real)(assert (not (<=> (< 0 x) (> x 0))))",
     )
     var pr_s2b = Prover(ProverConfig(max_given=20, use_preflight_refute=False))
-    assert_true(pr_s2b.prove(as2b, smt_iff.goal_clauses, use_auto_axioms=False).is_proved())
+    assert_true(pr_s2b.prove(as2b, smt_iff.goal_clauses, use_auto_axioms=False).get[0]().value.copy().is_proved())
 
     # 3c & 3d. SMT-LIB2 `:chainable` Real comparisons `(< 0 x 2)` and `:left-assoc` `(/ 12 3 2)`!
     var as3 = TermArena()
@@ -963,7 +963,7 @@ def test_round7_cad_soundness_smt2_and_reconstruct() raises:
         "(declare-fun x () Real)(assert (< 0 x 2))(assert (>= x (/ 12 3 2)))",
     )
     var pr_s3 = Prover(ProverConfig(max_given=20, use_preflight_refute=False))
-    assert_true(pr_s3.prove(as3, smt_ch.goal_clauses, use_auto_axioms=False).is_proved())
+    assert_true(pr_s3.prove(as3, smt_ch.goal_clauses, use_auto_axioms=False).get[0]().value.copy().is_proved())
 
     # 3e. `declare-fun` on builtin `sin`/`pi` must NOT taint them as Skolem symbols!
     var as4 = TermArena()
@@ -1064,7 +1064,7 @@ def test_round8_term_rewrite_clause_prover_rcf_and_refute() raises:
         [Literal(False, a5.mk_binary(SYM_EQ, s5, a5.mk_int(0)))],
     ]
     var pr5 = Prover(ProverConfig(max_given=30, use_preflight_refute=False))
-    var r5 = pr5.prove(a5, g5, use_auto_axioms=False)
+    var r5 = pr5.prove(a5, g5, use_auto_axioms=False).get[0]().value.copy()
     assert_true(r5.is_proved())
     assert_true(reconstruct_recipe(a5, g5, prove_result_proof(r5).value(), prove_result_proof_root(r5)).verified)
 
@@ -1074,7 +1074,7 @@ def test_round8_term_rewrite_clause_prover_rcf_and_refute() raises:
     var g11: List[List[Literal]] = [[Literal(True, a11.mk_binary(SYM_LE, x11, a11.mk_int(0)))]]
     var ax11: List[AxiomDef] = [AxiomDef("x_nonpos", [Literal(False, a11.mk_binary(SYM_LE, x11, a11.mk_int(0)))])]
     var pr11 = Prover(ProverConfig(max_given=30, use_preflight_refute=True))
-    var r11 = pr11.prove(a11, g11, use_auto_axioms=False, extra_axioms=ax11)
+    var r11 = pr11.prove(a11, g11, use_auto_axioms=False, extra_axioms=ax11).get[0]().value.copy()
     assert_true(r11.is_proved())
 
     # 13. `check_univ_clause_false` with `SYM_PI` MUST NOT treat `c_pi` existentially!
@@ -1262,7 +1262,7 @@ def test_round9_pow_flags_dag_labels_rw_reduce_and_rcf() raises:
         [Literal(True, a6.mk_unary(sym_q6, sa6))],
     ]
     var pr6 = Prover(ProverConfig(max_given=30, use_preflight_refute=False))
-    var r6 = pr6.prove(a6, g6, use_auto_axioms=False)
+    var r6 = pr6.prove(a6, g6, use_auto_axioms=False).get[0]().value.copy()
     assert_true(r6.is_proved())
     var cone6 = prove_result_proof(r6).value().extract_cone(prove_result_proof_root(r6))
     var saw_ud = False
@@ -1434,7 +1434,7 @@ def test_round10_rcf_provenance_cad_nan_waiting_and_prover() raises:
         [Literal(False, a4.mk_unary(p4, sa4)), Literal(False, a4.mk_unary(q4, sb4))],
     ]
     var pr4 = Prover(ProverConfig(max_given=20, use_preflight_refute=False))
-    var r4 = pr4.prove(a4, g4, use_auto_axioms=False)
+    var r4 = pr4.prove(a4, g4, use_auto_axioms=False).get[0]().value.copy()
     assert_equal(prove_result_status(r4), STATUS_EXHAUSTED)
     assert_false(Bool(prove_result_proof(r4)))
     assert_equal(pr4.splits.depth(), 0)
@@ -1452,7 +1452,7 @@ def test_round10_rcf_provenance_cad_nan_waiting_and_prover() raises:
         [Literal(True, a5.mk_unary(p5, vy5))],
     ]
     var pr5 = Prover(ProverConfig(max_given=30, use_preflight_refute=False))
-    var r5 = pr5.prove(a5, g5, use_auto_axioms=False)
+    var r5 = pr5.prove(a5, g5, use_auto_axioms=False).get[0]().value.copy()
     assert_true(r5.is_proved())
     assert_true(reconstruct_recipe(a5, g5, prove_result_proof(r5).value(), prove_result_proof_root(r5)).verified)
 

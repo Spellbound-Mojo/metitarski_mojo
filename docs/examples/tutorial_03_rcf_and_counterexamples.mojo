@@ -51,14 +51,14 @@ def demo_split_stack_and_counterexamples() raises:
     var r1 = prove(
         (Min(x, y) + Max(x, y) <= x + y) & (x + y <= Min(x, y) + Max(x, y)),
         staged=True,
-    )
+    ).get[0]().value.copy()
     assert_true(r1.is_proved())
     assert_true(r1.total_splits >= 1)
     assert_true(r1.total_backtracks >= 1)
     print("[SplitStack] minmax_split | splits:", r1.total_splits, "| backtracks:", r1.total_backtracks)
 
     # False conjecture: caught pre-flight with 0 Z3 calls, and `refute` returns the witness.
-    var r2 = prove(sin(x) >= x, assume=[x > 0], config=ProverConfig(max_given=50))
+    var r2 = prove(sin(x) >= x, assume=[x > 0], config=ProverConfig(max_given=50)).get[0]().value.copy()
     assert_equal(prove_result_status(r2), STATUS_COUNTEREXAMPLE)
     assert_equal(r2.rcf_stats.smt_calls, 0)
     var wit = refute(sin(x) >= x, assume=[x > 0])

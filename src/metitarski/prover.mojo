@@ -17,7 +17,7 @@ from .clause import (
     merge_labels, clause_subsumes,
 )
 from .kbo import (
-    kbo_compare_checked, kbo_error_message, select_maximal_literals_checked,
+    kbo_compare_checked, select_maximal_literals_checked,
     KBO_GREATER, KBO_LESS, KBOFailure,
 )
 from .arith import simplify_clause_arith_checked
@@ -2284,7 +2284,7 @@ struct Prover(Movable):
 
         return Ok(True)
 
-    def prove_checked(
+    def prove(
         mut self,
         mut arena: TermArena,
         negated_goal_clauses: List[List[Literal]],
@@ -2483,19 +2483,6 @@ struct Prover(Movable):
         var outcome: Choice[ProveOutcome] = ProofExhausted()
         return Ok(self._make_result(outcome^))
 
-    def prove(
-        mut self,
-        mut arena: TermArena,
-        negated_goal_clauses: List[List[Literal]],
-        use_auto_axioms: Bool = True,
-        extra_axioms: List[AxiomDef] = List[AxiomDef](),
-    ) raises -> ProveResult:
-        """Temporary raising adapter; use `prove_checked`."""
-        var result = self.prove_checked(arena, negated_goal_clauses, use_auto_axioms, extra_axioms)
-        if result.is_err():
-            raise Error(kbo_error_message(result.get[1]().value))
-        return result.get[0]().value.copy()
-
 
 def prove_staged(
     mut arena: TermArena,
@@ -2504,8 +2491,8 @@ def prove_staged(
     stage1_given: Int = 250,
     rcf_tlimit_ms: Int = 250,
     time_limit_ms: Int = 0,
-) raises -> ProveResult:
-    """Two-stage MetiTarski search: fast Tier-0 pass followed by extended Tier-1 + SplitStack pass."""
+) raises -> Result[ProveResult, KBOFailure]:
+    """Two-stage MetiTarski search with typed KBO evaluation failures."""
     var t0_ns = perf_counter_ns()
     var stage0_time = (time_limit_ms // 3) if time_limit_ms > 0 else 0
     if time_limit_ms > 0 and stage0_time < 500:
@@ -2524,7 +2511,9 @@ def prove_staged(
         )
     )
     var r0 = p0.prove(arena, negated_goal_clauses)
-    if r0.is_proved() or r0.is_counterexample():
+    if r0.is_err():
+        return r0^
+    if r0.get[0]().value.is_proved() or r0.get[0]().value.is_counterexample():
         return r0^
 
     var rem_time = 0

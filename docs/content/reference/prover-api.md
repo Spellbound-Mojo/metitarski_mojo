@@ -149,17 +149,16 @@ def prove(
     negated_goal_clauses: List[List[Literal]],
     use_auto_axioms: Bool = True,
     extra_axioms: List[AxiomDef] = List[AxiomDef](),
-) raises -> ProveResult
+) raises -> Result[ProveResult, KBOFailure]
 ```
 
 </div>
 
-Temporary raising adapter; use `prove_checked`.
+Refute `negated_goal_clauses` together with auto-included special-function bound axioms.
 
 | Method | Signature | Description |
 |---|---|---|
 | `__init__` | `__init__(validated: ValidatedProverConfig) raises` | Create a prover after revalidating the supplied configuration marker. *(+1 overload)* |
-| `prove_checked` | `prove_checked(mut arena: TermArena, negated_goal_clauses: List[List[Literal]], use_auto_axioms: Bool = True, extra_axioms: List[AxiomDef] = List[AxiomDef]()) raises -> Result[ProveResult, KBOFailure]` | Refute `negated_goal_clauses` together with auto-included special-function bound axioms. |
 
 <details class="api-overloads" markdown="1">
 <summary>All overloaded signatures on `Prover` (2 signatures)</summary>
@@ -225,12 +224,12 @@ def prove_staged(
     stage1_given: Int = 250,
     rcf_tlimit_ms: Int = 250,
     time_limit_ms: Int = 0,
-) raises -> ProveResult
+) raises -> Result[ProveResult, KBOFailure]
 ```
 
 </div>
 
-Two-stage MetiTarski search: fast Tier-0 pass followed by extended Tier-1 + SplitStack pass.
+Two-stage MetiTarski search with typed KBO evaluation failures.
 
 ## TPTP parsing { #tptp-parsing }
 

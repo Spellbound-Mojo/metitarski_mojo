@@ -100,7 +100,7 @@ def prove_checked(
     negated_goal_clauses: List[List[Literal]],
     domain_ctx: DomainContext,
     extra_axioms: List[AxiomDef] = List[AxiomDef](),
-) raises -> EngineOutcome
+) raises -> EngineResult
 ```
 
 </div>
@@ -117,20 +117,20 @@ def prove_checked(
     domain_ctx: DomainContext,
     assume: List[Formula] = List[Formula](),
     extra_axioms: List[AxiomDef] = List[AxiomDef](),
-) raises -> EngineOutcome
+) raises -> EngineResult
 def prove_checked(
     self,
     claim: Formula,
     real_vars: List[Expr],
     assume: List[Formula] = List[Formula](),
     extra_axioms: List[AxiomDef] = List[AxiomDef](),
-) raises -> EngineOutcome
+) raises -> EngineResult
 def prove_checked(
     self,
     solver: Solver,
     claim: Formula,
     real_vars: List[Expr],
-) raises -> EngineOutcome
+) raises -> EngineResult
 ```
 
 </details>
@@ -310,6 +310,7 @@ any `z3_mojo` obligation as `DEP_EXTERNAL`) and rejects any tampered or invalid 
 | `ENGINE_INCOMPLETE` | `3` | Prover did not close a proof within the configured budget |
 | `ENGINE_VERIFY_FAILED` | `4` | Independent proof-cone verifier rejected the proof |
 | `EngineOutcome` | `Choice[EngineOutcomeKind]` | — |
+| `EngineResult` | `Result[EngineOutcome, KBOFailure]` | — |
 | `DOMAIN_OK` | `0` | All ordered and special-function variables are certified finite real |
 | `DOMAIN_MISSING_REAL_GUARD` | `1` | One or more symbols are missing from `DomainContext` |
 | `DOMAIN_EMPTY_GOAL` | `2` | No goal clauses were supplied |

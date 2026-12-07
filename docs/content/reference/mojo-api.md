@@ -119,8 +119,8 @@ s.pop()
 | `to_clauses` | `to_clauses(claim: Formula) raises -> List[List[Literal]]` | Build the negated-conjecture CNF clauses combining all active assumptions with `~claim`. |
 | `check_sat` | `check_sat(mut rcf: RCFEngine) raises -> UInt8` | Check algebraic satisfiability of the solver's active assumptions using `rcf`. *(+1 overload)* |
 | `refute` | `refute(claim: Formula, max_samples: Int = 256) raises -> Optional[Dict[String, Float64]]` | Search for a numerical counterexample refuting `claim` under all active assumptions. |
-| `prove` | `prove(claim: Formula, staged: Bool = False) raises -> ProveResult` | Prove `claim` under all active assumptions and user axioms using this solver's `ProverConfig`. |
-| `prove_staged` | `prove_staged(claim: Formula) raises -> ProveResult` | Prove `claim` under all active assumptions and user axioms using two-stage Tier-0/Tier-1 search. |
+| `prove` | `prove(claim: Formula, staged: Bool = False) raises -> Result[ProveResult, KBOFailure]` | Prove `claim` under all active assumptions and user axioms using this solver's `ProverConfig`. |
+| `prove_staged` | `prove_staged(claim: Formula) raises -> Result[ProveResult, KBOFailure]` | Prove `claim` under all active assumptions and user axioms using two-stage Tier-0/Tier-1 search. |
 
 <details class="api-overloads" markdown="1">
 <summary>All overloaded signatures on `Solver` (4 signatures)</summary>
@@ -262,7 +262,7 @@ def prove(
     axioms: List[AxiomDef] = List[AxiomDef](),
     config: ProverConfig = ProverConfig(),
     staged: Bool = False,
-) raises -> ProveResult
+) raises -> Result[ProveResult, KBOFailure]
 ```
 
 </div>

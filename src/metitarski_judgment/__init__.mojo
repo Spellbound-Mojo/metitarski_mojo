@@ -16,7 +16,7 @@ from .reconstruct import (
     OP_PRODUCT_SPLIT, OP_CASE_SPLIT, OP_RCF_NATIVE, OP_RCF_EXTERNAL_CLAIM,
 )
 from .engine import (
-    MetiTarskiEngine, EngineDescriptorInfo, EngineOutcome, EngineOutcomeKind,
+    MetiTarskiEngine, EngineDescriptorInfo, EngineOutcome, EngineOutcomeKind, EngineResult,
     EngineCheckedProof, EngineDomainRefusal, EngineCounterexample,
     EngineIncomplete, EngineVerificationFailure,
     engine_outcome_status, engine_outcome_is_checked, engine_outcome_message,

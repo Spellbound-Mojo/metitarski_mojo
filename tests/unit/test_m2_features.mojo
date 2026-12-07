@@ -62,7 +62,7 @@ def test_preflight_counterexample_refutation() raises:
         var a = TermArena()
         var parsed = parse_tptp_conjecture(a, false_problems[i])
         var prover = Prover(ProverConfig(max_given=50))
-        var res = prover.prove(a, parsed[1])
+        var res = prover.prove(a, parsed[1]).get[0]().value.copy()
         assert_true(res.is_counterexample())
         assert_equal(res.rcf_stats.smt_calls, 0)
     print("  [PASS] Gate MT-G4: All", len(false_problems), "false conjectures refuted pre-flight with 0 SMT calls")
@@ -74,7 +74,7 @@ def test_split_stack_backtracking_and_minmax() raises:
     var src1 = "fof(split_disj, conjecture, ! [X] : ((X <= -1 | 1 <= X) => exp(abs(X)) >= 2))."
     var a1 = TermArena()
     var p1 = parse_tptp_conjecture(a1, src1)
-    var r1 = prove_staged(a1, p1[1])
+    var r1 = prove_staged(a1, p1[1]).get[0]().value.copy()
     assert_true(r1.is_proved())
     var cone1 = prove_result_proof(r1).value().extract_cone(prove_result_proof_root(r1))
     assert_true(len(cone1) >= 3)
@@ -84,7 +84,7 @@ def test_split_stack_backtracking_and_minmax() raises:
     var src2 = "fof(minmax_sum, conjecture, ! [X, Y] : (min(X, Y) + max(X, Y) <= X + Y & X + Y <= min(X, Y) + max(X, Y)))."
     var a2 = TermArena()
     var p2 = parse_tptp_conjecture(a2, src2)
-    var r2 = prove_staged(a2, p2[1])
+    var r2 = prove_staged(a2, p2[1]).get[0]().value.copy()
     assert_true(r2.is_proved())
     assert_true(r2.total_splits >= 1)
     assert_true(r2.total_backtracks >= 1)
@@ -116,7 +116,7 @@ def test_extended_special_function_families() raises:
     for i in range(len(problems)):
         var a = TermArena()
         var parsed = parse_tptp_conjecture(a, problems[i])
-        var res = prove_staged(a, parsed[1])
+        var res = prove_staged(a, parsed[1]).get[0]().value.copy()
         if not res.is_proved():
             print("  [FAIL]", parsed[0], "status:", Int(prove_result_status(res)), "given:", res.given_steps)
         assert_true(res.is_proved())
@@ -135,7 +135,7 @@ def test_faithful_tptp_dialect_and_rules() raises:
         a1,
         "fof(interval_dec, conjecture, ! [X] : (X : (= .1, .5 =) => exp(X) > 1 + .1)).",
     )
-    var r1 = prove_staged(a1, p1[1])
+    var r1 = prove_staged(a1, p1[1]).get[0]().value.copy()
     assert_true(r1.is_proved())
 
     # 2. Existential conjecture `? [X] : cosh(X) > 100`.
@@ -144,7 +144,7 @@ def test_faithful_tptp_dialect_and_rules() raises:
         a2,
         "fof(exists_cosh, conjecture, ? [X] : (0 < X & cosh(X) > 100)).",
     )
-    var r2 = prove_staged(a2, p2[1])
+    var r2 = prove_staged(a2, p2[1]).get[0]().value.copy()
     assert_true(r2.is_proved())
 
     # 3. Squared special function `tanh(X)^2 <= X^2` (tests `sf <= A/sf` preservation!).
@@ -153,7 +153,7 @@ def test_faithful_tptp_dialect_and_rules() raises:
         a3,
         "fof(tanh_sq, conjecture, ! [X] : tanh(X)^2 <= X^2).",
     )
-    var r3 = prove_staged(a3, p3[1])
+    var r3 = prove_staged(a3, p3[1]).get[0]().value.copy()
     assert_true(r3.is_proved())
 
     # 4. `equals_split_clause` and `square_split_clause` unit checks.
@@ -184,7 +184,7 @@ def test_phase_a_calculus_parity() raises:
         "fof(demod_const, conjecture, ! [X] : (X = 2 => X^2 <= 4)).",
     )
     var pr1 = Prover(ProverConfig(max_given=50, use_preflight_refute=False))
-    var r1 = pr1.prove(a1, p1[1], use_auto_axioms=False)
+    var r1 = pr1.prove(a1, p1[1], use_auto_axioms=False).get[0]().value.copy()
     assert_true(r1.is_proved())
     var rec1 = reconstruct_recipe(a1, p1[1], prove_result_proof(r1).value(), prove_result_proof_root(r1))
     assert_true(rec1.verified)
@@ -199,7 +199,7 @@ def test_phase_a_calculus_parity() raises:
     var goal_lit = Literal(False, a2.mk_binary(SYM_LE, a2.mk_unary(fn_f, sk_a), a2.mk_int(0)))
     var goals2: List[List[Literal]] = [[def_lit], [goal_lit]]
     var pr2 = Prover(ProverConfig(max_given=50, use_preflight_refute=False))
-    var r2 = pr2.prove(a2, goals2, use_auto_axioms=False)
+    var r2 = pr2.prove(a2, goals2, use_auto_axioms=False).get[0]().value.copy()
     assert_true(r2.is_proved())
     var rec2 = reconstruct_recipe(a2, goals2, prove_result_proof(r2).value(), prove_result_proof_root(r2))
     assert_true(rec2.verified)
@@ -211,7 +211,7 @@ def test_phase_a_calculus_parity() raises:
     var bad_le = Literal(False, a3.mk_binary(SYM_LE, a3.mk_int(2), v3))
     var goals3: List[List[Literal]] = [[neq_lit, bad_le]]
     var pr3 = Prover(ProverConfig(max_given=50, use_preflight_refute=False))
-    var r3 = pr3.prove(a3, goals3, use_auto_axioms=False)
+    var r3 = pr3.prove(a3, goals3, use_auto_axioms=False).get[0]().value.copy()
     assert_true(r3.is_proved())
     var rec3 = reconstruct_recipe(a3, goals3, prove_result_proof(r3).value(), prove_result_proof_root(r3))
     assert_true(rec3.verified)

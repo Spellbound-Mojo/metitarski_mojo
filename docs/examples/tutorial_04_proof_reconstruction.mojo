@@ -18,12 +18,12 @@ def main() raises:
 
     # 1. Without finite-real guards, ordered/special-function goals are refused.
     var empty_vars = List[Expr]()
-    var refused = engine.prove_checked(exp(x) > 0, real_vars=empty_vars)
+    var refused = engine.prove_checked(exp(x) > 0, real_vars=empty_vars).get[0]().value.copy()
     assert_equal(engine_outcome_status(refused), ENGINE_REFUSED_DOMAIN)
     print("[Domain Refused]", engine_outcome_message(refused))
 
     # 2. Once real(x) is certified, cos(x) - 1 + x^2/2 >= 0 proves with ZERO external claims.
-    var out2 = engine.prove_checked(cos(x) - 1 + x**2 / 2 >= 0, real_vars=[x])
+    var out2 = engine.prove_checked(cos(x) - 1 + x**2 / 2 >= 0, real_vars=[x]).get[0]().value.copy()
     assert_equal(engine_outcome_status(out2), ENGINE_PROVED_CHECKED)
     var rec2 = engine_outcome_recipe(out2).value().copy()
     assert_true(rec2.verified)
@@ -36,7 +36,7 @@ def main() raises:
         RatVal(1, 2, ctx) * ln(x / y) > (x - y) / (x + y),
         real_vars=[x, y],
         assume=[y > 0, y < x],
-    )
+    ).get[0]().value.copy()
     assert_true(engine_outcome_is_checked(out3))
     var rec3 = engine_outcome_recipe(out3).value().copy()
     assert_true(rec3.has_external_claims())
@@ -44,6 +44,6 @@ def main() raises:
     print("[Verified External] ln_ratio | ops:", len(rec3.ops), "| external_claims:", len(rec3.external_claims))
 
     # 4. Division-by-zero safety: unguarded `1 / x != 0` is NOT proved, guarded IS proved.
-    assert_false(engine_outcome_is_checked(engine.prove_checked(Ne(1 / x, 0), real_vars=[x])))
-    assert_true(engine_outcome_is_checked(engine.prove_checked(Ne(1 / x, 0), real_vars=[x], assume=[Ne(x, 0)])))
+    assert_false(engine_outcome_is_checked(engine.prove_checked(Ne(1 / x, 0), real_vars=[x]).get[0]().value.copy()))
+    assert_true(engine_outcome_is_checked(engine.prove_checked(Ne(1 / x, 0), real_vars=[x], assume=[Ne(x, 0)]).get[0]().value.copy()))
     print("[Div-Zero Safe] Unguarded 1/x != 0 rejected; guarded x != 0 => 1/x != 0 verified.")

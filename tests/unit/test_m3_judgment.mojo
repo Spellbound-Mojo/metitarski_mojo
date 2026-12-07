@@ -40,7 +40,7 @@ def test_mt_g5_scalar_domain_and_divzero_soundness() raises:
     var x1 = a1.fresh_skolem("x")
     var neg_exp_pos = Literal(False, a1.mk_binary(SYM_LE, a1.mk_unary(SYM_EXP, x1), a1.mk_int(0)))
     var empty_ctx = DomainContext()
-    var r_refused = engine.prove_checked(a1, [[neg_exp_pos]], empty_ctx)
+    var r_refused = engine.prove_checked(a1, [[neg_exp_pos]], empty_ctx).get[0]().value.copy()
     assert_equal(engine_outcome_status(r_refused), ENGINE_REFUSED_DOMAIN)
     assert_true(len(domain_missing_real_symbols(engine_outcome_domain_check(r_refused))) == 1)
 
@@ -48,19 +48,19 @@ def test_mt_g5_scalar_domain_and_divzero_soundness() raises:
     var a2 = TermArena()
     var x2 = a2.fresh_skolem("x")
     var neg_sin_le1 = Literal(True, a2.mk_binary(SYM_LE, a2.mk_unary(SYM_SIN, x2), a2.mk_int(1)))
-    var r_sin_refused = engine.prove_checked(a2, [[neg_sin_le1]], empty_ctx)
+    var r_sin_refused = engine.prove_checked(a2, [[neg_sin_le1]], empty_ctx).get[0]().value.copy()
     assert_equal(engine_outcome_status(r_sin_refused), ENGINE_REFUSED_DOMAIN)
 
     # 3. Once real(x) IS declared, both `exp(x) > 0` and `sin(x) <= 1` prove and independently verify!
     var ctx1 = DomainContext()
     ctx1.declare_real(a1, x1)
-    var r_ok1 = engine.prove_checked(a1, [[neg_exp_pos]], ctx1)
+    var r_ok1 = engine.prove_checked(a1, [[neg_exp_pos]], ctx1).get[0]().value.copy()
     assert_true(engine_outcome_is_checked(r_ok1))
     assert_true(engine_outcome_recipe(r_ok1).value().verified)
 
     var ctx2 = DomainContext()
     ctx2.declare_real(a2, x2)
-    var r_ok2 = engine.prove_checked(a2, [[neg_sin_le1]], ctx2)
+    var r_ok2 = engine.prove_checked(a2, [[neg_sin_le1]], ctx2).get[0]().value.copy()
     assert_true(engine_outcome_is_checked(r_ok2))
     assert_true(engine_outcome_recipe(r_ok2).value().verified)
 
@@ -71,23 +71,23 @@ def test_mt_g5_scalar_domain_and_divzero_soundness() raises:
     var neg_div_eq = Literal(True, a3.mk_binary(SYM_EQ, a3.mk_binary(SYM_DIV, x3, x3), a3.mk_int(1)))
     var ctx3 = DomainContext()
     ctx3.declare_real(a3, x3)
-    var r_div = engine.prove_checked(a3, [[neg_div_eq]], ctx3)
+    var r_div = engine.prove_checked(a3, [[neg_div_eq]], ctx3).get[0]().value.copy()
     assert_false(engine_outcome_is_checked(r_div))
 
     var a4 = TermArena()
     var p4 = parse_tptp_conjecture(a4, "fof(inv_nz_unguarded, conjecture, ! [X] : (1 / X != 0)).")
-    var r4 = engine.prove_checked(a4, p4[1], _declare_all_skolems_real(a4))
+    var r4 = engine.prove_checked(a4, p4[1], _declare_all_skolems_real(a4)).get[0]().value.copy()
     assert_false(engine_outcome_is_checked(r4))
 
     var a5 = TermArena()
     var p5 = parse_tptp_conjecture(a5, "fof(inv_nz_guarded, conjecture, ! [X] : (X != 0 => 1 / X != 0)).")
-    var r5 = engine.prove_checked(a5, p5[1], _declare_all_skolems_real(a5))
+    var r5 = engine.prove_checked(a5, p5[1], _declare_all_skolems_real(a5)).get[0]().value.copy()
     assert_true(engine_outcome_is_checked(r5))
     assert_true(engine_outcome_recipe(r5).value().verified)
 
     var a6 = TermArena()
     var p6 = parse_tptp_conjecture(a6, "fof(zero_div_unguarded, conjecture, ! [X] : (0 / X = 0)).")
-    var r6 = engine.prove_checked(a6, p6[1], _declare_all_skolems_real(a6))
+    var r6 = engine.prove_checked(a6, p6[1], _declare_all_skolems_real(a6)).get[0]().value.copy()
     assert_false(engine_outcome_is_checked(r6))
 
     # 5. Pole soundness (modeled on `nfm-middle-right-verify-2`, where MetiTarski 2.4 relies on
@@ -98,7 +98,7 @@ def test_mt_g5_scalar_domain_and_divzero_soundness() raises:
         a7,
         "fof(atan_pole_unsafe, conjecture, ! [X] : ((0 < X & X < 2) => -3*pi/4 < arctan(1 / (X - 1)))).",
     )
-    var r7 = engine.prove_checked(a7, p7[1], _declare_all_skolems_real(a7))
+    var r7 = engine.prove_checked(a7, p7[1], _declare_all_skolems_real(a7)).get[0]().value.copy()
     assert_false(engine_outcome_is_checked(r7))
 
     var a8 = TermArena()
@@ -106,7 +106,7 @@ def test_mt_g5_scalar_domain_and_divzero_soundness() raises:
         a8,
         "fof(atan_pole_free, conjecture, ! [X] : ((11/10 < X & X < 2) => -3*pi/4 < arctan(1 / (X - 1)))).",
     )
-    var r8 = engine.prove_checked(a8, p8[1], _declare_all_skolems_real(a8))
+    var r8 = engine.prove_checked(a8, p8[1], _declare_all_skolems_real(a8)).get[0]().value.copy()
     assert_true(engine_outcome_is_checked(r8))
     assert_true(engine_outcome_recipe(r8).value().verified)
 
@@ -133,7 +133,7 @@ def test_mt_g6_table1_reconstruction_and_evidence_labels() raises:
         var a = TermArena()
         var parsed = parse_tptp_conjecture(a, tptp_cases[i])
         var ctx = _declare_all_skolems_real(a)
-        var out = engine.prove_checked(a, parsed[1], ctx)
+        var out = engine.prove_checked(a, parsed[1], ctx).get[0]().value.copy()
         if not engine_outcome_is_checked(out):
             print("  [FAIL MT-G6]", parsed[0], "status:", Int(engine_outcome_status(out)), "msg:", engine_outcome_message(out))
         assert_true(engine_outcome_is_checked(out))
@@ -163,7 +163,7 @@ def test_mt_g8_adversarial_fault_injection() raises:
     var parsed = parse_tptp_conjecture(a, "fof(cos_t, conjecture, ! [X] : (cos(X) - 1 + X^2/2 >= 0)).")
     var ctx = _declare_all_skolems_real(a)
     var engine = MetiTarskiEngine()
-    var ok_out = engine.prove_checked(a, parsed[1], ctx)
+    var ok_out = engine.prove_checked(a, parsed[1], ctx).get[0]().value.copy()
     assert_true(engine_outcome_is_checked(ok_out))
     var base_res = engine_outcome_prove_result(ok_out).value().copy()
 
@@ -216,7 +216,7 @@ def test_mt_g8_adversarial_fault_injection() raises:
     # Fault 6: Corrupted `alg_lit_del` inside the proof cone of `exp_t` (fabricating a literal)!
     var a_exp = TermArena()
     var p_exp = parse_tptp_conjecture(a_exp, "fof(exp_t, conjecture, ! [X] : ((0 <= X & X <= 1) => exp(X - X^2) <= 1 + X)).")
-    var out_exp = engine.prove_checked(a_exp, p_exp[1], _declare_all_skolems_real(a_exp))
+    var out_exp = engine.prove_checked(a_exp, p_exp[1], _declare_all_skolems_real(a_exp)).get[0]().value.copy()
     assert_true(engine_outcome_is_checked(out_exp))
     var res_exp = engine_outcome_prove_result(out_exp).value().copy()
     var p6 = prove_result_proof(res_exp).value().copy()

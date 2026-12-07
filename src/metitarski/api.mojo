@@ -11,6 +11,7 @@ parsing needed.
 from std.collections import Dict
 from std.memory import ArcPointer
 from std.time import perf_counter_ns
+from fp.data import Result
 from apn_mojo import Integer, Rational
 from .term import (
     TermArena, TermId, SymId,
@@ -36,6 +37,7 @@ from .formula import (
 from .rcf import RCFEngine
 from .refute import preflight_refute
 from .prover import Prover
+from .kbo import KBOFailure
 from .prover_config import (
     ProverConfig, ValidatedProverConfig,
     validate_prover_config, config_validation_message, _validated_config_or_raise,
@@ -1562,7 +1564,7 @@ struct Solver(Copyable, Movable):
             raise Error("metitarski: Solver.refute() claim belongs to a different Context")
         return refute(claim, assume=self._assumptions, max_samples=max_samples)
 
-    def prove(self, claim: Formula, staged: Bool = False) raises -> ProveResult:
+    def prove(self, claim: Formula, staged: Bool = False) raises -> Result[ProveResult, KBOFailure]:
         """Prove `claim` under all active assumptions and user axioms using this solver's `ProverConfig`."""
         if not _same_owner(self._ctx._owner, claim._owner):
             raise Error("metitarski: Solver.prove() claim belongs to a different Context")
@@ -1574,7 +1576,7 @@ struct Solver(Copyable, Movable):
             staged=staged,
         )
 
-    def prove_staged(self, claim: Formula) raises -> ProveResult:
+    def prove_staged(self, claim: Formula) raises -> Result[ProveResult, KBOFailure]:
         """Prove `claim` under all active assumptions and user axioms using two-stage Tier-0/Tier-1 search."""
         return self.prove(claim, staged=True)
 
@@ -1585,7 +1587,7 @@ def prove(
     axioms: List[AxiomDef] = List[AxiomDef](),
     config: ProverConfig = ProverConfig(),
     staged: Bool = False,
-) raises -> ProveResult:
+) raises -> Result[ProveResult, KBOFailure]:
     """Prove a universally quantified real inequality `claim` under optional `assume` hypotheses and `axioms`.
 
     Negates `claim` (and asserts each hypothesis in `assume` positively),
@@ -1609,7 +1611,9 @@ def prove(
         cfg0.axiom_tier = 0
         var p0 = Prover(cfg0)
         var r0 = p0.prove(claim._owner[].arena, clauses, extra_axioms=axioms)
-        if r0.is_proved() or r0.is_counterexample():
+        if r0.is_err():
+            return r0^
+        if r0.get[0]().value.is_proved() or r0.get[0]().value.is_counterexample():
             return r0^
         var rem_time = 0
         if config.time_limit_ms > 0:
