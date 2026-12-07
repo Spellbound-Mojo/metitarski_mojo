@@ -27,6 +27,23 @@ All 885 problem statuses exactly matched the previous 15-second baseline
 (`664` proved, `40` exhausted, `181` limited). Total eight-worker wall time was
 435.4 seconds.
 
+## Checked Result migration benchmark
+
+At commit `67dd9c6`, two independent eight-worker runs used the same 15-second
+per-problem limit and 1,000 ms Z3 query limit:
+
+| Run | PROVED | EXHAUSTED | LIMIT | Wall time |
+|---|---:|---:|---:|---:|
+| First | 663 | 40 | 182 | 434.1 s |
+| Confirmation | 653 | 41 | 191 | 465.5 s |
+
+These parallel runs were resource-variable. Eleven distinct baseline-proved
+problems returned `LIMIT` in at least one run; **all 11 proved in a serial rerun**
+with the same limits and zero SMT unknowns. No persistent semantic proof
+regression was reproduced, but neither parallel run exactly matched the stable
+664-proved baseline. The second run also moved `ellipse-check-1` from `LIMIT` to
+`EXHAUSTED`.
+
 ## Summary results
 
 | Metric | MetiTarski Mojo | Original MetiTarski 2.4 (Poly/ML + Z3 5.3.3) |
