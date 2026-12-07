@@ -154,11 +154,12 @@ def prove(
 
 </div>
 
-Refute `negated_goal_clauses` together with auto-included special-function bound axioms.
+Temporary raising adapter; use `prove_checked`.
 
 | Method | Signature | Description |
 |---|---|---|
 | `__init__` | `__init__(validated: ValidatedProverConfig) raises` | Create a prover after revalidating the supplied configuration marker. *(+1 overload)* |
+| `prove_checked` | `prove_checked(mut arena: TermArena, negated_goal_clauses: List[List[Literal]], use_auto_axioms: Bool = True, extra_axioms: List[AxiomDef] = List[AxiomDef]()) raises -> Result[ProveResult, KBOFailure]` | Refute `negated_goal_clauses` together with auto-included special-function bound axioms. |
 
 <details class="api-overloads" markdown="1">
 <summary>All overloaded signatures on `Prover` (2 signatures)</summary>

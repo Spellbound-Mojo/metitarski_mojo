@@ -157,6 +157,16 @@ fof(sqrt_problem_1, conjecture, ! [X] : ((0 <= X & X <= 2) => sqrt(X) + sqrt(3) 
     print("  [PASS] TPTP exp(-X^2) <= 1 | given:", r3.given_steps, "smt:", r3.rcf_stats.smt_calls)
 
 
+def test_checked_prover_result() raises:
+    var arena = TermArena()
+    var x = arena.fresh_skolem("x")
+    var negated = Literal(True, arena.mk_binary(SYM_LE, arena.mk_int(0), arena.mk_binary(SYM_POW, x, arena.mk_int(2))))
+    var prover = Prover(ProverConfig(max_given=20))
+    var result = prover.prove_checked(arena, [[negated]])
+    assert_true(result.is_ok())
+    assert_true(result.get[0]().value.is_proved())
+
+
 def _assert_config_error(config: ProverConfig, field: String) raises:
     var result = validate_prover_config(config)
     assert_false(result.is_ok())

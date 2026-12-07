@@ -523,7 +523,7 @@ def test_round2_prover_faithful_preset_weight_and_refl() raises:
     _ = pr3.splits.push_split(s_l1, [s_r1], [s_l1, s_r1], List[Int32](), ProofId(0), 1.0, True)
     var last_unk = 0
     var out_sos = 200
-    var rec_hit = pr3._try_waiting_empty_recovery(a2, True, last_unk, out_sos)
+    var rec_hit = pr3._try_waiting_empty_recovery(a2, True, last_unk, out_sos).get[0]().value.copy()
     # `outside_limit_hit=True` skips `unforced_backtrack`, proceeds to `maxalg=1001` retry (resetting stack),
     # and MUST preserve `waiting.max_weight == DEFAULT_MAX_WEIGHT` (NOT zeroing it)!
     assert_equal(pr3.splits.total_unforced_backtracks, 0)
@@ -602,7 +602,7 @@ def test_round3_nonground_rcf_eq_net_factor_only_shortest_label_and_abs() raises
     pr3.units.add(a3, lit_not_p3, pid_u3, List[Int32]())
     var pid3 = pr3.proof.record(INF_ASSUME, [lit_p3, lit_sin3], List[ProofId](), "goal_0")
     var given3 = Clause(0, [lit_p3, lit_sin3], List[Int32](), True, 1.0, pid3, "goal_0")
-    var pop_res = pr3._process_popped_algebraic(a3, given3)
+    var pop_res = pr3._process_popped_algebraic(a3, given3).get[0]().value.copy()
     assert_false(pop_res[0])              # did NOT proceed straight to activation!
     assert_false(Bool(pop_res[1]))        # not empty/globally proved
     assert_false(pr3.waiting.is_empty())  # simplified clause re-queued in `waiting`!
@@ -623,7 +623,7 @@ def test_round3_nonground_rcf_eq_net_factor_only_shortest_label_and_abs() raises
     var batch = List[_DerivedClause]()
     batch.append(_DerivedClause(List[Literal](), [sp1[0], sp2[0]], True, INF_DECISION, [pid_p2], "e_long"))
     batch.append(_DerivedClause(List[Literal](), [sp1[0]], True, INF_DECISION, [pid_p1], "e_short"))
-    var adm = pr4._admit_step_derived(a4, batch, 1.0, [sp1[0], sp2[0]])
+    var adm = pr4._admit_step_derived(a4, batch, 1.0, [sp1[0], sp2[0]]).get[0]().value.copy()
     assert_false(Bool(adm))
     # Picking shorter `[1]` MUST backjump directly past frame 3 to right frame 2 (depth 1)!
     assert_equal(pr4.splits.depth(), 1)
@@ -717,7 +717,7 @@ def test_round4_expand_abbrev_eq_symmetry_and_popped_active_simplify() raises:
     pr4.active.append(Clause(0, [lp4], List[Int32](), True, 1.0, pid_act, "act_0"))
     var pid_pop = pr4.proof.record(INF_ASSUME, [lp4, lq4], List[ProofId](), "pop_0")
     var popped4 = Clause(1, [lp4, lq4], List[Int32](), True, 1.0, pid_pop, "pop_0")
-    var pop_r4 = pr4._process_popped_algebraic(a4, popped4)
+    var pop_r4 = pr4._process_popped_algebraic(a4, popped4).get[0]().value.copy()
     assert_false(pop_r4[0])  # subsumed and dropped!
     assert_false(Bool(pop_r4[1]))
 
@@ -738,7 +738,7 @@ def test_round4_expand_abbrev_eq_symmetry_and_popped_active_simplify() raises:
 
     var pid_root5 = pr5.proof.record(INF_ASSUME, [lp5, lq5], List[ProofId](), "root5")
     var root5 = Clause(0, [lp5, lq5], List[Int32](), True, 1.0, pid_root5, "root5")
-    var root_r5 = pr5._process_popped_algebraic(a5, root5)
+    var root_r5 = pr5._process_popped_algebraic(a5, root5).get[0]().value.copy()
     assert_true(root_r5[0])
     assert_equal(len(root5.lits), 2)
     assert_equal(len(root5.labels), 0)
@@ -747,7 +747,7 @@ def test_round4_expand_abbrev_eq_symmetry_and_popped_active_simplify() raises:
     var pid_g5 = pr5.proof.record(INF_ASSUME, [lp5, lq5], List[ProofId](), "g5")
     var branch_tag = Int32(99)
     var g5 = Clause(0, [lp5, lq5], [branch_tag], True, 1.0, pid_g5, "g5")
-    var pop_r5 = pr5._process_popped_algebraic(a5, g5)
+    var pop_r5 = pr5._process_popped_algebraic(a5, g5).get[0]().value.copy()
     assert_false(pop_r5[0])
     assert_equal(len(g5.lits), 1)
     assert_true(g5.lits[0] == lq5)
@@ -789,7 +789,7 @@ def test_round5_univ_poly_pow_and_split_left_phase_a_hygiene() raises:
     pr.alg_proof_ids.append(p1)
     pr.alg_labels.append([Int32(1)])
     var p_par = pr.proof.record(INF_ASSUME, [l_bad, l_unrel], List[ProofId](), "par")
-    var prep = pr._prepare_split_left_direct(a2, l_bad, [Int32(3)], True, 1.0, p_par)
+    var prep = pr._prepare_split_left_direct(a2, l_bad, [Int32(3)], True, 1.0, p_par).get[0]().value.copy()
     assert_equal(Int(prep[0]), 0)
     var emp = prep[2].value().copy()
     # Must carry ONLY `[3]`, NOT tainted with `[1, 3]`!
@@ -1526,7 +1526,7 @@ def test_round11_pow_div_skolem_waiting_split_and_equals_backdemod() raises:
     var pid_g = pr4a.proof.record(INF_ASSUME, [lit_p, lit_q], List[ProofId](), "g_par")
     var inner_s = pr4a.splits.push_split(lit_p, [lit_q], [lit_p, lit_q], List[Int32](), pid_g, 1.0, True)
     assert_equal(Int(inner_s[0]), 3)
-    var prep4a = pr4a._prepare_split_left_direct(a4, lit_p, inner_s[1].copy(), True, 1.0, pid_g, inner_s[0])
+    var prep4a = pr4a._prepare_split_left_direct(a4, lit_p, inner_s[1].copy(), True, 1.0, pid_g, inner_s[0]).get[0]().value.copy()
     assert_equal(Int(prep4a[0]), 1)
     assert_equal(len(prep4a[3]), 1)
     assert_equal(Int(prep4a[3][0]), 1)
@@ -1559,7 +1559,7 @@ def test_round11_pow_div_skolem_waiting_split_and_equals_backdemod() raises:
     pr4b.active.append(Clause(10, [lit_p], [Int32(1)], True, 1.0, pid_act1, "act1"))
     var pid_gb = pr4b.proof.record(INF_ASSUME, [lit_p, lit_q], List[ProofId](), "gb")
     var inner_sb = pr4b.splits.push_split(lit_p, [lit_q], [lit_p, lit_q], List[Int32](), pid_gb, 1.0, True)
-    var prep4b = pr4b._prepare_split_left_direct(a4, lit_p, inner_sb[1].copy(), True, 1.0, pid_gb, inner_sb[0])
+    var prep4b = pr4b._prepare_split_left_direct(a4, lit_p, inner_sb[1].copy(), True, 1.0, pid_gb, inner_sb[0]).get[0]().value.copy()
     assert_equal(Int(prep4b[0]), 1)
     assert_equal(len(prep4b[3]), 1)
     assert_equal(Int(prep4b[3][0]), 1)
@@ -1653,7 +1653,7 @@ def test_round12_dag_memo_origin_restore_and_existential_univ() raises:
     # Unforced backtrack restores clauses into `waiting` preserving `"equals_split"` (and fallback `"restored"`):
     var ubt2 = pr2.splits.unforced_backtrack()
     assert_true(ubt2.did_backtrack)
-    _ = pr2._restore_clauses_list(a2, ubt2.restored_clauses)
+    _ = pr2._restore_clauses_list(a2, ubt2.restored_clauses).get[0]().value.copy()
     var saw_es_unit = False
     var saw_fallback_restored = False
     while not pr2.waiting.is_empty():
@@ -1662,7 +1662,7 @@ def test_round12_dag_memo_origin_restore_and_existential_univ() raises:
         if wcl.proof_id == pid_es2_unit:
             assert_equal(wcl.origin_name, "equals_split")
             # Popped `equals_split` clause MUST NOT be demodulated into `c <= c` tautology!
-            var pop_res = pr2._process_popped_algebraic(a2, wcl)
+            var pop_res = pr2._process_popped_algebraic(a2, wcl).get[0]().value.copy()
             assert_true(pop_res[0])
             assert_equal(len(wcl.lits), 1)
             assert_true(wcl.lits[0] == lit_le2)
@@ -1697,7 +1697,7 @@ def test_round12_dag_memo_origin_restore_and_existential_univ() raises:
     var lit_xle0 = Literal(False, a3.mk_binary(SYM_LE, vx3, z3))
     var res3a = pr3a._admit_single_clause(
         a3, [lit_xle0], List[Int32](), True, 1.0, INF_ASSUME, List[ProofId](), "goal_univ"
-    )
+    ).get[0]().value.copy()
     assert_true(Bool(res3a[0]))
     # MUST carry level-0 `[]` labels (ZERO tainting from split level `[1]`)!
     assert_equal(len(res3a[0].value()[1]), 0)
@@ -1721,9 +1721,9 @@ def test_round12_dag_memo_origin_restore_and_existential_univ() raises:
         Literal(False, a3.mk_binary(SYM_LE, ss3, m1_3)),
         Literal(False, a3.mk_binary(SYM_LE, z3, vx3)),
     ]
-    var r_u1 = pr3b._admit_single_clause(a3, u1_lits^, List[Int32](), True, 1.0, INF_ASSUME, List[ProofId](), "u1")
+    var r_u1 = pr3b._admit_single_clause(a3, u1_lits^, List[Int32](), True, 1.0, INF_ASSUME, List[ProofId](), "u1").get[0]().value.copy()
     assert_false(Bool(r_u1[0]))
-    var r_u2 = pr3b._admit_single_clause(a3, u2_lits^, List[Int32](), True, 1.0, INF_ASSUME, List[ProofId](), "u2")
+    var r_u2 = pr3b._admit_single_clause(a3, u2_lits^, List[Int32](), True, 1.0, INF_ASSUME, List[ProofId](), "u2").get[0]().value.copy()
     assert_true(Bool(r_u2[0]))
     assert_equal(len(r_u2[0].value()[1]), 0)
 
@@ -1735,7 +1735,7 @@ def test_round12_dag_memo_origin_restore_and_existential_univ() raises:
     var rc_list3c: List[RestoredClause] = [
         RestoredClause([lit_xle0], List[Int32](), pid_u3c, 1.0, True, "goal_u")
     ]
-    var rest_emp3c = pr3c._restore_clauses_list(a3, rc_list3c)
+    var rest_emp3c = pr3c._restore_clauses_list(a3, rc_list3c).get[0]().value.copy()
     assert_true(Bool(rest_emp3c))
     assert_equal(len(rest_emp3c.value()[1]), 0)
     assert_equal(len(pr3c.univ_alg_clauses), 1)
@@ -1744,7 +1744,7 @@ def test_round12_dag_memo_origin_restore_and_existential_univ() raises:
     pr3d.ground_only = False
     var pid_u3d = pr3d.proof.record(INF_ASSUME, [lit_xle0], List[ProofId](), "u3d")
     var cl_pop = Clause(1, [lit_xle0], List[Int32](), True, 1.0, pid_u3d, "restored")
-    var pop_r = pr3d._process_popped_algebraic(a3, cl_pop)
+    var pop_r = pr3d._process_popped_algebraic(a3, cl_pop).get[0]().value.copy()
     assert_false(pop_r[0])
     assert_true(Bool(pop_r[1]))
     assert_true(pop_r[1].value().is_proved())
@@ -1836,7 +1836,7 @@ def test_round13_unify_match_dag_univ_provenance_restore_and_retry() raises:
         RestoredClause(mix_u.copy(), List[Int32](), pid_u3, 1.0, True, "u_first"),
         RestoredClause(mix_a[0].copy(), List[Int32](), pid_a3, 1.0, True, "a_second"),
     ]
-    var emp3 = pr3._restore_clauses_list(a2, batch3)
+    var emp3 = pr3._restore_clauses_list(a2, batch3).get[0]().value.copy()
     assert_true(Bool(emp3))
     assert_equal(len(emp3.value()[1]), 0)
 
@@ -1854,8 +1854,8 @@ def test_round13_unify_match_dag_univ_provenance_restore_and_retry() raises:
         Literal(False, a2.mk_binary(SYM_LE, s_sum, m1_2)),
         Literal(False, a2.mk_binary(SYM_LE, z2, vx2)),
     ]
-    var r4_1 = pr4._admit_single_clause(a2, big_u1.copy(), List[Int32](), True, 1.0, INF_ASSUME, List[ProofId](), "big_u1")
-    var r4_2 = pr4._admit_single_clause(a2, big_u2.copy(), List[Int32](), True, 1.0, INF_ASSUME, List[ProofId](), "big_u2")
+    var r4_1 = pr4._admit_single_clause(a2, big_u1.copy(), List[Int32](), True, 1.0, INF_ASSUME, List[ProofId](), "big_u1").get[0]().value.copy()
+    var r4_2 = pr4._admit_single_clause(a2, big_u2.copy(), List[Int32](), True, 1.0, INF_ASSUME, List[ProofId](), "big_u2").get[0]().value.copy()
     assert_false(Bool(r4_1[0]))
     assert_false(Bool(r4_2[0]))
     assert_true(pr4.skipped_by_alg_or_weight)
@@ -1866,7 +1866,7 @@ def test_round13_unify_match_dag_univ_provenance_restore_and_retry() raises:
         pr4.active.append(wopt.take())
     var retry_unk = 0
     var out_cnt = 0
-    var rec4 = pr4._try_waiting_empty_recovery(a2, False, retry_unk, out_cnt)
+    var rec4 = pr4._try_waiting_empty_recovery(a2, False, retry_unk, out_cnt).get[0]().value.copy()
     assert_false(rec4[0])
     assert_true(Bool(rec4[1]))
     assert_true(rec4[1].value().is_proved())
@@ -1916,7 +1916,7 @@ def test_round14_alg_skip_flags_backdemod_noop_and_lvl0_unit_retry() raises:
     var p_bl1c = pr1c.proof.record(INF_ASSUME, [lit_b_le1], List[ProofId](), "bl1c")
     var cl1c = Clause(1, [lit_b_le1], List[Int32](), True, 1.0, p_bl1c, "goal")
     assert_false(pr1c.skipped_by_alg_or_weight)
-    _ = pr1c._process_popped_algebraic(a1, cl1c)
+    _ = pr1c._process_popped_algebraic(a1, cl1c).get[0]().value.copy()
     assert_true(pr1c.skipped_by_alg_or_weight)
 
     # 2. `_register_unit_rewrite_and_back_demod`: no-op demodulation (`ecl.proof_id == old_pid`)
@@ -1953,8 +1953,8 @@ def test_round14_alg_skip_flags_backdemod_noop_and_lvl0_unit_retry() raises:
     pr3.eff_max_alg_syms = 4
     var p_par3 = pr3.proof.record(INF_ASSUME, [lit_u1.negate()], List[ProofId](), "par3")
     var p_emp3 = pr3.proof.record(INF_ASSUME, List[Literal](), List[ProofId](), "emp3")
-    var r_n1 = pr3._admit_negated_left_split(a3, lit_u1, List[Int32](), [p_par3, p_emp3])
-    var r_n2 = pr3._admit_negated_left_split(a3, lit_u2, List[Int32](), [p_par3, p_emp3])
+    var r_n1 = pr3._admit_negated_left_split(a3, lit_u1, List[Int32](), [p_par3, p_emp3]).get[0]().value.copy()
+    var r_n2 = pr3._admit_negated_left_split(a3, lit_u2, List[Int32](), [p_par3, p_emp3]).get[0]().value.copy()
     assert_false(Bool(r_n1))
     assert_false(Bool(r_n2))
     assert_true(pr3.skipped_by_alg_or_weight)
@@ -1963,7 +1963,7 @@ def test_round14_alg_skip_flags_backdemod_noop_and_lvl0_unit_retry() raises:
     assert_equal(len(pr3.active), 0)
     var retry_unk3 = 0
     var out_cnt3 = 0
-    var rec3 = pr3._try_waiting_empty_recovery(a3, False, retry_unk3, out_cnt3)
+    var rec3 = pr3._try_waiting_empty_recovery(a3, False, retry_unk3, out_cnt3).get[0]().value.copy()
     assert_false(rec3[0])
     assert_true(Bool(rec3[1]))
     assert_true(rec3[1].value().is_proved())
@@ -1987,7 +1987,7 @@ def test_product_zero_branch_preserves_guarded_clause() raises:
     normal.alg_labels.append(List[Int32]())
     var normal_out = normal._admit_single_clause(
         a, [context_false, special], List[Int32](), True, 1.0, INF_SPLIT, List[ProofId](), "product_split",
-    )
+    ).get[0]().value.copy()
     assert_true(Bool(normal_out[1]))
     assert_equal(len(normal_out[1].value()[0]), 1)
 
@@ -1999,7 +1999,7 @@ def test_product_zero_branch_preserves_guarded_clause() raises:
     guarded.alg_labels.append(List[Int32]())
     var guarded_out = guarded._admit_single_clause(
         a, [context_false, special], List[Int32](), True, 1.0, INF_SPLIT, List[ProofId](), "product_split_zero",
-    )
+    ).get[0]().value.copy()
     assert_true(Bool(guarded_out[1]))
     assert_equal(len(guarded_out[1].value()[0]), 2)
 
@@ -2010,7 +2010,7 @@ def test_product_zero_branch_preserves_guarded_clause() raises:
     var product_lit = Literal(False, a.mk_binary(SYM_LE, product, a.mk_int(-1)))
     var given = Clause(0, [product_lit])
     var derived = List[_DerivedClause]()
-    assert_true(splitter._collect_given_inferences(a, given, False, derived))
+    assert_true(splitter._collect_given_inferences(a, given, False, derived).get[0]().value.copy())
     assert_true(len(derived) >= 3)
     assert_equal(derived[0].note, "product_split")
     assert_equal(derived[1].note, "product_split")
@@ -2021,7 +2021,7 @@ def test_product_zero_branch_preserves_guarded_clause() raises:
     ))
     var unguarded_given = Clause(0, [unguarded_lit])
     var unguarded_derived = List[_DerivedClause]()
-    assert_true(splitter._collect_given_inferences(a, unguarded_given, False, unguarded_derived))
+    assert_true(splitter._collect_given_inferences(a, unguarded_given, False, unguarded_derived).get[0]().value.copy())
     assert_true(len(unguarded_derived) >= 3)
     assert_equal(unguarded_derived[2].note, "product_split")
 
@@ -2041,7 +2041,7 @@ def test_popped_clause_skips_redundant_algebraic_deletion() raises:
     var popped_lits: List[Literal] = [ctx_lit.negate(), special]
     var popped_pid = prover.proof.record(INF_SPLIT, popped_lits, List[ProofId](), "quotient_split")
     var popped = Clause(0, popped_lits^, List[Int32](), True, 1.0, popped_pid, "quotient_split")
-    var out = prover._process_popped_algebraic(a, popped)
+    var out = prover._process_popped_algebraic(a, popped).get[0]().value.copy()
     assert_true(out[0])
     assert_false(Bool(out[1]))
     assert_equal(len(popped.lits), 2)

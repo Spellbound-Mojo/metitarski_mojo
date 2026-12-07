@@ -8,7 +8,7 @@ from .kbo import select_maximal_literals, select_maximal_literals_checked, kbo_e
 from .arith import simplify_clause_arith_checked
 
 
-struct FactorCursor(Movable):
+struct FactorCursor(Copyable, Movable):
     var selected: List[Int]
     var si: Int
     var sj: Int
