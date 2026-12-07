@@ -36,7 +36,7 @@ from .prover_config import (
 )
 from .prove_result import (
     ProveResult, ProveOutcome, ProofSucceeded, ProofCounterexample, ProofExhausted, ProofLimit,
-    make_prove_result, prove_result_status, prove_result_proof_root, prove_result_proof,
+    prove_result_status, prove_result_proof_root, prove_result_proof,
     STATUS_PROVED, STATUS_EXHAUSTED, STATUS_LIMIT, STATUS_COUNTEREXAMPLE,
 )
 from .prover import Prover, prove_staged

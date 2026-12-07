@@ -2,12 +2,14 @@
 
 from std.sys import argv
 from std.time import perf_counter_ns
+from fp.adt import Choice
 from metitarski import (
-    TermArena, Prover, ProverConfig, ProveResult, prove_staged, parse_tptp_file,
-    make_prove_result, prove_result_status, prove_result_proof_root, prove_result_proof,
-    STATUS_PROVED, STATUS_EXHAUSTED, STATUS_LIMIT, STATUS_COUNTEREXAMPLE,
+    TermArena, Prover, ProverConfig, ProveResult, ProveOutcome, ProofLimit,
+    prove_staged, parse_tptp_file,
+    prove_result_status, prove_result_proof_root, prove_result_proof,
+    STATUS_PROVED, STATUS_EXHAUSTED, STATUS_COUNTEREXAMPLE,
 )
-from metitarski.clause import Literal, ProofId, MTProof, NO_PROOF
+from metitarski.clause import Literal, ProofId, MTProof
 from metitarski.axioms import AxiomDef
 from metitarski.rcf import RCFStats
 from metitarski.tptp import format_tstp_proof, parse_smt2_file, ParsedProblem
@@ -160,14 +162,12 @@ def main() raises:
                 var agg_splits = 0
                 var agg_bt = 0
                 var agg_stats = RCFStats()
-                var last_status: UInt8 = STATUS_PROVED
-                var last_root = NO_PROOF
-                var last_proof = MTProof()
+                var last_outcome: Choice[ProveOutcome] = ProofLimit()
                 for si in range(len(parsed.subgoal_clauses)):
                     var elapsed_ms = Int(Float64(perf_counter_ns() - t0) / 1.0e6)
                     var rem_ms = time_ms - elapsed_ms
                     if rem_ms <= 0:
-                        last_status = STATUS_LIMIT
+                        last_outcome = ProofLimit()
                         break
                     var sres = _prove_one_goal(
                         arena,
@@ -194,25 +194,18 @@ def main() raises:
                     agg_stats.cad_ns += sres.rcf_stats.cad_ns
                     agg_stats.smt_ns += sres.rcf_stats.smt_ns
                     agg_stats.min_ns += sres.rcf_stats.min_ns
-                    last_status = prove_result_status(sres)
-                    last_root = prove_result_proof_root(sres)
+                    last_outcome = sres.outcome.copy()
                     var current_proof = prove_result_proof(sres)
-                    if current_proof:
-                        last_proof = current_proof.value().copy()
-                    else:
-                        last_proof = MTProof()
-                    if last_status == STATUS_PROVED:
-                        subgoal_proofs.append((current_proof.value().copy(), last_root))
+                    if sres.is_proved():
+                        subgoal_proofs.append((current_proof.value().copy(), prove_result_proof_root(sres)))
                     else:
                         break
-                res = make_prove_result(
-                    last_status,
+                res = ProveResult(
+                    last_outcome^,
                     agg_given,
                     agg_gen,
                     agg_splits,
                     agg_bt,
-                    last_root,
-                    last_proof^,
                     agg_stats,
                 )
             else:

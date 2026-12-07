@@ -2,6 +2,7 @@
 
 from std.collections import Dict
 from std.time import perf_counter_ns
+from fp.adt import Choice
 from .term import (
     TermArena, TermId,
     KIND_APP, SYM_EQ, SYM_LE, SYM_ABS,
@@ -25,11 +26,11 @@ from .refute import preflight_refute
 from .axioms import AxiomDef, auto_include_axioms
 from .prover_config import (
     ProverConfig, ValidatedProverConfig,
-    validate_prover_config, config_validation_message,
+    validate_prover_config, config_validation_message, _validated_config_or_raise,
 )
 from .prove_result import (
-    ProveResult, make_prove_result,
-    STATUS_PROVED, STATUS_EXHAUSTED, STATUS_LIMIT, STATUS_COUNTEREXAMPLE,
+    ProveResult, ProveOutcome,
+    ProofSucceeded, ProofCounterexample, ProofExhausted, ProofLimit,
 )
 from .clause_simplification import demodulate_clause, apply_neq_convs, expand_abbrevs
 from .factoring import FactorCursor
@@ -100,8 +101,9 @@ struct Prover(Movable):
     var start_ns: Int
     var limit_ns: Int
 
-    def __init__(out self, validated: ValidatedProverConfig):
-        var config = validated.config()
+    def __init__(out self, validated: ValidatedProverConfig) raises:
+        """Create a prover after revalidating the supplied configuration marker."""
+        var config = _validated_config_or_raise(validated)
         self.config = config.copy()
         self.rcf = RCFEngine(rlimit=config.rcf_rlimit, tlimit_ms=config.rcf_tlimit_ms)
         self.proof = MTProof()
@@ -1121,21 +1123,20 @@ struct Prover(Movable):
                         new_parents.append(base_pid)
                         self.proof.steps[Int(st.id)].parents = new_parents^
 
-    def _make_result(self, status: UInt8, root: ProofId) -> ProveResult:
-        return make_prove_result(
-            status,
+    def _make_result(self, var outcome: Choice[ProveOutcome]) -> ProveResult:
+        return ProveResult(
+            outcome^,
             self.given_steps,
             self.clauses_generated,
             self.splits.total_splits,
             self.splits.total_backtracks,
-            root,
-            self.proof.copy(),
             self.rcf.stats,
         )
 
     def _finish_proved(mut self, mut arena: TermArena, root_pid: ProofId) raises -> ProveResult:
         self._optimize_proof_cone(arena, root_pid)
-        return self._make_result(STATUS_PROVED, root_pid)
+        var outcome: Choice[ProveOutcome] = ProofSucceeded(root_pid, self.proof.copy())
+        return self._make_result(outcome^)
 
     def _strip_label(self, labels: List[Int32], skip: Int32) -> List[Int32]:
         var out = List[Int32](capacity=len(labels))
@@ -1409,7 +1410,8 @@ struct Prover(Movable):
         if self.config.use_preflight_refute and len(extra_axioms) == 0:
             var cex = preflight_refute(arena, negated_goal_clauses)
             if cex:
-                return self._make_result(STATUS_COUNTEREXAMPLE, NO_PROOF)
+                var outcome: Choice[ProveOutcome] = ProofCounterexample()
+                return self._make_result(outcome^)
 
         # 1. Admit negated conjecture clauses (SOS = True, initial distance = 2.5 per `Thm.sml:49`).
         for i in range(len(negated_goal_clauses)):
@@ -2087,9 +2089,11 @@ struct Prover(Movable):
 
         while True:
             if self.given_steps >= self.config.max_given or self.clauses_generated >= self.config.max_clauses:
-                return self._make_result(STATUS_LIMIT, NO_PROOF)
+                var outcome: Choice[ProveOutcome] = ProofLimit()
+                return self._make_result(outcome^)
             if self._timed_out():
-                return self._make_result(STATUS_LIMIT, NO_PROOF)
+                var outcome: Choice[ProveOutcome] = ProofLimit()
+                return self._make_result(outcome^)
 
             var outside_limit_hit = (
                 self.config.max_run_outside_sos > 0
@@ -2227,13 +2231,15 @@ struct Prover(Movable):
             # utility sorting and uniform step distance `given.distance + ((k + 1) // 2)`!
             var step_derived = List[_DerivedClause]()
             if not self._collect_given_inferences(arena, given, given_has_eq, step_derived):
-                return self._make_result(STATUS_LIMIT, NO_PROOF)
+                var outcome: Choice[ProveOutcome] = ProofLimit()
+                return self._make_result(outcome^)
 
             var proved = self._admit_step_derived(arena, step_derived, given.distance, given.labels)
             if case .Some(pid) = proved:
                 return self._finish_proved(arena, pid)
 
-        return self._make_result(STATUS_EXHAUSTED, NO_PROOF)
+        var outcome: Choice[ProveOutcome] = ProofExhausted()
+        return self._make_result(outcome^)
 
 
 def prove_staged(

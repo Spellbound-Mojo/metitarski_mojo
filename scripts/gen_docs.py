@@ -452,7 +452,7 @@ FIELD_DOCS: dict[tuple[str, str], str] = {
 
 STRUCT_DOCS: dict[str, str] = {
     "ProverConfig": "Tuning options for `Prover` (clause limits, RCF timeouts, axiom tier, splitting, and counterexample search).",
-    "ValidatedProverConfig": "A `ProverConfig` whose operational limits passed `validate_prover_config`; use it for checked `Prover` and `Solver` construction.",
+    "ValidatedProverConfig": "A configuration marker checked by `validate_prover_config`; `Prover` and `Solver` revalidate it because Mojo cannot make the direct constructor package-private.",
     "ConfigInvalidLimit": "An integer configuration limit below its permitted minimum.",
     "ConfigInvalidAxiomTier": "An axiom tier other than the supported values `0` and `1`.",
     "ConfigInvalidMaxWeight": "A negative or NaN waiting-clause weight.",

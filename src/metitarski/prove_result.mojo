@@ -76,29 +76,6 @@ struct ProveResult(Copyable, Movable):
         return prove_result_status(self) == STATUS_COUNTEREXAMPLE
 
 
-def make_prove_result(
-    status: UInt8,
-    given_steps: Int,
-    clauses_generated: Int,
-    total_splits: Int,
-    total_backtracks: Int,
-    proof_root: ProofId,
-    var proof: MTProof,
-    rcf_stats: RCFStats,
-) -> ProveResult:
-    if status == STATUS_PROVED:
-        var outcome: Choice[ProveOutcome] = ProofSucceeded(proof_root, proof^)
-        return ProveResult(outcome^, given_steps, clauses_generated, total_splits, total_backtracks, rcf_stats)
-    if status == STATUS_COUNTEREXAMPLE:
-        var outcome: Choice[ProveOutcome] = ProofCounterexample()
-        return ProveResult(outcome^, given_steps, clauses_generated, total_splits, total_backtracks, rcf_stats)
-    if status == STATUS_EXHAUSTED:
-        var outcome: Choice[ProveOutcome] = ProofExhausted()
-        return ProveResult(outcome^, given_steps, clauses_generated, total_splits, total_backtracks, rcf_stats)
-    var outcome: Choice[ProveOutcome] = ProofLimit()
-    return ProveResult(outcome^, given_steps, clauses_generated, total_splits, total_backtracks, rcf_stats)
-
-
 def _succeeded_status(value: ProofSucceeded) -> UInt8:
     return STATUS_PROVED
 

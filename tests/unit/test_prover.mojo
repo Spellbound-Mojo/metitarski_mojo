@@ -4,7 +4,8 @@ from Table 1 of Akbarpour & Paulson (`MetiTarski-jar.pdf`).
 
 from std.testing import assert_equal, assert_false, assert_raises, assert_true, TestSuite
 from metitarski import (
-    TermArena, Literal, Prover, ProverConfig, parse_tptp_conjecture,
+    TermArena, Literal, Prover, ProverConfig, ValidatedProverConfig, Context, Solver,
+    parse_tptp_conjecture,
     parse_tptp_conjecture_checked, tptp_error_message, tptp_error_location,
     validate_prover_config, config_error_field, config_validation_message,
     prove_result_proof, prove_result_proof_root,
@@ -204,6 +205,17 @@ def test_prover_config_validation() raises:
 
     with assert_raises():
         _ = Prover(ProverConfig(max_given=0))
+    with assert_raises():
+        _ = Prover(ValidatedProverConfig(ProverConfig(max_given=0)))
+
+    var ctx = Context()
+    var valid_solver_config = validate_prover_config(ProverConfig())
+    if case .Some(config) = valid_solver_config^.to_optional():
+        _ = Solver(ctx, config)
+    else:
+        assert_true(False)
+    with assert_raises():
+        _ = Solver(ctx, ValidatedProverConfig(ProverConfig(axiom_tier=2)))
 
 
 def _assert_tptp_error_location(src: String, line: Int, column: Int) raises:

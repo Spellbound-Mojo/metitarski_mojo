@@ -51,7 +51,7 @@ Tuning options for `Prover` (clause limits, RCF timeouts, axiom tier, splitting,
 
 ### `ValidatedProverConfig` { #validatedproverconfig .api-name }
 
-A `ProverConfig` whose operational limits passed `validate_prover_config`; use it for checked `Prover` and `Solver` construction.
+A configuration marker checked by `validate_prover_config`; `Prover` and `Solver` revalidate it because Mojo cannot make the direct constructor package-private.
 
 | Method | Signature | Description |
 |---|---|---|
@@ -158,13 +158,13 @@ Refute `negated_goal_clauses` together with auto-included special-function bound
 
 | Method | Signature | Description |
 |---|---|---|
-| `__init__` | `__init__(validated: ValidatedProverConfig)` | Create from validated limits; the raw-config overload validates and raises until the next major API revision. *(+1 overload)* |
+| `__init__` | `__init__(validated: ValidatedProverConfig) raises` | Create a prover after revalidating the supplied configuration marker. *(+1 overload)* |
 
 <details class="api-overloads" markdown="1">
 <summary>All overloaded signatures on `Prover` (2 signatures)</summary>
 
 ```mojo
-def __init__(out self, validated: ValidatedProverConfig)
+def __init__(out self, validated: ValidatedProverConfig) raises
 def __init__(out self, config: ProverConfig = ProverConfig()) raises
 ```
 

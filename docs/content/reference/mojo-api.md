@@ -100,7 +100,7 @@ s.pop()
 
 | Method | Signature | Description |
 |---|---|---|
-| `__init__` | `__init__(ctx: Context, validated: ValidatedProverConfig)` | Create a stateful `Solver` from limits checked by `validate_prover_config`. *(+1 overload)* |
+| `__init__` | `__init__(ctx: Context, validated: ValidatedProverConfig) raises` | Create a stateful `Solver` after revalidating the supplied configuration marker. *(+1 overload)* |
 | `ctx` | `ctx() -> Context` | Return the `Context` bound to this solver. |
 | `check_same_context` | `check_same_context(claim: Formula) raises` | Raise an error if `claim` does not belong to the same `Context` as this solver. |
 | `assume` | `assume(hyp: Formula) raises` | Add a hypothesis `hyp` to the active assumption list. |
@@ -126,7 +126,7 @@ s.pop()
 <summary>All overloaded signatures on `Solver` (4 signatures)</summary>
 
 ```mojo
-def __init__(out self, ctx: Context, validated: ValidatedProverConfig)
+def __init__(out self, ctx: Context, validated: ValidatedProverConfig) raises
 def __init__(out self, ctx: Context, config: ProverConfig = ProverConfig()) raises
 def check_sat(self, mut rcf: RCFEngine) raises -> UInt8
 def check_sat(self) raises -> UInt8

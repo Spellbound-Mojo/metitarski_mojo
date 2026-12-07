@@ -113,7 +113,12 @@ struct ProverConfig(Copyable, Movable):
 
 
 struct ValidatedProverConfig(Copyable, Movable):
-    """A `ProverConfig` whose operational limits passed `validate_prover_config`."""
+    """A configuration marker whose consumers enforce `validate_prover_config`.
+
+    Mojo does not provide package-private constructors, so direct construction is an
+    unchecked compatibility path. `Prover` and `Solver` revalidate this value before
+    using it; callers should obtain it from `validate_prover_config`.
+    """
 
     var _config: ProverConfig
 
@@ -179,6 +184,15 @@ def validate_prover_config(config: ProverConfig) -> ConfigValidationResult:
         var error: Choice[ConfigError] = ConfigInvalidMaxWeight(config.max_weight)
         return Err(error^)
     return Ok(ValidatedProverConfig(config.copy()))
+
+
+def _validated_config_or_raise(validated: ValidatedProverConfig) raises -> ProverConfig:
+    """Revalidate at a consuming boundary because direct construction is not restricted."""
+    var config = validated.config()
+    var validation = validate_prover_config(config)
+    if not validation.is_ok():
+        raise Error(config_validation_message(validation))
+    return config^
 
 
 def _invalid_limit_field(error: ConfigInvalidLimit) -> String:
